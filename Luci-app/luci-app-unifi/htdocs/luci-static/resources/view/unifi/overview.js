@@ -63,8 +63,8 @@ function connection(d) {
 	if (!d.running) return [_('Agent stopped'), 'warn'];
 	if (d.state_error) return [_('Check adoption'), 'warn'];
 	if (!d.paired) return [_('Awaiting adoption'), 'warn'];
-	if (d.inform_age != null && d.inform_age <= 120) return [_('Controller responded'), 'ok'];
-	return [d.last_inform ? _('Last response is stale') : _('Awaiting inform response'), 'warn'];
+	if (d.inform_age != null && d.inform_age <= 120) return [_('Adopted · online'), 'ok'];
+	return [d.last_inform ? _('Paired · response overdue') : _('Paired · awaiting response'), 'warn'];
 }
 
 const colors = { ng: '#0a84ff', na: '#29b793', '6e': '#9974ed' };
@@ -223,7 +223,8 @@ function distribution(d, active, select, current) {
 		style: stops.length ? 'background:conic-gradient(' + stops.join(',') + ')' : '' }),
 		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Associations')))])]);
 	const apCount = d.radios.reduce((n, r) => n + r.aps.length, 0);
-	const caption = Object.keys(bands).every(k => typeof radio.get(k)?.up === 'boolean')
+	const caption = d.radio_error && d.radios.length ? _('Radio refresh failed · last sample') :
+		Object.keys(bands).every(k => typeof radio.get(k)?.up === 'boolean')
 		? _('%s / 3 radios up').format(d.radios.filter(r => r.up).length) + ' · ' +
 			N_(apCount, '%d AP interface', '%d AP interfaces').format(apCount)
 		: _('Unavailable');
@@ -336,7 +337,7 @@ function saveButtons(label, form, error, submit, reload) {
 		}
 	});
 	save.setAttribute('aria-live', 'polite');
-	return div('right uf-dialog-actions', [cancel, save]);
+	return div('right', [cancel, t(' '), save]);
 }
 
 function editModel(client, reload) {
@@ -352,7 +353,7 @@ function editModel(client, reload) {
 			_('Client or settings changed. Close and refresh before retrying.'));
 		return true;
 	}, reload);
-	ui.showModal(_('Client model'), [form, buttons], 'uf-dialog', 'uf-model-dialog');
+	ui.showModal(_('Client model'), [form, buttons]);
 }
 
 function clientsPanel(d, band, reload) {
@@ -473,10 +474,6 @@ function showSettings(d, reload) {
 		return { section, field, node: E('label', { 'class': 'uf-check' }, [field, t([section, band].filter(Boolean).join(' · '))]) };
 	});
 	const field = (name, el, help) => E('label', { 'class': 'uf-field' }, [E('span', {}, t(name)), el, ...(help ? [E('small', {}, t(help))] : [])]);
-	const switchField = (name, control, help) => E('label', { 'class': 'uf-switch' }, [
-		E('span', {}, t(name)), E('span', { 'class': 'uf-toggle' }, [control, E('i', { 'aria-hidden': 'true' })]),
-		...(help ? [E('small', {}, t(help))] : [])]);
-	const sectionTitle = (glyph, name) => E('h5', { 'class': 'uf-section-title' }, [icon(glyph), t(name)]);
 	const option = (value, label) => E('option', { value: value }, t(label));
 	const mode = E('select', {}, [option('off', _('Report only')), option('auto', _('Automatic · dedicated AP')),
 		option('manual', _('Manual binding'))]);
@@ -555,11 +552,9 @@ function showSettings(d, reload) {
 	const manual = div('uf-manual', [
 		field(_('Controller WLAN ID'), wid, _('Leave unbound to report existing SSIDs. Select independent BSS interfaces to allow provisioning.')),
 		...(checks.length ? checks.map(c => c.node) : [E('small', {}, t(_('No eligible independent BSS interfaces.')))])]);
-	const modeName = E('small', { 'class': 'uf-mode-name' });
 	function switchMode() {
 		quick.hidden = mode.value !== 'auto';
 		manual.hidden = mode.value !== 'manual';
-		modeName.textContent = mode.selectedOptions[0].textContent;
 	}
 	mode.addEventListener('change', switchMode);
 	switchMode();
@@ -571,21 +566,18 @@ function showSettings(d, reload) {
 		controller_wlan: _('Select a new, distinctly named WLAN assigned to this E7 in UniFi Network.'),
 		conflict: _('Settings changed in another session. Close and reopen this form.'),
 		service: _('Settings were saved. The agent could not reload. Tap Save and apply to retry.') };
-	const provisioning = E('details', { 'class': 'uf-provision' }, [
-		E('summary', {}, [icon('radio'), E('span', {}, t(_('WLAN provisioning'))), modeName]),
-		div('uf-provision-body', [field(_('Provisioning mode'), mode), quick, manual])]);
-	provisioning.open = old.auto_provision || !!old.wlan_id;
 	const urlField = field(_('Controller inform URL'), url);
 	urlField.append(urlHelp, urlError);
 	const form = E('fieldset', { 'class': 'uf-settings' }, [
-		div('uf-settings-grid', [
-			E('section', { 'class': 'uf-settings-section' }, [sectionTitle('controller', _('Controller connection')),
-				switchField(_('Enable UniFi agent'), enabled), urlField, field(_('Management interface'), net)]),
-			E('section', { 'class': 'uf-settings-section' }, [sectionTitle('access-point', _('Device identity')),
-				switchField(_('Show BPI-R4 as a wired client'), wired,
-					_('Requests a separate DHCP address on the Ethernet uplink. The gateway can list BPI-R4 alongside the adopted E7.')),
-				field(_('Reported E7 firmware'), version, _('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version))])
-		]), provisioning, err]);
+		E('label', { 'class': 'uf-check' }, [enabled, t(_('Enable UniFi agent'))]),
+		urlField, field(_('Management interface'), net),
+		div('uf-field', [E('label', { 'class': 'uf-check' }, [wired, t(_('Show BPI-R4 as a wired client'))]),
+			E('small', {}, t(_('Requests a separate DHCP address on the Ethernet uplink. The gateway can list BPI-R4 alongside the adopted E7.')))]),
+		field(_('Reported E7 firmware'), version, _('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version)),
+		E('details', { open: true }, [E('summary', {}, t(_('WLAN provisioning'))),
+			field(_('Provisioning mode'), mode), quick, manual]),
+		err
+	]);
 	const buttons = saveButtons(_('Save and apply'), form, err, async send => {
 		const auto = mode.value === 'auto', manualMode = mode.value === 'manual';
 		const sections = auto && old.auto_provision && !targetsEdited ? old.sections.slice() : auto ? targets.map(f => f.value).filter(Boolean) :
@@ -602,7 +594,7 @@ function showSettings(d, reload) {
 			previous = cfg;
 		}
 		if (Object.prototype.hasOwnProperty.call(uplinkMessages, reply.error)) {
-			provisioning.open = true;
+			form.querySelector('details').open = true;
 			showUplink(reply.error, true, reply.upstream_conflicts);
 			uplinkNote.scrollIntoView({ block: 'nearest' });
 			return false;
@@ -610,7 +602,7 @@ function showSettings(d, reload) {
 		if (!reply.saved || reply.error) throw new Error(errors[reply.error] || _('Could not apply settings.'));
 		return true;
 	}, reload);
-	ui.showModal(_('UniFi settings'), [form, buttons], 'uf-dialog', 'uf-config-dialog');
+	ui.showModal(_('UniFi settings'), [form, buttons]);
 }
 
 return view.extend({
@@ -652,12 +644,12 @@ return view.extend({
 			if (latest && failed) {
 				if (stale) return;
 				stale = true;
-			} else if (latest && data.radio_error && !latest.radio_error &&
+			} else if (latest && data.radio_error &&
 				latest.settings.management_network === data.settings.management_network &&
 				latest.settings.inform_url === data.settings.inform_url && latest.settings.enabled === data.settings.enabled) {
-				// The wired worker publishes independently of the wireless snapshot.
-				latest = Object.assign({}, latest, { settings: data.settings, wired_host: data.wired_host, running: data.running });
-				stale = true;
+				// Only the radio sample failed. Pairing, Inform replies and Ethernet are live.
+				latest = Object.assign({}, data, { radios: latest.radios, clients: latest.clients, total: latest.total });
+				stale = false;
 			} else if (failed) {
 				if (!root.firstElementChild)
 					root.appendChild(E('section', { 'class': 'uf-card uf-hero' }, [heading({}, reload),
@@ -677,7 +669,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=15' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=16' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

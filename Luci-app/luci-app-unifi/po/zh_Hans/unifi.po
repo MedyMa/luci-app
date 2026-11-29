@@ -38,8 +38,8 @@ msgstr "关联数"
 msgid "Awaiting adoption"
 msgstr "等待采用"
 
-msgid "Awaiting inform response"
-msgstr "等待控制器应答"
+msgid "Paired · awaiting response"
+msgstr "已配对 · 等待应答"
 
 msgid "Awaiting wired client status"
 msgstr "等待有线客户端状态"
@@ -113,8 +113,8 @@ msgstr "控制器 WLAN ID"
 msgid "Controller inform URL"
 msgstr "控制器 Inform 地址"
 
-msgid "Controller responded"
-msgstr "控制器已应答"
+msgid "Adopted · online"
+msgstr "已采用 · 在线"
 
 msgid "Could not apply settings."
 msgstr "无法应用设置。"
@@ -133,12 +133,6 @@ msgstr "未启动"
 
 msgid "Enable UniFi agent"
 msgstr "启用 UniFi 代理"
-
-msgid "Controller connection"
-msgstr "控制器连接"
-
-msgid "Device identity"
-msgstr "设备标识"
 
 msgid "Controller IP address"
 msgstr "控制器 IP 地址"
@@ -176,8 +170,11 @@ msgstr "接口不可用"
 msgid "Last inform response"
 msgstr "最近一次应答"
 
-msgid "Last response is stale"
-msgstr "控制器应答超时"
+msgid "Paired · response overdue"
+msgstr "已配对 · 应答超时"
+
+msgid "Radio refresh failed · last sample"
+msgstr "射频刷新失败 · 显示上次数据"
 
 msgid "Leave empty to use %s. This value is sent to UniFi Network."
 msgstr "留空使用默认值 %s。此版本号会发送给 UniFi Network。"
