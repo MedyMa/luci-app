@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: 29c592430f7035b69b94b9457eca7939805c4ee3
+            revision: 3bba5a4b9e5c8e3b7a6483183cd8b0693cffb425
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: bbab2916ba49991ac980156c649bd088b4540664
+            revision: 7004cfe8ca4873837dab5560282814786035851a
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139
@@ -58,7 +58,8 @@ jobs:
           SHA256: ${{ matrix.sha256 }}
         run: |
           sudo apt-get -q update
-          sudo apt-get install -y build-essential file gawk gettext libncurses-dev python3-pyelftools rsync zstd
+          sudo apt-get install -y build-essential file gawk gettext libncurses-dev python3-cryptography python3-pyelftools rsync zstd
+          /usr/bin/python3 -B -m unittest discover -s vendor/package/mtk/applications/be14-ucg/tests
           archive="openwrt-sdk-${RELEASE}-mediatek-filogic_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
           curl -fL --retry 4 --output "$RUNNER_TEMP/sdk.tar.zst" \
             "https://downloads.openwrt.org/releases/${RELEASE}/targets/mediatek/filogic/$archive"

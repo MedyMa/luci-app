@@ -64,6 +64,9 @@ function connection(d) {
 	if (d.state_error) return [_('Check adoption'), 'warn'];
 	if (!d.paired) return [_('Awaiting adoption'), 'warn'];
 	if (d.inform_age != null && d.inform_age <= 120) return [_('Adopted · online'), 'ok'];
+	if (Number.isInteger(d.inform_error)) return [_('Inform returned HTTP %s').format(d.inform_error), 'warn'];
+	if (d.inform_error === 'reply') return [_('Invalid inform response'), 'warn'];
+	if (d.inform_error === 'transport') return [_('Inform connection failed'), 'warn'];
 	return [d.last_inform ? _('Paired · response overdue') : _('Paired · awaiting response'), 'warn'];
 }
 
@@ -475,6 +478,11 @@ function showSettings(d, reload) {
 	});
 	const field = (name, el, help) => E('label', { 'class': 'uf-field' }, [E('span', {}, t(name)), el, ...(help ? [E('small', {}, t(help))] : [])]);
 	const option = (value, label) => E('option', { value: value }, t(label));
+	const bridges = d.provision_bridges || {};
+	const provisionNet = d.provision_network || old.management_network;
+	const bridge = E('select', {}, [...new Set([...Object.keys(bridges), provisionNet])].filter(Boolean)
+		.map(n => option(n, bridges[n] && bridges[n] !== n ? n + ' · ' + bridges[n] : n)));
+	bridge.value = provisionNet;
 	const mode = E('select', {}, [option('off', _('Report only')), option('auto', _('Automatic · dedicated AP')),
 		option('manual', _('Manual binding'))]);
 	mode.value = old.auto_provision ? 'auto' : old.wlan_id ? 'manual' : 'off';
@@ -518,14 +526,12 @@ function showSettings(d, reload) {
 		upstream_dhcp: _('Local DHCP or router advertisements are enabled on %s. Select the uplink served by the UCG.'),
 		upstream_ipv4: _('Dedicated APs require the UCG IPv4 address in the inform URL.'),
 		upstream_route: _('The route to the UCG does not go directly through %s.'),
-		upstream_gateway: _('The UCG could not be confirmed as the client gateway on %s. Check the gateway assigned by DHCP.'),
-		upstream_identity: _('%s uses a different management MAC. Select the interface of the adopted E7.')
+		upstream_gateway: _('The UCG could not be confirmed as the client gateway on %s. Check the gateway assigned by DHCP.')
 	};
 	const uplinkNote = E('small', { 'aria-live': 'polite' });
 	function showUplink(issue, rejected, conflicts) {
-		const iface = net.value === old.management_network && d.management_device && d.management_device !== net.value
-			? net.value + ' · ' + d.management_device : net.value;
-		const edited = net.value !== old.management_network || url.value.trim() !== old.inform_url;
+		const iface = bridge.selectedOptions[0]?.textContent || bridge.value;
+		const edited = bridge.value !== provisionNet || url.value.trim() !== old.inform_url;
 		uplinkNote.classList.toggle('uf-error', !!rejected);
 		if (edited && !rejected)
 			uplinkNote.textContent = _('The uplink will be checked when you apply the settings.');
@@ -541,12 +547,12 @@ function showSettings(d, reload) {
 		else if (issue || (!edited && !d.upstream_ready))
 			uplinkNote.textContent = (uplinkMessages[issue] || _('Could not verify the uplink for %s.')).format(iface);
 		else
-			uplinkNote.textContent = _('New APs use %s. UCG supplies DHCP and classifies client traffic. Applying may briefly reconnect this radio.').format(net.value);
+			uplinkNote.textContent = _('New APs use %s. UCG supplies DHCP and classifies client traffic. Applying may briefly reconnect this radio.').format(iface);
 	}
 	showUplink(d.upstream_error, false, d.upstream_conflicts);
-	net.addEventListener('change', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
+	bridge.addEventListener('change', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
 	url.addEventListener('input', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
-	const quick = div('uf-quick', [field(_('Controller Wi-Fi'), wlan,
+	const quick = div('uf-quick', [field(_('Dedicated AP uplink'), bridge), field(_('Controller Wi-Fi'), wlan,
 		_('Choose a native personal or OWE network assigned to the E7. Create a secondary AP here or select an unused, disabled AP.')), bandFields, uplinkNote,
 		...(old.auto_provision ? [E('small', { 'class': 'uf-provision-state' }, t(provisionState))] : [])]);
 	const manual = div('uf-manual', [
@@ -560,6 +566,7 @@ function showSettings(d, reload) {
 	switchMode();
 	const err = E('p', { 'class': 'uf-error', role: 'alert' });
 	const errors = { network: _('Select an available management interface.'),
+		controller_config: _('Wait for the adopted E7 to receive Wi-Fi settings from the UCG.'),
 		version: _('Use three or four numeric components, for example 8.8.14.20179.'),
 		binding: _('Select one independent AP at most per band and enter its controller WLAN ID.'),
 		slot: _('The chosen secondary AP is no longer available. Reopen settings to refresh.'),
@@ -570,7 +577,8 @@ function showSettings(d, reload) {
 	urlField.append(urlHelp, urlError);
 	const form = E('fieldset', { 'class': 'uf-settings' }, [
 		E('label', { 'class': 'uf-check' }, [enabled, t(_('Enable UniFi agent'))]),
-		urlField, field(_('Management interface'), net),
+		urlField, field(_('Management interface'), net, d.paired && (d.inform_age == null || d.inform_age > 120)
+			? _('If the E7 went offline after switching interfaces, select the interface used for adoption. Set the dedicated AP uplink below.') : null),
 		div('uf-field', [E('label', { 'class': 'uf-check' }, [wired, t(_('Show BPI-R4 as a wired client'))]),
 			E('small', {}, t(_('Requests a separate DHCP address on the Ethernet uplink. The gateway can list BPI-R4 alongside the adopted E7.')))]),
 		field(_('Reported E7 firmware'), version, _('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version)),
@@ -583,9 +591,11 @@ function showSettings(d, reload) {
 		const sections = auto && old.auto_provision && !targetsEdited ? old.sections.slice() : auto ? targets.map(f => f.value).filter(Boolean) :
 			manualMode ? checks.filter(c => c.field.checked).map(c => c.section) : [];
 		const cfg = { enabled: enabled.checked, wired_host: wired.checked, inform_url: url.value.trim(), firmware_version: version.value.trim(),
-			management_network: net.value, auto_provision: auto, wlan_id: auto ? wlan.value : manualMode ? wid.value.trim() : '', sections: sections.sort() };
+			management_network: net.value, provision_network: auto ? bridge.value : old.provision_network || '',
+			auto_provision: auto, wlan_id: auto ? wlan.value : manualMode ? wid.value.trim() : '', sections: sections.sort() };
 		if (cfg.enabled && !cfg.inform_url) return invalidUrl();
-		if (auto && (!cfg.wlan_id || !sections.length)) throw new Error(errors[cfg.wlan_id ? 'slot' : 'controller_wlan']);
+		if (auto && (!cfg.wlan_id || !sections.length))
+			throw new Error(errors[!d.settings_received ? 'controller_config' : cfg.wlan_id ? 'slot' : 'controller_wlan']);
 		const reply = await send(() => configure(JSON.stringify(previous), JSON.stringify(cfg)));
 		if (reply.error === 'url') return invalidUrl();
 		if (reply.error === 'paired_url') return invalidUrl(_('The saved adoption belongs to another controller. Complete re-adoption before changing this URL.'));

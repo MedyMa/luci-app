@@ -10,17 +10,17 @@ from ipaddress import IPv6Address
 from urllib.parse import urlsplit
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
-from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_INFORM, MODEL, STATE, binding_signature, endpoint,
-                   firmware_version, local, locked, run, state_for)
+from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL, STATE, binding_signature,
+                   contact_record, endpoint, firmware_version, inform_mac, inform_receipt, local, locked, run, state_for)
 from telemetry import wireless_report
-from wired import NET, controller_bridge_error, interface, read, wired_uplink
+from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
 
 METHODS = {"status": {}, "configure": {"previous": "", "settings": ""},
            "set_model": {"mac": "", "previous": "", "model": ""}}
 FLAGS = ("enabled", "wired_host", "auto_provision")
-OPTIONS = ("inform_url", "management_network", "firmware_version", "wlan_id")
+OPTIONS = ("inform_url", "management_network", "provision_network", "firmware_version", "wlan_id")
 INIT = "/etc/init.d/be14-ucg"
 
 
@@ -42,15 +42,21 @@ def network_interfaces():
             if re.fullmatch(r"[A-Za-z0-9_]+", row.get("interface", ""))}
 
 
-def inform_status(url, mac):
-    try:
-        target, sender, version, stamp = json.loads(LAST_INFORM.read_text())
-        now = int(time.time())
-        if mac and sender == mac and target == url and type(stamp) is int and 0 < stamp <= now:
-            return {"last_inform": stamp, "inform_age": now - stamp, "last_version": version}
-    except (OSError, TypeError, ValueError):
-        pass
-    return {}
+def provision_uplinks(interfaces, route, url):
+    bridges, matches = {}, []
+    for name, row in interfaces.items():
+        dev = row.get("l3_device") or row.get("device")
+        addresses = [a.get("address") for a in row.get("ipv4-address", []) if a.get("address")]
+        if not (row.get("up") and addresses and interface(dev) and (NET / dev / "bridge").is_dir()):
+            continue
+        bridges[name] = dev
+        if dev == route.get("dev") and (not route.get("prefsrc") or route["prefsrc"] in addresses):
+            matches.append(name)
+    if len(matches) == 1:
+        host = urlsplit(url).hostname
+        if host and ":" not in host and route.get("gateway") in (None, host):
+            return bridges, matches[0]
+    return bridges, None
 
 
 def station_mode(row):
@@ -64,7 +70,11 @@ def status():
     board = ubus("system", "board")
     svc = ubus("service", "list", {"name": "be14-ucg"}).get("be14-ucg", {})
     interfaces = network_interfaces()
+    route = controller_route(cfg["inform_url"])
+    bridges, suggested = provision_uplinks(interfaces, route, cfg["inform_url"])
+    provision = cfg["provision_network"] or (suggested if not cfg["auto_provision"] else None) or cfg["management_network"]
     out = dict(settings=cfg, networks=sorted(interfaces), model=MODEL, default_version=DEFAULT_VERSION,
+               provision_network=provision, provision_bridges=bridges,
                board=board.get("model"), hostname=board.get("hostname"), system=(board.get("release") or {}).get("description"),
                running=any(i.get("running") for name, i in svc.get("instances", {}).items() if name != "wired_host"),
                wired_host=wired_host_status() if cfg["enabled"] and cfg["wired_host"] else {},
@@ -83,7 +93,7 @@ def status():
     if out["paired"] and out["settings_received"]:
         out["controller_wlans"] = state.get("automatic_wlans", [])
     try:
-        snap = local("overview")
+        snap = local("overview", provision_network=provision)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         out["radio_error"] = True
         iface = interfaces.get(cfg["management_network"], {})
@@ -91,9 +101,19 @@ def status():
         addresses = iface.get("ipv4-address") or []
         snap = dict(url=cfg["inform_url"], management_device=dev, ip=addresses[0].get("address") if addresses else None,
                     mac=read(NET / dev / "address").lower() if interface(dev) else None)
-    out.update(uplink=wired_uplink(snap), management_device=snap.get("management_device"), ip=snap.get("ip"), mac=snap.get("mac"))
+    out.update(uplink=wired_uplink(snap, route), management_device=snap.get("management_device"), ip=snap.get("ip"), mac=snap.get("mac"))
     if out["paired"]:
-        out.update(inform_status(cfg["inform_url"], out["mac"]))
+        receipt = inform_receipt(cfg["inform_url"])
+        try:
+            out["mac"] = inform_mac(snap, state, receipt)
+        except ValueError:
+            out["state_error"] = True
+        if not out.get("state_error") and receipt and receipt["mac"] == out["mac"]:
+            out.update(receipt, inform_age=int(time.time()) - receipt["last_inform"])
+        if "inform_age" not in out or out["inform_age"] > 120:
+            failure = contact_record(LAST_FAILURE, cfg["inform_url"])
+            if failure and failure[0] == out["mac"] and time.time() - failure[2] <= 180:
+                out["inform_error"] = failure[1]
     if out.get("radio_error"):
         return out
     try:
@@ -157,8 +177,13 @@ def check(cfg, before):
     except ValueError:
         return {"error": "version"}
     network_changed = cfg["management_network"] != before["management_network"]
-    if network_changed and cfg["management_network"] not in network_interfaces():
-        return {"error": "network"}
+    bridge_changed = cfg["provision_network"] != before["provision_network"]
+    if network_changed or bridge_changed:
+        interfaces = network_interfaces()
+        if network_changed and cfg["management_network"] not in interfaces:
+            return {"error": "network"}
+        if bridge_changed and cfg["provision_network"] and cfg["provision_network"] not in interfaces:
+            return {"error": "upstream_device"}
     if STATE.exists() and url != before["inform_url"]:
         try:
             state_for(url)
@@ -171,7 +196,7 @@ def check(cfg, before):
         any(not isinstance(s, str) or not re.fullmatch(pattern, s) for s in selected)):
         return {"error": "binding"}
     if (selected != before["sections"] or wid != before["wlan_id"] or automatic != before["auto_provision"]
-            or (automatic and (network_changed or (cfg["enabled"] and not before["enabled"])))):
+            or (automatic and (network_changed or bridge_changed or (cfg["enabled"] and not before["enabled"])))):
         if bool(wid) != bool(selected) or (wid and not valid_wlan_id(wid)):
             return {"error": "binding"}
         if automatic:
@@ -179,16 +204,17 @@ def check(cfg, before):
                 return {"error": "binding"}
             state = state_for(url)
             if state.get("wlan_model") != MODEL or state["key"] == FACTORY_KEY:
-                return {"error": "controller_wlan"}
-            snap = local("overview", network=cfg["management_network"], stations=False)
+                return {"error": "controller_config"}
+            snap = local("overview", network=cfg["management_network"],
+                         provision_network=cfg["provision_network"] or cfg["management_network"], stations=False)
             snap["url"] = url
             issue = controller_bridge_error(snap)
             if issue:
                 if issue == "upstream_dhcp" and snap.get("upstream_conflicts"):
                     return {"error": issue, "upstream_conflicts": snap["upstream_conflicts"]}
                 return {"error": issue}
-            if network_changed and (not snap.get("mac") or snap["mac"] != local("overview", stations=False).get("mac")):
-                return {"error": "upstream_identity"}
+            if not snap.get("ip") or not snap.get("mac"):
+                return {"error": "network"}
             slots = {s["section"]: s["band"] for s in snap["slots"]} if snap["slots"] else {}
             bands = {slots.get(s) for s in selected}
             if None in bands or len(bands) != len(selected):
@@ -244,6 +270,9 @@ def configure(args):
     with locked(blocking=False):
         old = settings()
         previous = json.loads(args["previous"])
+        # An open tab from the previous release has no dedicated uplink field.
+        if isinstance(previous, dict) and "provision_network" not in previous and "provision_network" not in change:
+            previous["provision_network"] = change["provision_network"] = old["provision_network"]
         if (old != previous and old != change) or run(["/sbin/uci", "-q", "changes", "be14_ucg"]).strip():
             return {"error": "conflict"}
         error = check(change, old)

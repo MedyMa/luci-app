@@ -368,8 +368,26 @@ msgstr "新建独立 AP"
 msgid "Controller Wi-Fi"
 msgstr "UCG Wi-Fi"
 
+msgid "Dedicated AP uplink"
+msgstr "独立 AP 上联网桥"
+
+msgid "Inform returned HTTP %s"
+msgstr "Inform 返回 HTTP %s"
+
+msgid "Invalid inform response"
+msgstr "Inform 应答校验失败"
+
+msgid "Inform connection failed"
+msgstr "Inform 连接失败"
+
+msgid "If the E7 went offline after switching interfaces, select the interface used for adoption. Set the dedicated AP uplink below."
+msgstr "若 E7 在切换接口后离线，请选回采用时的管理接口。新 Wi-Fi 的上联网桥可在下方单独选择。"
+
+msgid "Wait for the adopted E7 to receive Wi-Fi settings from the UCG."
+msgstr "请等已采用的 E7 收到 UCG 下发的 Wi-Fi 配置后再选择。"
+
 msgid "No active network device was found for %s."
-msgstr "管理接口 %s 当前没有可用的网络设备。"
+msgstr "上联接口 %s 当前没有可用的网络设备。"
 
 msgid "%s is not a network bridge. Select the bridge connected to the UCG."
 msgstr "%s 当前不是网桥。请选择连接 UCG 的上联网桥。"
@@ -385,9 +403,6 @@ msgstr "当前到 UCG 的路由未通过 %s 直连。"
 
 msgid "The UCG could not be confirmed as the client gateway on %s. Check the gateway assigned by DHCP."
 msgstr "未能确认 %s 上的客户端网关是 UCG。请核对 DHCP 分配的网关地址。"
-
-msgid "%s uses a different management MAC. Select the interface of the adopted E7."
-msgstr "%s 的管理 MAC 与已采用的 E7 不同。请选择采用 E7 时使用的管理接口。"
 
 msgid "Could not verify the uplink for %s."
 msgstr "暂时无法核实 %s 的上联状态。"
