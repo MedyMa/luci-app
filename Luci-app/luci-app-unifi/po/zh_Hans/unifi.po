@@ -134,8 +134,20 @@ msgstr "未启动"
 msgid "Enable UniFi agent"
 msgstr "启用 UniFi 代理"
 
-msgid "Enter a controller IP URL ending in /inform."
-msgstr "请输入包含控制器 IP 且以 /inform 结尾的地址。"
+msgid "Controller connection"
+msgstr "控制器连接"
+
+msgid "Device identity"
+msgstr "设备标识"
+
+msgid "Controller IP address"
+msgstr "控制器 IP 地址"
+
+msgid "Enter an IP to use HTTP port 8080, or paste the full inform URL."
+msgstr "只填 IP 将使用 HTTP 8080 端口，也可粘贴完整的 Inform 地址。"
+
+msgid "Enter a controller IP such as 192.168.1.1, or a valid HTTP(S) inform URL."
+msgstr "请填写控制器 IP，例如 192.168.1.1，也可填写完整的 HTTP 或 HTTPS Inform 地址。"
 
 msgid "Enter a printable model name of up to 96 bytes."
 msgstr "请输入不超过 96 字节的设备型号。"

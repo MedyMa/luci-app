@@ -106,6 +106,18 @@ jobs:
             test "${#files[@]}" -eq 1
             cp "${files[0]}" artifacts/
           done
+          # Check the shipped stylesheet after LuCI's packaging filters run.
+          asset=www/luci-static/resources/view/unifi/style.css
+          dest="$RUNNER_TEMP/unifi-ui"
+          mkdir -p "$dest"
+          if [[ "$FORMAT" == ipk ]]; then
+            tar -xzOf artifacts/luci-app-unifi_*.ipk ./data.tar.gz | tar -xzC "$dest" "./$asset"
+          else
+            sdk/staging_dir/host/bin/apk extract --allow-untrusted --no-chown --destination "$dest" artifacts/luci-app-unifi-*.apk
+          fi
+          for bound in min-width max-width; do
+            grep -Eq "@container[[:space:]]+unifi[[:space:]]*[(][[:space:]]*$bound[[:space:]]*:" "$dest/$asset"
+          done
           (cd artifacts && sha256sum * > SHA256SUMS)
 
       - uses: actions/upload-artifact@v7.0.1

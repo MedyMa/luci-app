@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from ipaddress import IPv6Address
+from urllib.parse import urlsplit
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
 from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_INFORM, MODEL, STATE, binding_signature, endpoint,
@@ -184,8 +186,43 @@ def check(cfg, before):
     return None
 
 
+def expand_inform(value):
+    """Accept an IP shorthand while preserving an explicitly supplied endpoint."""
+    if not isinstance(value, str) or len(value) > 250:
+        raise ValueError("url")
+    value = value.strip()
+    if not value:
+        return ""
+    if not value.isprintable() or any(c.isspace() for c in value) or "?" in value or "#" in value:
+        raise ValueError("url")
+    shorthand = "://" not in value
+    if shorthand:
+        host, sep, path = value.partition("/")
+        if host.count(":") > 1 and not host.startswith("["):
+            host = "[" + str(IPv6Address(host)) + "]"
+        value = "http://" + host + sep + path
+    parts = urlsplit(value)
+    if (not parts.netloc or parts.netloc.endswith(":") or
+            (parts.netloc.startswith("[") and not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", parts.netloc))):
+        raise ValueError("url")
+    if not shorthand and parts.path == "/inform":
+        return value
+    port = parts.port
+    authority = parts.netloc
+    if port is None and parts.scheme == "http" and (shorthand or parts.path in ("", "/")):
+        authority += ":8080"
+    path = "/inform" if parts.path in ("", "/", "/inform/") else parts.path
+    return parts._replace(netloc=authority, path=path).geturl()
+
+
 def configure(args):
     change = json.loads(args["settings"])
+    if not isinstance(change, dict) or "inform_url" not in change:
+        return {"error": "settings"}
+    try:
+        change["inform_url"] = expand_inform(change["inform_url"])
+    except ValueError:
+        return {"error": "url"}
     with locked(blocking=False):
         old = settings()
         previous = json.loads(args["previous"])
@@ -213,8 +250,8 @@ def configure(args):
         run([INIT, "enable"])
         run([INIT, "reload"])
     except (OSError, subprocess.SubprocessError):
-        return {"error": "service", "saved": True}
-    return {"saved": True}
+        return {"error": "service", "saved": True, "inform_url": change["inform_url"]}
+    return {"saved": True, "inform_url": change["inform_url"]}
 
 
 def set_model(args):
