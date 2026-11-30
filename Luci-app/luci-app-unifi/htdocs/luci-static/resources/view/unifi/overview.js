@@ -6,6 +6,9 @@
 
 const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', expect: { '': {} } });
 const configure = rpc.declare({ object: 'luci.unifi', method: 'configure', nobatch: true, params: ['previous', 'settings'], expect: { '': {} } });
+const getDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_info', expect: { '': {} } });
+const applyDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_apply', nobatch: true, params: ['change'], expect: { '': {} } });
+const directProgress = rpc.declare({ object: 'luci.unifi', method: 'direct_progress', params: ['request'], expect: { '': {} } });
 const setModel = rpc.declare({ object: 'luci.unifi', method: 'set_model', nobatch: true, params: ['mac', 'previous', 'model'], expect: { '': {} } });
 const bands = { ng: '2.4 GHz', na: '5 GHz', '6e': '6 GHz' };
 const unknown = '—';
@@ -326,8 +329,8 @@ function radioWidth(r) {
 	return r.configured_width ? _('%s MHz (configured)').format(r.configured_width) : unknown;
 }
 
-function showSaveDialog(title, apply, form, error, submit, reload) {
-	const cancel = btn(_('Cancel'), 'btn cbi-button', ui.hideModal);
+function showSaveDialog(title, apply, form, error, submit, reload, back = ui.hideModal, minWait = 1) {
+	const cancel = btn(_('Cancel'), 'btn cbi-button', back);
 	const save = btn(apply ? _('Save and apply') : _('Save'),
 		apply ? 'btn cbi-button cbi-button-apply important' : 'btn cbi-button cbi-button-save', async () => {
 		if (save.disabled) return;
@@ -337,7 +340,7 @@ function showSaveDialog(title, apply, form, error, submit, reload) {
 
 		// Only an explicit busy reply guarantees that this attempt wrote nothing.
 		async function send(request) {
-			const timeout = (apply ? Math.max(1, Number(L.env.apply_rollback) || 90) : 30) * 1000;
+			const timeout = (apply ? Math.max(minWait, Number(L.env.apply_rollback) || 90) : 30) * 1000;
 			const deadline = Date.now() + timeout;
 			progress = E('p', { role: 'status' });
 			const update = () => {
@@ -372,7 +375,7 @@ function showSaveDialog(title, apply, form, error, submit, reload) {
 				if (progress?.isConnected) {
 					const done = E('p', { role: 'status' }, apply ? _('Configuration changes applied.') : _('Settings saved.'));
 					ui.showModal(null, [done], 'alert-message', 'notice');
-					window.setTimeout(() => { if (done.isConnected) ui.hideModal(); }, (L.env.apply_display ?? 1.5) * 1000);
+					window.setTimeout(() => { if (done.isConnected) back(); }, (L.env.apply_display ?? 1.5) * 1000);
 				}
 				reload(true);
 			}
@@ -387,6 +390,7 @@ function showSaveDialog(title, apply, form, error, submit, reload) {
 	const buttons = div('right', [cancel, t(' '), save]);
 	function openForm() { ui.showModal(title, [form, buttons]); }
 	openForm();
+	return openForm;
 }
 
 function editModel(client, reload) {
@@ -518,6 +522,88 @@ function keepReadingPosition(detail, visuals, draw, switching) {
 	draw();
 	const shift = anchor.getBoundingClientRect().top - wanted;
 	if (scrolled && Math.abs(shift) > 1) scroll.scrollTop += shift;
+}
+
+async function showDirectWifi(back, reload) {
+	const title = _('Local Wi-Fi via UCG');
+	const pending = E('p', { 'class': 'spinning' }, t(_('Loading…')));
+	ui.showModal(title, [pending]);
+	const d = await getDirect().catch(() => ({}));
+	if (!pending.isConnected) return;
+	if (!Array.isArray(d.profiles)) {
+		ui.showModal(title, [E('p', {}, t(_('Could not read the local Wi-Fi configuration.'))), btn(_('Back'), 'btn cbi-button', back)]);
+		return;
+	}
+	const field = (name, control) => E('label', { 'class': 'uf-field' }, [E('span', {}, t(name)), control]);
+	const action = E('select', {}, [E('option', { value: '' }, t(_('Create a direct Wi-Fi network'))),
+		...d.profiles.map(p => E('option', { value: p.id }, t(_('Remove %s').format(p.ssid) + ' · ' + p.bands.map(b => bands[b]).join(' / '))))]);
+	const ssid = E('input', { type: 'text', value: d.aps.some(a => a.ssid === 'BPI-R4-UCG') ? '' : 'BPI-R4-UCG',
+		maxlength: 32, autocomplete: 'off', spellcheck: 'false' });
+	const key = E('input', { type: 'password', autocomplete: 'new-password', maxlength: 63 });
+	const available = Object.keys(bands).filter(b => d.bands[b]);
+	const checks = available.map(b => {
+		const input = E('input', { type: 'checkbox', value: b });
+		input.checked = b === (available.includes('na') ? 'na' : available[0]);
+		return { b, input, node: E('label', { 'class': 'uf-check' }, [input, t(bands[b])]) };
+	});
+	const upstream = d.issue === 'native_vlan' ? _('The uplink has no verified native VLAN for a new Wi-Fi interface.') :
+		d.issue === 'upstream_dhcp' ? _('A local DHCP or IPv6 service is active on the UCG uplink.') :
+		_('Save the UCG inform address and connect the R4 to a bridge where the UCG is the client gateway.');
+	const errors = { credentials: _('Enter a Wi-Fi name of up to 32 bytes and a WPA3 password of 8–63 printable ASCII characters.'),
+		slot: _('No spare wireless interface on the selected bands.'),
+		duplicate: _('A local AP already uses this Wi-Fi name.'), conflict: _('The wireless configuration changed. Reopen this dialog.'),
+		uplink_changed: _('The uplink changed before the Wi-Fi could be confirmed.'),
+		readback: _('The wireless interface did not reach the requested state. The change was rolled back.') };
+	const create = div('uf-slot-fields', [
+		E('small', {}, t(d.issue ? upstream : _('%s · %s · Gateway %s').format(d.network, d.bridge, d.gateway))),
+		field(_('Wi-Fi name (SSID)'), ssid), field(_('WPA3-Personal password'), key),
+		div('uf-field', [E('span', {}, t(_('Radio bands'))), ...checks.map(c => c.node)]),
+		E('small', {}, t(available.length || d.issue ? _('Clients on this Wi-Fi use the UCG gateway. Your existing Wi-Fi keeps its current gateway and PassWall rules. The selected radios may briefly reconnect.') : errors.slot))
+	]);
+	const removal = E('small');
+	function select() {
+		create.hidden = !!action.value;
+		removal.hidden = !action.value;
+		if (action.value) removal.textContent = _('Clients using %s will disconnect.').format(d.profiles.find(p => p.id === action.value).ssid);
+	}
+	action.addEventListener('change', select);
+	select();
+	const err = E('p', { 'class': 'uf-error', role: 'alert' });
+	const form = E('fieldset', { 'class': 'uf-settings' }, [
+		...(d.profiles.length ? [field(_('Action'), action)] : []), create, removal,
+		...(d.aps.length ? [E('details', {}, [E('summary', {}, t(_('Current Wi-Fi paths'))),
+			...d.aps.map(a => div('uf-field', [t(a.ssid + ' · ' + bands[a.band]), E('small', {}, t(
+				[a.ifname, a.bridge, a.direct ? _('UCG uplink') : null].filter(Boolean).join(' → ')))])),
+			...(d.masquerade ? [E('p', {}, E('small', {}, t(_('The R4 uplink has IPv4 masquerading configured. Translated connections share the R4 address.'))))] : []),
+			...(d.proxy ? [E('p', {}, E('small', {}, t(_('PassWall is enabled on the R4. For proxied connections the UCG sees the proxy endpoint.'))))] : [])])] : []), err
+	]);
+	let request = d.request;
+	showSaveDialog(title, true, form, err, async send => {
+		const profile = d.profiles.find(p => p.id === action.value);
+		const change = profile ? { action: 'remove', id: profile.id, revision: profile.revision } :
+			{ action: 'create', ssid: ssid.value, key: key.value, bands: checks.filter(c => c.input.checked).map(c => c.b),
+				network: d.network, bridge: d.bridge, gateway: d.gateway };
+		if (!profile) {
+			if (d.issue) throw new Error(upstream);
+			if (!change.bands.length) throw new Error(errors.slot);
+			if (!ssid.value.trim() || new TextEncoder().encode(ssid.value).length > 32 || !/^[ -~]{8,63}$/.test(key.value))
+				throw new Error(errors.credentials);
+		}
+		change.request = request;
+		let started = false;
+		const result = await send(async () => {
+			const reply = started ? await directProgress(request).catch(() => ({ state: 'working' })) :
+				await applyDirect(JSON.stringify(change)).catch(() => ({ error: 'busy' }));
+			if (reply.state === 'working') { started = true; return { error: 'busy' }; }
+			return reply.state === 'done' ? { saved: true } : reply;
+		});
+		if (!result.saved) {
+			request = (await getDirect()).request;
+			throw new Error(errors[result.error] || (result.error?.startsWith('upstream_') || result.error === 'native_vlan' ? upstream : _('Could not apply settings.')));
+		}
+		key.value = '';
+		return true;
+	}, reload, back, 90);
 }
 
 function showSettings(d, reload) {
@@ -663,6 +749,7 @@ function showSettings(d, reload) {
 		service: _('Settings were saved. The agent could not reload. Tap Save and apply to retry.') };
 	const urlField = field(_('Controller inform URL'), url);
 	urlField.append(urlHelp, urlError);
+	let reopen;
 	const form = E('fieldset', { 'class': 'uf-settings' }, [
 		E('label', { 'class': 'uf-check' }, [enabled, t(_('Enable UniFi agent'))]),
 		urlField, field(_('Management interface'), net, d.paired && (d.inform_age == null || d.inform_age > 120)
@@ -672,9 +759,10 @@ function showSettings(d, reload) {
 		field(_('Reported E7 firmware'), version, _('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version)),
 		E('details', { open: true }, [E('summary', {}, t(_('WLAN provisioning'))),
 			field(_('Provisioning mode'), mode), quick, manual]),
+		btn(_('Local Wi-Fi via UCG'), 'btn cbi-button cbi-button-action', () => showDirectWifi(reopen, reload)),
 		err
 	]);
-	showSaveDialog(_('UniFi settings'), true, form, err, async send => {
+	reopen = showSaveDialog(_('UniFi settings'), true, form, err, async send => {
 		const auto = mode.value === 'auto', manualMode = mode.value === 'manual';
 		const uplinkChanged = !old.auto_provision || net.value !== old.management_network || bridge.value !== provisionNet;
 		let wlanId = '', sections = [];
@@ -777,7 +865,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=22' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=23' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

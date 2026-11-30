@@ -463,3 +463,78 @@ msgstr "请到「网络 → 接口 → %s → DHCP 服务器」检查 %s。"
 
 msgid "To use UCG for client addresses, disable the listed services on this uplink."
 msgstr "要让 UCG 给客户端分配地址，请在此上联关闭列出的服务。"
+
+msgid "Local Wi-Fi via UCG"
+msgstr "本地直连 UCG 的 Wi-Fi"
+
+msgid "Could not read the local Wi-Fi configuration."
+msgstr "读取本地 Wi-Fi 配置失败。"
+
+msgid "Create a direct Wi-Fi network"
+msgstr "新增直连 Wi-Fi"
+
+msgid "Remove %s"
+msgstr "移除 %s"
+
+msgid "The uplink has no verified native VLAN for a new Wi-Fi interface."
+msgstr "无法确认新无线接口与 UCG 上联使用同一个原生 VLAN。"
+
+msgid "A local DHCP or IPv6 service is active on the UCG uplink."
+msgstr "上联网桥已有本地 DHCP 或 IPv6 地址分配服务。"
+
+msgid "Save the UCG inform address and connect the R4 to a bridge where the UCG is the client gateway."
+msgstr "请先保存 UCG 的 Inform 地址，并确认 R4 通过网桥直连 UCG，由 UCG 提供客户端网关。"
+
+msgid "Enter a Wi-Fi name of up to 32 bytes and a WPA3 password of 8–63 printable ASCII characters."
+msgstr "Wi-Fi 名称最多 32 字节。WPA3 密码需为 8 至 63 个可打印的 ASCII 字符。"
+
+msgid "No spare wireless interface on the selected bands."
+msgstr "请选择有空余无线接口的频段。"
+
+msgid "A local AP already uses this Wi-Fi name."
+msgstr "本地已有 AP 使用此 Wi-Fi 名称，请更换名称。"
+
+msgid "The wireless configuration changed. Reopen this dialog."
+msgstr "无线配置已有其他更改，请重新打开此窗口。"
+
+msgid "The uplink changed before the Wi-Fi could be confirmed."
+msgstr "验证 Wi-Fi 时上联发生变化，本次更改已撤回。"
+
+msgid "The wireless interface did not reach the requested state. The change was rolled back."
+msgstr "无线接口未进入预期状态，本次更改已撤回。"
+
+msgid "%s · %s · Gateway %s"
+msgstr "%s · %s · 网关 %s"
+
+msgid "Wi-Fi name (SSID)"
+msgstr "Wi-Fi 名称（SSID）"
+
+msgid "WPA3-Personal password"
+msgstr "WPA3 个人密码"
+
+msgid "Radio bands"
+msgstr "无线频段"
+
+msgid "Clients on this Wi-Fi use the UCG gateway. Your existing Wi-Fi keeps its current gateway and PassWall rules. The selected radios may briefly reconnect."
+msgstr "新 Wi-Fi 由 UCG 分配地址并提供网关。原 Wi-Fi 沿用现有网关和 PassWall 规则。应用时所选频段可能短暂重连。"
+
+msgid "Clients using %s will disconnect."
+msgstr "连接 %s 的终端将断开。"
+
+msgid "Current Wi-Fi paths"
+msgstr "当前 Wi-Fi 接入路径"
+
+msgid "UCG uplink"
+msgstr "UCG 上联"
+
+msgid "Loading…"
+msgstr "正在读取…"
+
+msgid "Back"
+msgstr "返回"
+
+msgid "The R4 uplink has IPv4 masquerading configured. Translated connections share the R4 address."
+msgstr "R4 上联已配置 IPv4 地址伪装。经 NAT 转换的连接共用 R4 的上联地址。"
+
+msgid "PassWall is enabled on the R4. For proxied connections the UCG sees the proxy endpoint."
+msgstr "R4 已启用 PassWall。命中代理规则时，UCG 看到的是到代理节点的连接。"

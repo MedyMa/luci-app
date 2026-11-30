@@ -12,20 +12,19 @@ from urllib.parse import urlsplit
 sys.path.insert(0, "/usr/lib/be14-ucg")
 from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL, STATE, binding_signature,
                    contact_record, endpoint, firmware_version, inform_mac, inform_receipt, local, locked, run, state_for)
+import direct_wifi
+from direct_wifi import network_interfaces, provision_uplinks, ubus
 from telemetry import wireless_report
 from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
 
 METHODS = {"status": {}, "configure": {"previous": "", "settings": ""},
+           "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
            "set_model": {"mac": "", "previous": "", "model": ""}}
 FLAGS = ("enabled", "wired_host", "auto_provision")
 OPTIONS = ("inform_url", "management_network", "provision_network", "firmware_version", "wlan_id")
 INIT = "/etc/init.d/be14-ucg"
-
-
-def ubus(obj, method, args=None):
-    return json.loads(run(["/bin/ubus", "call", obj, method, json.dumps(args or {})]))
 
 
 def settings():
@@ -35,28 +34,6 @@ def settings():
     sections = raw.get("section", [])
     values["sections"] = sorted([sections] if isinstance(sections, str) else sections)
     return values
-
-
-def network_interfaces():
-    return {row["interface"]: row for row in ubus("network.interface", "dump").get("interface", [])
-            if re.fullmatch(r"[A-Za-z0-9_]+", row.get("interface", ""))}
-
-
-def provision_uplinks(interfaces, route, url):
-    bridges, matches = {}, []
-    for name, row in interfaces.items():
-        dev = row.get("l3_device") or row.get("device")
-        addresses = [a.get("address") for a in row.get("ipv4-address", []) if a.get("address")]
-        if not (row.get("up") and addresses and interface(dev) and (NET / dev / "bridge").is_dir()):
-            continue
-        bridges[name] = dev
-        if dev == route.get("dev") and (not route.get("prefsrc") or route["prefsrc"] in addresses):
-            matches.append(name)
-    if len(matches) == 1:
-        host = urlsplit(url).hostname
-        if host and ":" not in host and route.get("gateway") in (None, host):
-            return bridges, matches[0]
-    return bridges, None
 
 
 def station_mode(row):
@@ -337,6 +314,13 @@ if __name__ == "__main__":
             request = json.load(sys.stdin)
             if sys.argv[2] == "status":
                 result = status()
+            elif sys.argv[2] == "direct_info":
+                result = direct_wifi.info()
+            elif sys.argv[2] == "direct_apply":
+                change = json.loads(request["change"])
+                result = direct_wifi.start(change) if isinstance(change, dict) else {"error": "invalid"}
+            elif sys.argv[2] == "direct_progress":
+                result = direct_wifi.progress(request["request"])
             elif sys.argv[2] == "set_model":
                 result = set_model(request)
             else:
