@@ -12,7 +12,6 @@
 	--uf-teal: #177178;
 	--uf-violet: #7755ad;
 	--uf-focus: var(--focus-ring, Highlight);
-	--uf-action: #126ac4;
 	color: var(--uf-ink);
 	font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif;
 	font-variant-numeric: tabular-nums;
@@ -71,11 +70,10 @@
 	border-radius: 9px; background: var(--uf-paper); color: var(--uf-ink); cursor: pointer;
 	height: 36px; margin: 0; padding: 0 13px; line-height: 1; font-size: 13px; font-weight: 550; box-shadow: none;
 }
-.uf-page .uf-cmd.uf-primary { color: #fff; background: var(--uf-action); border-color: var(--uf-action); }
 .uf-page .uf-cmd.uf-icon-only { width: 36px; padding: 0; }
 .uf-page .uf-cmd .uf-icon { width: 16px; height: 16px; }
-.uf-page button:hover { filter: brightness(.96); }
-.uf-page button:focus-visible, .uf-settings :focus-visible { outline: 2px solid var(--uf-focus); outline-offset: 2px; }
+.uf-page button:not(.cbi-button):hover { filter: brightness(.96); }
+.uf-page button:not(.cbi-button):focus-visible, .uf-settings :focus-visible { outline: 2px solid var(--uf-focus); outline-offset: 2px; }
 .uf-summary {
 	display: grid; grid-template-columns: minmax(145px,.95fr) minmax(0,4.2fr) auto;
 	grid-template-areas: "identity metrics actions"; align-items: center; gap: 18px;

@@ -116,7 +116,7 @@ function heading(d, reload, openSettings) {
 	const buttons = [E('button', { type: 'button', 'class': 'uf-cmd uf-icon-only',
 		title: _('Refresh'), 'aria-label': _('Refresh'), click: reload }, [icon('refresh')])];
 	if (openSettings && L.hasViewPermission() !== false)
-		buttons.push(btn(_('Settings'), 'uf-cmd uf-primary', openSettings));
+		buttons.push(btn(_('Settings'), 'btn cbi-button cbi-button-apply', openSettings));
 	return div('uf-mast', [div('uf-id', [
 		div('uf-mark', [icon('access-point')]),
 		div('uf-title', [E('h2', {}, t('UniFi')), E('p', {}, t(subtitle(d)))])
@@ -303,44 +303,67 @@ function radioWidth(r) {
 	return r.configured_width ? _('%s MHz (configured)').format(r.configured_width) : unknown;
 }
 
-function saveButtons(label, form, error, submit, reload) {
+function showSaveDialog(title, apply, form, error, submit, reload) {
 	const cancel = btn(_('Cancel'), 'btn cbi-button', ui.hideModal);
-	const save = btn(label, 'btn cbi-button cbi-button-positive important', async () => {
+	const save = btn(apply ? _('Save and apply') : _('Save'),
+		apply ? 'btn cbi-button cbi-button-apply important' : 'btn cbi-button cbi-button-save', async () => {
 		if (save.disabled) return;
 		form.disabled = cancel.disabled = save.disabled = true;
-		save.textContent = _('Saving…');
 		error.textContent = '';
+		let progress;
 
 		// Only an explicit busy reply guarantees that this attempt wrote nothing.
 		async function send(request) {
-			const deadline = Date.now() + 30000;
-			while (true) {
-				let reply;
-				try { reply = await request(); }
-				catch (e) { throw new Error(_('R4 did not confirm the save. Reopen settings to check the current values.')); }
-				if (reply.error !== 'busy') return reply;
-				if (Date.now() >= deadline) throw new Error(_('Another configuration is still being applied. Please try again.'));
-				save.textContent = _('Waiting for agent…');
-				await new Promise(resolve => window.setTimeout(resolve, 1500));
+			const timeout = (apply ? Math.max(1, Number(L.env.apply_rollback) || 90) : 30) * 1000;
+			const deadline = Date.now() + timeout;
+			progress = E('p', { role: 'status' });
+			const update = () => {
+				progress.textContent = apply ? _('Applying configuration changes… %ds').format(
+					Math.max(0, Math.ceil((deadline - Date.now()) / 1000))) : _('Saving…');
+			};
+			update();
+			ui.showModal(null, [progress], 'alert-message', 'notice', 'spinning');
+			const interval = apply ? window.setInterval(update, 1000) : null;
+			let timer;
+			const expired = new Promise((_, reject) => { timer = window.setTimeout(reject, timeout); });
+			try {
+				while (Date.now() < deadline) {
+					let reply;
+					try { reply = await Promise.race([request(), expired]); }
+					catch (e) { throw new Error(_('R4 did not confirm the save. Reopen settings to check the current values.')); }
+					if (reply.error !== 'busy') {
+						if ((!reply.saved || reply.error) && progress.isConnected) openForm();
+						return reply;
+					}
+					await new Promise(resolve => window.setTimeout(resolve, Math.min(1500, Math.max(0, deadline - Date.now()))));
+				}
+				throw new Error(_('Another configuration is still being applied. Please try again.'));
+			} finally {
+				window.clearInterval(interval);
+				window.clearTimeout(timer);
 			}
 		}
 
 		try {
 			if (await submit(send)) {
-				if (save.isConnected) ui.hideModal();
-				ui.addTimeLimitedNotification(null, E('p', {}, _('Settings saved.')), 4000, 'info');
+				if (progress?.isConnected) {
+					const done = E('p', { role: 'status' }, apply ? _('Configuration changes applied.') : _('Settings saved.'));
+					ui.showModal(null, [done], 'alert-message', 'notice');
+					window.setTimeout(() => { if (done.isConnected) ui.hideModal(); }, (L.env.apply_display ?? 1.5) * 1000);
+				}
 				reload(true);
 			}
 		} catch (e) {
+			if (progress?.isConnected) openForm();
 			error.textContent = e.message || _('Could not apply settings.');
 			error.scrollIntoView({ block: 'nearest' });
 		} finally {
 			form.disabled = cancel.disabled = save.disabled = false;
-			save.textContent = label;
 		}
 	});
-	save.setAttribute('aria-live', 'polite');
-	return div('right', [cancel, t(' '), save]);
+	const buttons = div('right', [cancel, t(' '), save]);
+	function openForm() { ui.showModal(title, [form, buttons]); }
+	openForm();
 }
 
 function editModel(client, reload) {
@@ -350,13 +373,33 @@ function editModel(client, reload) {
 	const form = E('fieldset', { 'class': 'uf-settings' }, [
 		E('label', { 'class': 'uf-field' }, [E('span', {}, t(client.mac)), input,
 			E('small', {}, t(_('Enter the model of this device, or leave empty to use discovery.')))]), err]);
-	const buttons = saveButtons(_('Save'), form, err, async send => {
+	showSaveDialog(_('Client model'), false, form, err, async send => {
 		const res = await send(() => setModel(client.mac, manual, input.value.trim()));
 		if (!res.saved) throw new Error(res.error === 'model' ? _('Enter a printable model name of up to 96 bytes.') :
 			_('Client or settings changed. Close and refresh before retrying.'));
 		return true;
 	}, reload);
-	ui.showModal(_('Client model'), [form, buttons]);
+}
+
+// Apple model identifiers published at support.apple.com/102852.
+const macMiniModels = new Map([
+	['Mac16,10', 'Mac mini (2024)'], ['Mac16,11', 'Mac mini (2024)'],
+	['Mac14,3', 'Mac mini (2023)'], ['Mac14,12', 'Mac mini (2023)'],
+	['Macmini9,1', 'Mac mini (M1, 2020)']
+]);
+
+function modelCell(client, reload) {
+	const discovered = client.model_source === 'mdns';
+	const product = discovered && macMiniModels.get(client.model);
+	const name = product || client.model || _('Not identified');
+	let primary = t(name);
+	if (L.hasViewPermission() !== false) {
+		primary = btn(name, 'uf-link', () => editModel(client, reload));
+		primary.title = _('Edit device model');
+	}
+	const source = discovered ? (product ? client.model + ' · mDNS' : 'mDNS') :
+		client.model_source === 'manual' ? _('Manual') : '';
+	return source ? [primary, E('small', {}, t(source))] : [primary];
 }
 
 function clientsPanel(d, band, reload) {
@@ -364,9 +407,7 @@ function clientsPanel(d, band, reload) {
 	const rows = clients.map(c => [
 		[div('uf-client', [clientMark(c), div('', [
 			E('strong', {}, t(c.name || c.mac)), E('small', {}, t(c.name ? c.mac : c.ip))])])],
-		[L.hasViewPermission() === false ? t(c.model || _('Not identified')) :
-			btn(c.model || _('Set model'), 'uf-link', () => editModel(c, reload)),
-			...(c.model_source ? [E('small', {}, t(c.model_source === 'manual' ? _('Manual') : 'mDNS'))] : [])],
+		modelCell(c, reload),
 		t(c.ip || c.ipv6[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
 		[t(c.wifi ? 'Wi-Fi ' + c.wifi : unknown), E('small', {}, t(c.signal != null ? c.signal + ' dBm' : unknown))],
 		[t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))],
@@ -586,7 +627,7 @@ function showSettings(d, reload) {
 			field(_('Provisioning mode'), mode), quick, manual]),
 		err
 	]);
-	const buttons = saveButtons(_('Save and apply'), form, err, async send => {
+	showSaveDialog(_('UniFi settings'), true, form, err, async send => {
 		const auto = mode.value === 'auto', manualMode = mode.value === 'manual';
 		const sections = auto && old.auto_provision && !targetsEdited ? old.sections.slice() : auto ? targets.map(f => f.value).filter(Boolean) :
 			manualMode ? checks.filter(c => c.field.checked).map(c => c.section) : [];
@@ -612,7 +653,6 @@ function showSettings(d, reload) {
 		if (!reply.saved || reply.error) throw new Error(errors[reply.error] || _('Could not apply settings.'));
 		return true;
 	}, reload);
-	ui.showModal(_('UniFi settings'), [form, buttons]);
 }
 
 return view.extend({
@@ -679,7 +719,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=16' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=18' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

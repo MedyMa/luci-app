@@ -269,8 +269,8 @@ msgstr "请选择可用的管理接口。"
 msgid "Select one independent AP at most per band and enter its controller WLAN ID."
 msgstr "每个频段最多选择一个独立 AP，并填写对应的控制器 WLAN ID。"
 
-msgid "Set model"
-msgstr "填写型号"
+msgid "Edit device model"
+msgstr "编辑设备型号"
 
 msgid "Settings"
 msgstr "设置"
@@ -442,9 +442,6 @@ msgstr "%s 的独立 AP 已暂停，BE14 暂不支持该接入策略"
 
 msgid "Saving…"
 msgstr "正在保存…"
-
-msgid "Waiting for agent…"
-msgstr "等待代理完成当前配置…"
 
 msgid "Another configuration is still being applied. Please try again."
 msgstr "代理仍在应用上一项配置，请稍后重试。"
