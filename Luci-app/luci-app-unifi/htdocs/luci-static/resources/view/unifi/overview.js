@@ -329,7 +329,18 @@ function radioWidth(r) {
 	return r.configured_width ? _('%s MHz (configured)').format(r.configured_width) : unknown;
 }
 
-function showSaveDialog(title, apply, form, error, submit, reload, back = ui.hideModal, minWait = 1) {
+function settingsTitle(title, device) {
+	return E('span', { 'class': 'uf-dialog-heading' }, [
+		E('span', { 'class': 'uf-mark' }, [icon('access-point')]),
+		E('span', {}, [E('span', {}, t(title)), ...(device ? [E('small', {}, t(device))] : [])])
+	]);
+}
+
+function settingsGroup(title, children) {
+	return E('section', { 'class': 'uf-settings-group' }, [E('h5', {}, t(title)), ...children]);
+}
+
+function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.hideModal, minWait = 1, layout } = {}) {
 	const cancel = btn(_('Cancel'), 'btn cbi-button', back);
 	const save = btn(apply ? _('Save and apply') : _('Save'),
 		apply ? 'btn cbi-button cbi-button-apply important' : 'btn cbi-button cbi-button-save', async () => {
@@ -372,12 +383,15 @@ function showSaveDialog(title, apply, form, error, submit, reload, back = ui.hid
 
 		try {
 			if (await submit(send)) {
+				const refreshed = reload(true);
 				if (progress?.isConnected) {
 					const done = E('p', { role: 'status' }, apply ? _('Configuration changes applied.') : _('Settings saved.'));
 					ui.showModal(null, [done], 'alert-message', 'notice');
-					window.setTimeout(() => { if (done.isConnected) back(); }, (L.env.apply_display ?? 1.5) * 1000);
+					const displayed = new Promise(resolve => window.setTimeout(resolve, (L.env.apply_display ?? 1.5) * 1000));
+					await Promise.all([refreshed, displayed]);
+					if (done.isConnected) back();
 				}
-				reload(true);
+				else await refreshed;
 			}
 		} catch (e) {
 			if (progress?.isConnected) openForm();
@@ -388,7 +402,12 @@ function showSaveDialog(title, apply, form, error, submit, reload, back = ui.hid
 		}
 	});
 	const buttons = div('right', [cancel, t(' '), save]);
-	function openForm() { ui.showModal(title, [form, buttons]); }
+	const close = layout && E('button', { type: 'button', 'class': 'uf-dialog-close',
+		'aria-label': _('Close'), title: _('Close'), click: () => cancel.click() }, t('×'));
+	function openForm() {
+		if (layout) ui.showModal(title, [close, form, buttons], 'uf-settings-dialog', layout);
+		else ui.showModal(title, [form, buttons]);
+	}
 	openForm();
 	return openForm;
 }
@@ -524,14 +543,73 @@ function keepReadingPosition(detail, visuals, draw, switching) {
 	if (scrolled && Math.abs(shift) > 1) scroll.scrollTop += shift;
 }
 
+function settingsCategories(items, error) {
+	const buttons = items.map(({ key, label }) => E('button', { type: 'button', id: 'uf-category-' + key,
+		'aria-controls': 'uf-settings-' + key, click: () => select(key) }, t(label)));
+	const nav = E('nav', { 'class': 'uf-settings-nav', 'aria-label': _('Settings categories') }, buttons);
+	const panels = items.map(({ key, sections }) => E('section', { id: 'uf-settings-' + key,
+		'class': 'uf-settings-panel', 'aria-labelledby': 'uf-category-' + key }, sections));
+	const content = div('uf-settings-content', [...panels, error]);
+	const form = E('fieldset', { 'class': 'uf-settings uf-settings-layout' }, [nav, content]);
+	form.addEventListener('input', () => { error.textContent = ''; });
+	let current;
+	function select(key) {
+		if (current === key) return;
+		current = key;
+		error.textContent = '';
+		items.forEach((item, i) => {
+			const active = item.key === key;
+			panels[i].hidden = !active;
+			if (active) buttons[i].setAttribute('aria-current', 'page');
+			else buttons[i].removeAttribute('aria-current');
+			if (active && item.onShow) item.onShow();
+		});
+		content.scrollTop = 0;
+	}
+	select(items[0].key);
+	return { form, select };
+}
+
+function localWifiSettings(reload, back) {
+	const manage = btn(_('Configure direct Wi-Fi'), 'btn cbi-button cbi-button-action', () => showDirectWifi(() => {
+		back();
+		loadPaths();
+		manage.focus({ preventScroll: true });
+	}, reload));
+	const paths = div('uf-paths', []);
+	const local = settingsGroup(_('Local Wi-Fi via UCG'), [
+		E('p', {}, t(_('Create a separate SSID that uses the UCG gateway, or remove one you created here.'))), manage]);
+	function loadPaths() {
+		const loading = E('small', { role: 'status' }, t(_('Loading…')));
+		paths.replaceChildren(loading);
+		getDirect().then(d => {
+			if (loading.parentNode !== paths) return;
+			if (!Array.isArray(d.aps) || d.issue === 'unavailable') throw new Error();
+			const entries = d.aps.map(a => E('li', {}, [
+				div('uf-path-ssid', [E('strong', {}, t(a.ssid)), E('small', {}, t(bands[a.band]))]),
+				E('span', { 'class': 'uf-path-route' }, t([a.ifname, a.bridge, a.direct ? _('UCG uplink') : null].filter(Boolean).join(' → ')))]));
+			paths.replaceChildren(entries.length ? E('ul', {}, entries) : E('small', {}, t(_('No wireless interfaces reported.'))),
+				...(d.masquerade ? [E('small', {}, t(_('The R4 uplink has IPv4 masquerading configured. Translated connections share the R4 address.')))] : []),
+				...(d.proxy ? [E('small', {}, t(_('PassWall is enabled on the R4. For proxied connections the UCG sees the proxy endpoint.')))] : []));
+		}).catch(() => {
+			if (loading.parentNode === paths) paths.replaceChildren(
+				E('small', { role: 'alert' }, t(_('Could not read the local Wi-Fi configuration.'))),
+				btn(_('Retry'), 'btn cbi-button', loadPaths));
+		});
+	}
+	return { key: 'advanced', label: _('Advanced options'), sections: [local, settingsGroup(_('Current Wi-Fi paths'), [paths])],
+		onShow: loadPaths };
+}
+
 async function showDirectWifi(back, reload) {
 	const title = _('Local Wi-Fi via UCG');
 	const pending = E('p', { 'class': 'spinning' }, t(_('Loading…')));
-	ui.showModal(title, [pending]);
+	const goBack = div('right', [btn(_('Back'), 'btn cbi-button', back)]);
+	ui.showModal(title, [pending, goBack]);
 	const d = await getDirect().catch(() => ({}));
 	if (!pending.isConnected) return;
 	if (!Array.isArray(d.profiles)) {
-		ui.showModal(title, [E('p', {}, t(_('Could not read the local Wi-Fi configuration.'))), btn(_('Back'), 'btn cbi-button', back)]);
+		ui.showModal(title, [E('p', {}, t(_('Could not read the local Wi-Fi configuration.'))), goBack]);
 		return;
 	}
 	const field = (name, control) => E('label', { 'class': 'uf-field' }, [E('span', {}, t(name)), control]);
@@ -569,16 +647,10 @@ async function showDirectWifi(back, reload) {
 	action.addEventListener('change', select);
 	select();
 	const err = E('p', { 'class': 'uf-error', role: 'alert' });
-	const form = E('fieldset', { 'class': 'uf-settings' }, [
-		...(d.profiles.length ? [field(_('Action'), action)] : []), create, removal,
-		...(d.aps.length ? [E('details', {}, [E('summary', {}, t(_('Current Wi-Fi paths'))),
-			...d.aps.map(a => div('uf-field', [t(a.ssid + ' · ' + bands[a.band]), E('small', {}, t(
-				[a.ifname, a.bridge, a.direct ? _('UCG uplink') : null].filter(Boolean).join(' → ')))])),
-			...(d.masquerade ? [E('p', {}, E('small', {}, t(_('The R4 uplink has IPv4 masquerading configured. Translated connections share the R4 address.'))))] : []),
-			...(d.proxy ? [E('p', {}, E('small', {}, t(_('PassWall is enabled on the R4. For proxied connections the UCG sees the proxy endpoint.'))))] : [])])] : []), err
-	]);
+	const form = E('fieldset', { 'class': 'uf-settings uf-direct-form' }, [
+		...(d.profiles.length ? [field(_('Action'), action)] : []), create, removal, err]);
 	let request = d.request;
-	showSaveDialog(title, true, form, err, async send => {
+	showSaveDialog(settingsTitle(title), true, form, err, async send => {
 		const profile = d.profiles.find(p => p.id === action.value);
 		const change = profile ? { action: 'remove', id: profile.id, revision: profile.revision } :
 			{ action: 'create', ssid: ssid.value, key: key.value, bands: checks.filter(c => c.input.checked).map(c => c.b),
@@ -603,7 +675,7 @@ async function showDirectWifi(back, reload) {
 		}
 		key.value = '';
 		return true;
-	}, reload, back, 90);
+	}, reload, { back, minWait: 90, layout: 'uf-direct-dialog' });
 }
 
 function showSettings(d, reload) {
@@ -626,6 +698,7 @@ function showSettings(d, reload) {
 		urlError.textContent = '';
 	}
 	function invalidUrl(message = _('Enter a controller IP such as 192.168.1.1, or a valid HTTP(S) inform URL.')) {
+		categories.select('basic');
 		url.setAttribute('aria-invalid', 'true');
 		urlError.textContent = message;
 		window.requestAnimationFrame(() => url.focus());
@@ -726,14 +799,15 @@ function showSettings(d, reload) {
 	showUplink(d.upstream_error, false, d.upstream_conflicts);
 	bridge.addEventListener('change', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
 	url.addEventListener('input', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
-	const quick = div('uf-quick', [field(_('Dedicated AP uplink'), bridge), field(_('Controller Wi-Fi'), wlan,
+	const bridgeField = field(_('Dedicated AP uplink'), bridge);
+	const quick = settingsGroup(_('Controller Wi-Fi'), [field(_('Wi-Fi name (SSID)'), wlan,
 		_('Choose a native personal or OWE network assigned to the E7. Create a secondary AP here or select an unused, disabled AP.')), bandFields, uplinkNote,
 		...(old.auto_provision ? [E('small', { 'class': 'uf-provision-state' }, t(provisionState))] : [])]);
-	const manual = div('uf-manual', [
+	const manual = settingsGroup(_('Manual binding'), [
 		field(_('Controller WLAN ID'), wid, _('Leave unbound to report existing SSIDs. Select independent BSS interfaces to allow provisioning.')),
 		...(checks.length ? checks.map(c => c.node) : [E('small', {}, t(_('No eligible independent BSS interfaces.')))])]);
 	function switchMode() {
-		quick.hidden = mode.value !== 'auto';
+		bridgeField.hidden = quick.hidden = mode.value !== 'auto';
 		manual.hidden = mode.value !== 'manual';
 	}
 	mode.addEventListener('change', switchMode);
@@ -750,19 +824,21 @@ function showSettings(d, reload) {
 	const urlField = field(_('Controller inform URL'), url);
 	urlField.append(urlHelp, urlError);
 	let reopen;
-	const form = E('fieldset', { 'class': 'uf-settings' }, [
-		E('label', { 'class': 'uf-check' }, [enabled, t(_('Enable UniFi agent'))]),
-		urlField, field(_('Management interface'), net, d.paired && (d.inform_age == null || d.inform_age > 120)
-			? _('If the E7 went offline after switching interfaces, select the interface used for adoption. Set the dedicated AP uplink below.') : null),
-		div('uf-field', [E('label', { 'class': 'uf-check' }, [wired, t(_('Show BPI-R4 as a wired client'))]),
+	const connection = settingsGroup(_('Controller connection'), [
+		E('label', { 'class': 'uf-check' }, [enabled, t(_('Enable UniFi agent'))]), urlField,
+		field(_('Management interface'), net, d.paired && (d.inform_age == null || d.inform_age > 120)
+			? _('If the E7 went offline after switching interfaces, select the interface used for adoption. The dedicated AP uplink is under Wi-Fi provisioning.') : null)]);
+	const identity = settingsGroup(_('Device identity'), [
+		div('uf-check-field', [E('label', { 'class': 'uf-check' }, [wired, t(_('Show BPI-R4 as a wired client'))]),
 			E('small', {}, t(_('Requests a separate DHCP address on the Ethernet uplink. The gateway can list BPI-R4 alongside the adopted E7.')))]),
-		field(_('Reported E7 firmware'), version, _('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version)),
-		E('details', { open: true }, [E('summary', {}, t(_('WLAN provisioning'))),
-			field(_('Provisioning mode'), mode), quick, manual]),
-		btn(_('Local Wi-Fi via UCG'), 'btn cbi-button cbi-button-action', () => showDirectWifi(reopen, reload)),
-		err
-	]);
-	reopen = showSaveDialog(_('UniFi settings'), true, form, err, async send => {
+		field(_('Reported E7 firmware'), version, _('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version))]);
+	const provisioning = settingsGroup(_('WLAN provisioning'), [field(_('Provisioning mode'), mode), bridgeField]);
+	const categories = settingsCategories([
+		{ key: 'basic', label: _('Basic settings'), sections: [connection, identity] },
+		{ key: 'wifi', label: _('Wi-Fi provisioning'), sections: [provisioning, quick, manual] },
+		localWifiSettings(reload, () => reopen())
+	], err);
+	reopen = showSaveDialog(settingsTitle(_('UniFi settings'), subtitle(d)), true, categories.form, err, async send => {
 		const auto = mode.value === 'auto', manualMode = mode.value === 'manual';
 		const uplinkChanged = !old.auto_provision || net.value !== old.management_network || bridge.value !== provisionNet;
 		let wlanId = '', sections = [];
@@ -781,8 +857,10 @@ function showSettings(d, reload) {
 			management_network: net.value, provision_network: auto && uplinkChanged ? bridge.value : old.provision_network || '',
 			auto_provision: auto, wlan_id: wlanId, sections: sections.sort() };
 		if (cfg.enabled && !cfg.inform_url) return invalidUrl();
-		if (auto && (!cfg.wlan_id || !sections.length))
+		if (auto && (!cfg.wlan_id || !sections.length)) {
+			categories.select('wifi');
 			throw new Error(errors[!d.settings_received ? 'controller_config' : cfg.wlan_id ? 'slot' : 'controller_wlan']);
+		}
 		const reply = await send(() => configure(JSON.stringify(previous), JSON.stringify(cfg)));
 		if (reply.error === 'url') return invalidUrl();
 		if (reply.error === 'paired_url') return invalidUrl(_('The saved adoption belongs to another controller. Complete re-adoption before changing this URL.'));
@@ -791,14 +869,21 @@ function showSettings(d, reload) {
 			previous = cfg;
 		}
 		if (Object.prototype.hasOwnProperty.call(uplinkMessages, reply.error)) {
-			form.querySelector('details').open = true;
+			categories.select('wifi');
 			showUplink(reply.error, true, reply.upstream_conflicts);
 			uplinkNote.scrollIntoView({ block: 'nearest' });
 			return false;
 		}
-		if (!reply.saved || reply.error) throw new Error(errors[reply.error] || _('Could not apply settings.'));
+		if (!reply.saved || reply.error) {
+			if (reply.error === 'version' || reply.error === 'network') {
+				categories.select('basic');
+				window.requestAnimationFrame(() => (reply.error === 'version' ? version : net).focus());
+			}
+			else if (['controller_config', 'binding', 'slot', 'controller_wlan'].includes(reply.error)) categories.select('wifi');
+			throw new Error(errors[reply.error] || _('Could not apply settings.'));
+		}
 		return true;
-	}, reload);
+	}, reload, { layout: 'uf-category-dialog' });
 }
 
 return view.extend({
@@ -865,7 +950,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=23' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=24' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

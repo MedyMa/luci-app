@@ -377,8 +377,8 @@ msgstr "Inform 应答校验失败"
 msgid "Inform connection failed"
 msgstr "Inform 连接失败"
 
-msgid "If the E7 went offline after switching interfaces, select the interface used for adoption. Set the dedicated AP uplink below."
-msgstr "若 E7 在切换接口后离线，请选回采用时的管理接口。新 Wi-Fi 的上联网桥可在下方单独选择。"
+msgid "If the E7 went offline after switching interfaces, select the interface used for adoption. The dedicated AP uplink is under Wi-Fi provisioning."
+msgstr "若 E7 在切换接口后离线，请选回采用时的管理接口。独立 AP 的上联网桥在「Wi-Fi 下发」中设置。"
 
 msgid "Wait for the adopted E7 to receive Wi-Fi settings from the UCG."
 msgstr "请等已采用的 E7 收到 UCG 下发的 Wi-Fi 配置后再选择。"
@@ -538,3 +538,30 @@ msgstr "R4 上联已配置 IPv4 地址伪装。经 NAT 转换的连接共用 R4 
 
 msgid "PassWall is enabled on the R4. For proxied connections the UCG sees the proxy endpoint."
 msgstr "R4 已启用 PassWall。命中代理规则时，UCG 看到的是到代理节点的连接。"
+
+msgid "Settings categories"
+msgstr "设置分类"
+
+msgid "Basic settings"
+msgstr "基本设置"
+
+msgid "Controller connection"
+msgstr "控制器连接"
+
+msgid "Device identity"
+msgstr "设备标识"
+
+msgid "Wi-Fi provisioning"
+msgstr "Wi-Fi 下发"
+
+msgid "Advanced options"
+msgstr "高级选项"
+
+msgid "Configure direct Wi-Fi"
+msgstr "配置直连 Wi-Fi"
+
+msgid "Create a separate SSID that uses the UCG gateway, or remove one you created here."
+msgstr "可新增使用 UCG 网关的独立 Wi-Fi，也可移除在这里创建的 Wi-Fi。"
+
+msgid "Retry"
+msgstr "重试"
