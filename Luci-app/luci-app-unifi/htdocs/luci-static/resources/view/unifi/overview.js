@@ -237,7 +237,6 @@ function distribution(d, active, select, current) {
 				...(r?.up ? [E('span', { 'class': 'uf-compact-label' }, t(_('Channel') + ' '))] : []),
 				t(channel), ...(width ? [E('small', {}, t(width))] : [])
 			]),
-			trafficPair(aps),
 			E('span', { 'class': 'uf-band-count', title: _('Associated clients') }, [
 				E('span', { 'class': 'uf-band-meter', 'aria-hidden': 'true' }, [
 					E('i', { style: 'width:' + (100 * share) + '%' })]), t(r?.clients)])
@@ -269,7 +268,7 @@ function distribution(d, active, select, current) {
 			E('small', { 'class': 'uf-caption' }, t(caption))]),
 		div('uf-composition-body', [ring, div('uf-legend', [
 			E('div', { 'class': 'uf-band-columns', 'aria-hidden': 'true' }, [
-				_('Band / SSID'), _('Channel / width'), _('RX / TX bytes'), _('Associations')
+				_('Band / SSID'), _('Channel / width'), _('Associations')
 			].map(label => E('span', {}, t(label)))), ...legend
 		])])]);
 }
@@ -735,7 +734,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=19' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=20' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

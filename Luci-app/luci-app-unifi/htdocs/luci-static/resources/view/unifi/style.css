@@ -108,8 +108,7 @@
 .uf-metrics .uf-tx dd, .uf-table small.uf-sent { color: var(--uf-green); }
 
 .uf-visuals { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; }
-.uf-topology, .uf-composition { padding: 18px var(--uf-space); }
-.uf-topology { display: flex; flex-direction: column; }
+.uf-topology, .uf-composition { display: flex; flex-direction: column; gap: 12px; padding: 18px var(--uf-space); }
 .uf-card-head { flex-wrap: wrap; min-height: 24px; }
 .uf-chip { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; padding: 3px 8px; border-radius: 30px; color: var(--uf-muted); background: var(--uf-wash); font-size: 11px; line-height: 1.4; font-weight: 550; }
 .uf-chip i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
@@ -203,7 +202,6 @@
 	45% { opacity: .65; }
 	68%, 100% { transform: scale(1.25); opacity: 0; }
 }
-.uf-topology { gap: 12px; }
 .uf-host { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--uf-line); }
 .uf-host .uf-icon { width: 16px; height: 16px; color: var(--uf-blue); }
 .uf-host strong { font-size: 12px; font-weight: 550; }.uf-host small { margin-inline-start: auto; }
@@ -215,9 +213,7 @@
 .uf-client-mark[data-kind=laptop], .uf-client-mark[data-kind=desktop] { color: var(--uf-blue); }
 .uf-client-mark[data-kind=speaker], .uf-client-mark[data-kind=television] { color: var(--uf-violet); }
 
-.uf-composition {
-	display: flex; flex-direction: column; gap: 10px; container: unifi-bands / inline-size;
-}
+.uf-composition { container: unifi-bands / inline-size; }
 .uf-composition .uf-caption { text-align: end; }
 .uf-composition-body {
 	flex: 1; display: grid; grid-template-columns: clamp(60px, 22%, 132px) minmax(0,1fr);
@@ -238,7 +234,7 @@
 .uf-page [data-band="6e"] { --band-color: var(--uf-band-6e); }
 .uf-page .uf-legend-row {
 	display: grid; grid-template-columns: minmax(0,1fr) auto;
-	grid-template-areas: "name count" "channel channel" "aps aps" "traffic traffic";
+	grid-template-areas: "name count" "channel channel" "aps aps";
 	align-items: baseline; gap: 2px 6px; width: 100%; min-width: 0; min-height: 44px; height: auto;
 	margin: 0; padding: 8px 6px; text-align: start; line-height: 1.35; white-space: normal;
 	border: 0; border-bottom: 1px solid var(--uf-line); border-radius: 0;
@@ -259,14 +255,13 @@
 .uf-band-ap bdi { font-size: 12px; }
 .uf-band-channel { grid-area: channel; color: var(--uf-muted); font-size: 12px; overflow-wrap: anywhere; }
 .uf-band-channel small::before { content: " · "; }
-.uf-legend-row .uf-traffic-pair { grid-area: traffic; }
 .uf-band-count { grid-area: count; display: flex; justify-content: end; align-items: center; gap: 7px; font-size: 14px; font-weight: 600; }
 .uf-band-meter { display: none; width: 32px; height: 5px; border-radius: 3px; overflow: hidden; background: var(--uf-line); }
 .uf-band-meter i { display: block; height: 100%; border-radius: inherit; background: var(--band-color); }
-@container unifi-bands (min-width: 536px) {
+@container unifi-bands (min-width: 424px) {
 	.uf-band-columns, .uf-page .uf-legend-row {
-		display: grid; grid-template-columns: minmax(0,1.7fr) minmax(0,.86fr) minmax(0,1.04fr) minmax(55px,.67fr);
-		grid-template-areas: "id channel traffic count"; column-gap: 9px; align-items: center;
+		display: grid; grid-template-columns: minmax(0,1.8fr) minmax(0,1fr) minmax(55px,.55fr);
+		grid-template-areas: "id channel count"; column-gap: 9px; align-items: center;
 	}
 	.uf-band-columns { padding: 0 6px 7px; border-bottom: 1px solid var(--uf-line); color: var(--uf-muted); font-size: 12px; line-height: 1.4; }
 	.uf-band-columns span:last-child { text-align: end; }
@@ -277,7 +272,6 @@
 	.uf-band-channel { color: var(--uf-ink); font-size: 13px; }
 	.uf-band-channel small { display: block; }
 	.uf-band-channel small::before { content: none; }
-	.uf-legend-row .uf-traffic-pair { flex-direction: column; }
 	.uf-band-meter { display: block; }
 }
 .uf-traffic-pair { display: flex; flex-wrap: wrap; gap: 1px 9px; font-size: 11px; }
@@ -375,7 +369,7 @@
 	.uf-metrics dt .uf-icon { padding: 7px; }
 	.uf-metrics > :first-child { border-inline-start: 1px solid var(--uf-line); }
 	.uf-page .uf-metrics dd { font-size: clamp(21px, 1.9vw, 28px); }
-	.uf-visuals { grid-template-columns: minmax(0,.85fr) minmax(0,1.45fr); }
+	.uf-visuals { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 @container unifi (max-width: 980px) {
 	.uf-graph { max-width: 580px; align-self: center; }
@@ -407,7 +401,7 @@
 }
 @supports not (container-type: inline-size) {
 	@media (min-width: 1160px) {
-		.uf-visuals { grid-template-columns: minmax(0,.85fr) minmax(0,1.45fr); }
+		.uf-visuals { grid-template-columns: repeat(2,minmax(0,1fr)); }
 	}
 	@media (max-width: 640px) {
 		.uf-page .uf-metrics, .uf-page .uf-facts { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
