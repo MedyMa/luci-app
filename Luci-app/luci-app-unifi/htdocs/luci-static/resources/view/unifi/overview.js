@@ -580,12 +580,11 @@ function showSettings(d, reload) {
 		...wlans.map(w => {
 			const item = option(w.id, w.ssid + ' · ' + (w.in_use ? _('SSID already in use') : w.bands.map(b => bands[b]).join(' / ')));
 			item.disabled = w.in_use;
+			item.selected = old.auto_provision && w.id === old.wlan_id;
 			return item;
 		})]);
-	if (old.auto_provision && !wlans.some(w => w.id === old.wlan_id)) wlan.appendChild(option(old.wlan_id, old.wlan_id));
-	wlan.value = old.auto_provision ? old.wlan_id : '';
 	const bandFields = div('uf-slot-fields');
-	let targets = [], targetsEdited = false;
+	let targets = [], bindingEdited = false;
 	function chooseTargets() {
 		const selected = wlans.find(w => w.id === wlan.value);
 		targets = [];
@@ -598,12 +597,12 @@ function showSettings(d, reload) {
 			const saved = old.auto_provision && old.wlan_id === selected.id;
 			select.value = (saved ? slots.find(s => old.sections.includes(s.section)) : slots.find(s => s.create))?.section || '';
 			select.disabled = !slots.length;
-			select.addEventListener('change', () => { targetsEdited = true; });
+			select.addEventListener('change', () => { bindingEdited = true; });
 			targets.push(select);
 			bandFields.appendChild(field(bands[b], select));
 		}
 	}
-	wlan.addEventListener('change', () => { targetsEdited = true; chooseTargets(); });
+	wlan.addEventListener('change', () => { bindingEdited = true; chooseTargets(); });
 	chooseTargets();
 	let provisionState = d.withdrawn ? _('WLAN withdrawn by controller') : d.provisioned ?
 		_('Controller Wi-Fi applied') : _('Waiting for an applicable controller configuration');
@@ -677,11 +676,22 @@ function showSettings(d, reload) {
 	]);
 	showSaveDialog(_('UniFi settings'), true, form, err, async send => {
 		const auto = mode.value === 'auto', manualMode = mode.value === 'manual';
-		const sections = auto && old.auto_provision && !targetsEdited ? old.sections.slice() : auto ? targets.map(f => f.value).filter(Boolean) :
-			manualMode ? checks.filter(c => c.field.checked).map(c => c.section) : [];
+		const uplinkChanged = !old.auto_provision || net.value !== old.management_network || bridge.value !== provisionNet;
+		let wlanId = '', sections = [];
+		if (auto && old.auto_provision && !bindingEdited) {
+			// The controller can reassign a withdrawn WLAN. Keep its binding across unrelated saves.
+			wlanId = old.wlan_id;
+			sections = old.sections.slice();
+		} else if (auto) {
+			wlanId = wlan.value;
+			sections = targets.map(f => f.value).filter(Boolean);
+		} else if (manualMode) {
+			wlanId = wid.value.trim();
+			sections = checks.filter(c => c.field.checked).map(c => c.section);
+		}
 		const cfg = { enabled: enabled.checked, wired_host: wired.checked, inform_url: url.value.trim(), firmware_version: version.value.trim(),
-			management_network: net.value, provision_network: auto ? bridge.value : old.provision_network || '',
-			auto_provision: auto, wlan_id: auto ? wlan.value : manualMode ? wid.value.trim() : '', sections: sections.sort() };
+			management_network: net.value, provision_network: auto && uplinkChanged ? bridge.value : old.provision_network || '',
+			auto_provision: auto, wlan_id: wlanId, sections: sections.sort() };
 		if (cfg.enabled && !cfg.inform_url) return invalidUrl();
 		if (auto && (!cfg.wlan_id || !sections.length))
 			throw new Error(errors[!d.settings_received ? 'controller_config' : cfg.wlan_id ? 'slot' : 'controller_wlan']);
@@ -767,7 +777,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=21' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=22' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });
