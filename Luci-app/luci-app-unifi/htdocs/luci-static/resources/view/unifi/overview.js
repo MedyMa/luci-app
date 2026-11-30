@@ -300,8 +300,8 @@ function dataTable(columns, rows, empty) {
 function radiosPanel(d) {
 	if (!d.radios.length)
 		return E('p', { 'class': 'uf-empty' }, t(d.radio_error ? _('Radio data could not be read.') : _('No radios reported.')));
-	return div('uf-radios', d.radios.map(r => E('section', { 'class': 'uf-radio-group' }, [
-		div('uf-radio-head', [E('h4', {}, t(bands[r.band])),
+	return div('uf-radios', d.radios.map(r => E('section', { 'class': 'uf-radio-group', 'data-band': r.band }, [
+		div('uf-radio-head', [E('h4', {}, [icon('radio'), t(bands[r.band])]),
 			chip(r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
 		E('dl', { 'class': 'uf-radio-facts' }, [
 			metric(_('Channel'), r.channel), metric(_('Configured mode'), r.configured),
@@ -312,8 +312,10 @@ function radiosPanel(d) {
 				div('uf-ap-identity', [E('bdi', {}, t(ap.ssid)), E('small', { dir: 'ltr' },
 					t([ap.ifname, ap.bssid?.toUpperCase()].filter(Boolean).join(' · ')))]),
 				chip(ap.matched ? _('Matched') : _('Unmatched'), ap.matched ? 'ok' : ''),
-				E('small', { 'class': 'uf-ap-clients' }, t(_('Associated clients') + ' ' + (ap.clients ?? unknown))),
-				trafficPair([ap])
+				div('uf-ap-stats', [
+					E('small', {}, t(_('Associated clients') + ' ' + (ap.clients ?? unknown))),
+					trafficPair([ap])
+				])
 			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
 }
@@ -441,16 +443,47 @@ function clientsPanel(d, band, reload) {
 
 function detailPanel(change, clear, reload) {
 	const tabs = [['clients', _('Associated clients')], ['radios', _('Radios')], ['device', _('Device information')]];
-	const buttons = tabs.map(([key, name]) => E('button', { type: 'button', 'data-panel': key,
-		'aria-controls': 'uf-detail-body', click: () => change(key) }, t(name)));
+	const buttons = tabs.map(([key, name]) => E('button', { type: 'button', role: 'tab', id: 'uf-tab-' + key,
+		'data-panel': key, 'aria-controls': 'uf-panel-' + key, click: () => change(key) }, t(name)));
+	const bodies = tabs.map(([key]) => E('div', { role: 'tabpanel', id: 'uf-panel-' + key,
+		'aria-labelledby': 'uf-tab-' + key, tabindex: 0 }));
+	const strip = E('div', { 'class': 'uf-tabs', role: 'tablist', 'aria-label': _('Access point management'),
+		keydown: navigate }, buttons);
 	const filter = btn('', 'uf-filter', clear);
-	const head = div('uf-detail-head', [div('uf-tabs', buttons), filter]);
-	const body = E('div', { id: 'uf-detail-body' });
-	const panel = E('section', { 'class': 'uf-card uf-detail' }, [head, body]);
+	const head = div('uf-detail-head', [strip, filter]);
+	const panel = E('section', { 'class': 'uf-card uf-detail' }, [head, ...bodies]);
+
+	function navigate(event) {
+		const index = buttons.indexOf(event.target);
+		if (index < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+		const forward = getComputedStyle(strip).direction === 'rtl' ? -1 : 1;
+		let next;
+		switch (event.key) {
+		case 'ArrowRight': next = index + forward; break;
+		case 'ArrowLeft': next = index - forward; break;
+		case 'Home': next = 0; break;
+		case 'End': next = buttons.length - 1; break;
+		default: return;
+		}
+		event.preventDefault();
+		const button = buttons[(next + buttons.length) % buttons.length];
+		button.focus({ preventScroll: true });
+		change(button.dataset.panel);
+	}
+
 	return { head, panel, update(d, tab, band) {
-		for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.panel === tab));
+		const index = buttons.findIndex(button => button.dataset.panel === tab);
+		strip.style.setProperty('--uf-tab-index', index);
+		buttons.forEach((button, i) => {
+			const active = i === index;
+			button.setAttribute('aria-selected', String(active));
+			button.tabIndex = active ? 0 : -1;
+			bodies[i].hidden = !active;
+			if (!active && bodies[i].firstChild) bodies[i].replaceChildren();
+		});
 		filter.hidden = tab !== 'clients' || !band;
 		if (!filter.hidden) filter.textContent = bands[band] + ' ×';
+		const body = bodies[index];
 		const next = tab === 'device' ? devices(d) : tab === 'radios' ? radiosPanel(d) : clientsPanel(d, band, reload);
 		if (!body.firstElementChild?.isEqualNode(next)) body.replaceChildren(next);
 	} };
@@ -734,7 +767,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=20' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=21' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

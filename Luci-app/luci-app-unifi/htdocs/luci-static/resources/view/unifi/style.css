@@ -279,14 +279,30 @@
 .uf-traffic-pair span + span { color: var(--uf-green); }
 
 .uf-detail { padding: 0 var(--uf-space) 8px; }
-.uf-detail-head { margin-bottom: 9px; flex-wrap: wrap; border-bottom: 1px solid var(--uf-line); }
-.uf-tabs { display: inline-flex; align-items: stretch; gap: 8px; }
+.uf-detail-head { flex-wrap: wrap; padding-block: 14px 12px; }
+.uf-tabs {
+	position: relative; isolation: isolate; display: inline-grid; grid-template-columns: repeat(3,minmax(0,1fr));
+	inline-size: max-content; max-inline-size: 100%; padding: 3px; border-radius: 11px;
+	background: var(--uf-wash); background: color-mix(in srgb, var(--uf-muted) 13%, var(--uf-paper));
+}
+.uf-tabs::before {
+	content: ''; position: absolute; inset-block: 3px; inset-inline-start: 3px; inline-size: calc((100% - 6px) / 3);
+	border: 1px solid var(--uf-line); border-radius: 8px; box-shadow: 0 1px 3px #17284224;
+	background: var(--uf-paper); background: color-mix(in srgb, var(--uf-paper) 76%, white);
+	transform: translateX(calc(var(--uf-tab-index, 0) * var(--uf-tab-step, 100%))); pointer-events: none;
+}
+.uf-tabs:dir(rtl) { --uf-tab-step: -100%; }
+@media (prefers-reduced-motion: no-preference) {
+	.uf-tabs::before { transition: transform 180ms ease-out; }
+}
 .uf-page .uf-tabs button {
-	height: auto; min-height: 46px; padding: 8px 10px; margin: 0; border: 0; border-bottom: 2px solid transparent; border-radius: 0;
-	color: var(--uf-muted); background: transparent; font-size: 14px; line-height: 1.3; cursor: pointer; font-weight: 550;
+	position: relative; min-width: 0; height: auto; min-height: 34px; padding: 6px 14px; margin: 0;
+	border: 0; border-radius: 8px; background: transparent; box-shadow: none; color: var(--uf-muted);
+	font-size: 14px; font-weight: 600; line-height: 1.3; white-space: normal; overflow-wrap: anywhere; cursor: pointer;
 }
 .uf-page .uf-tabs button:hover { color: var(--uf-ink); }
-.uf-page .uf-tabs button[aria-pressed=true] { color: var(--uf-accent-ink); border-bottom-color: var(--uf-accent); font-weight: 650; }
+.uf-page .uf-tabs button[aria-selected=true] { color: var(--uf-accent-ink); }
+.uf-detail [role=tabpanel]:focus-visible { outline: 2px solid var(--uf-focus); outline-offset: 2px; }
 .uf-page .uf-filter { border-radius: 20px; height: 27px; font-size: 12px; }
 .uf-page .uf-filter[hidden] { display: none; }
 .uf-page .uf-table { table-layout: auto; width: 100%; margin: 0; border: 0; border-collapse: collapse; background: transparent; color: inherit; font-size: 14px; }
@@ -305,21 +321,36 @@
 .uf-signal-bars i:nth-child(1) { height: 3px; }.uf-signal-bars i:nth-child(2) { height: 5px; }
 .uf-signal-bars i:nth-child(3) { height: 7px; }.uf-signal-bars i:nth-child(4) { height: 10px; }
 .uf-signal-bars i.on { background: var(--uf-teal); }
-.uf-radio-group { padding: 14px 0; border-top: 1px solid var(--uf-line); }
-.uf-radio-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.uf-page .uf-radio-head h4 { margin: 0; padding: 0; color: inherit; font-family: inherit; font-size: 15px; font-weight: 620; line-height: 1.4; }
-.uf-page .uf-radio-facts { display: grid; grid-template-columns: minmax(0,.7fr) minmax(0,1fr) minmax(0,1.5fr); gap: 10px; margin: 9px 0; }
-.uf-radio-facts dt { font-size: 11px; }.uf-radio-facts dd { margin-top: 2px; font-size: 13px; overflow-wrap: anywhere; }
-.uf-page .uf-aps { padding: 0 10px; list-style: none; border: 1px solid var(--uf-line); border-radius: 9px; }
-.uf-ap { display: grid; grid-template-columns: minmax(0,1fr) auto auto minmax(90px,auto); grid-template-areas: "id match clients traffic"; align-items: center; gap: 5px 12px; padding: 8px 0; }
+.uf-radios {
+	display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 12px; padding-bottom: 6px;
+}
+.uf-radio-group { min-width: 0; padding: 14px; border: 1px solid var(--uf-line); border-radius: 12px; background: var(--uf-paper); }
+.uf-radio-head, .uf-page .uf-radio-head h4 { display: flex; align-items: center; gap: 8px; }
+.uf-radio-head { justify-content: space-between; flex-wrap: wrap; }
+.uf-page .uf-radio-head h4 {
+	margin: 0; padding: 0; color: inherit; font-family: inherit; font-size: 16px; font-weight: 650; line-height: 1.4;
+}
+.uf-radio-head .uf-icon {
+	width: 30px; height: 30px; padding: 6px; border-radius: 8px; color: var(--band-color, var(--uf-accent));
+	background: color-mix(in srgb, currentColor 11%, var(--uf-paper));
+}
+.uf-page .uf-radio-facts {
+	display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); margin-block: 12px 2px; padding: 8px 0;
+	border-radius: 7px; background: var(--uf-wash);
+}
+.uf-radio-facts .uf-metric { padding-inline: 9px; }
+.uf-radio-facts .uf-metric + .uf-metric { border-inline-start: 1px solid var(--uf-line); }
+.uf-radio-facts dt { font-size: 11px; overflow-wrap: anywhere; }
+.uf-radio-facts dd { margin-top: 2px; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.uf-page .uf-aps { padding: 0; list-style: none; }
+.uf-ap { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: start; gap: 5px 8px; padding: 10px 0; }
+.uf-ap:last-child { padding-bottom: 0; }
 .uf-ap + .uf-ap { border-top: 1px solid var(--uf-line); }
-.uf-ap-identity { grid-area: id; min-width: 0; }
+.uf-ap-identity { min-width: 0; }
 .uf-ap-identity bdi { display: block; font-size: 14px; font-weight: 550; }
 .uf-ap-identity small { display: block; overflow-wrap: anywhere; font-size: 11px; }
-.uf-ap .uf-chip { grid-area: match; justify-self: end; }
-.uf-ap-clients { grid-area: clients; text-align: end; }
-.uf-ap .uf-traffic-pair { grid-area: traffic; justify-content: end; }
-.uf-ap-empty { display: block; padding-block: 4px; }
+.uf-ap-stats { grid-column: 1 / -1; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }
+.uf-ap-empty { display: block; padding-top: 10px; overflow-wrap: anywhere; }
 .uf-page .uf-link { background: transparent; color: var(--uf-accent-ink); border: 0; padding: 0; margin: 0; height: auto; font: inherit; text-align: start; cursor: pointer; }
 .uf-page .uf-link:hover { text-decoration: underline; }
 .uf-page .uf-facts { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
@@ -351,10 +382,10 @@
 	.uf-detail { min-height: var(--uf-reading-room, 0px); }
 	.uf-detail-head {
 		position: sticky; top: env(safe-area-inset-top, 0px); z-index: 2;
-		display: block; background: var(--uf-paper);
+		display: block; padding-block: 8px; background: var(--uf-paper);
 	}
-	.uf-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-	.uf-page .uf-tabs button { min-height: 40px; margin: 0; touch-action: manipulation; }
+	.uf-tabs { display: grid; inline-size: 100%; }
+	.uf-page .uf-tabs button { min-height: 44px; padding-inline: 7px; touch-action: manipulation; }
 	.uf-detail-head .uf-filter { margin-block: 4px 6px; }
 }
 @container unifi (min-width: 981px) {
@@ -391,13 +422,7 @@
 	.uf-page .uf-table tbody th { grid-column: 1/-1; }
 	.uf-page .uf-table tbody th, .uf-page .uf-table tbody td { display: block; padding: 0; border: 0; }
 	.uf-page .uf-table td::before { display: block; content: attr(data-label); margin-bottom: 2px; color: var(--uf-muted); font-size: 11px; }
-	.uf-ap { grid-template-columns: minmax(0,1fr) auto; grid-template-areas: "id match" "traffic clients"; }
-	.uf-ap .uf-traffic-pair { justify-content: start; }
 	.uf-page .uf-facts { grid-template-columns: 1fr 1fr; }
-	.uf-page .uf-tabs button { min-height: 38px; padding: 7px 10px; }
-}
-@container unifi (max-width: 340px) {
-	.uf-page .uf-tabs button { padding-inline: 7px; }
 }
 @supports not (container-type: inline-size) {
 	@media (min-width: 1160px) {
@@ -407,12 +432,11 @@
 		.uf-page .uf-metrics, .uf-page .uf-facts { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
 		.uf-metrics > .uf-metric { --uf-inset: 0px; --uf-glyph: 28px; border: 0; }
 		.uf-page .uf-table { display: block; overflow-x: auto; }
-		.uf-ap { grid-template-columns: minmax(0,1fr) auto; grid-template-areas: "id match" "traffic clients"; }
-		.uf-ap .uf-traffic-pair { justify-content: start; }
 	}
 }
 @media (forced-colors: active) {
-	.uf-page .uf-legend-row[aria-pressed=true], .uf-page .uf-tabs button[aria-pressed=true] { border-color: Highlight; }
+	.uf-page .uf-legend-row[aria-pressed=true] { border-color: Highlight; }
+	.uf-tabs::before { border: 2px solid Highlight; }
 	.uf-ring-fill { border: 2px solid CanvasText; -webkit-mask-image: none; mask-image: none; background: Canvas !important; }
 	.uf-signal-bars i.on, .uf-band-meter i { background: CanvasText; forced-color-adjust: none; }
 }
