@@ -336,80 +336,100 @@ function settingsTitle(title, device) {
 	]);
 }
 
-function helpLine(message, id) {
-	return E('p', id ? { id } : {}, t(message));
+function helpLine(message) {
+	return E('p', {}, t(message));
 }
 
-function settingsHelp(title, notes) {
-	const summary = E('summary', { 'aria-label': _('Help for %s').format(title) }, t(_('Help')));
-	const body = div('uf-help-body', notes);
-	const help = E('details', { 'class': 'uf-help', name: 'uf-settings-help' }, [summary, body]);
-	let preview = false, hideTimer;
+function closeSettingsHelp(scope) {
+	const trigger = scope.querySelector('.uf-help-trigger[aria-expanded="true"]');
+	if (!trigger) return;
+	const body = scope.querySelector('#' + trigger.getAttribute('aria-controls'));
+	trigger.setAttribute('aria-expanded', 'false');
+	body.hidden = true;
+	delete body.dataset.side;
+	delete body.dataset.preview;
+}
 
-	function place() {
-		help.removeAttribute('data-side');
-		if (!help.open || !preview) return;
-		help.dataset.side = 'below';
-		const bounds = help.closest('.uf-settings-content, .uf-direct-form').getBoundingClientRect();
-		const header = help.parentElement.getBoundingClientRect();
-		const height = body.getBoundingClientRect().height + 4;
-		if (bounds.bottom - header.bottom >= height) return;
-		if (header.top - bounds.top >= height) help.dataset.side = 'above';
-		else help.removeAttribute('data-side');
+function settingsHelp(id, title, notes) {
+	const body = div('uf-help-body', typeof notes === 'string' ? [helpLine(notes)] : notes);
+	body.id = 'uf-' + id + '-help';
+	body.hidden = true;
+	const trigger = E('button', { type: 'button', 'class': 'uf-help-trigger', 'aria-label': _('Help for %s').format(title),
+		'aria-controls': body.id, 'aria-expanded': 'false' }, [E('span', { 'aria-hidden': 'true' }, t('i'))]);
+	let hideTimer;
+	function open(preview) {
+		window.clearTimeout(hideTimer);
+		if (preview && !body.hidden) return;
+		closeSettingsHelp(trigger.closest('.uf-settings'));
+		body.hidden = false;
+		trigger.setAttribute('aria-expanded', 'true');
+		if (!preview) return;
+		body.dataset.preview = '';
+		// Measure in the scrollable area so the balloon avoids both the footer and clipped edges.
+		body.dataset.side = 'below';
+		const bounds = trigger.closest('.uf-settings-content, .uf-direct-form').getBoundingClientRect();
+		const anchor = trigger.getBoundingClientRect(), host = body.offsetParent;
+		const origin = host.getBoundingClientRect(), box = body.getBoundingClientRect();
+		let top = anchor.bottom + 3;
+		if (top + box.height > bounds.bottom - 4) {
+			if (anchor.top - 3 - box.height < bounds.top + 4) { delete body.dataset.side; return; }
+			top = anchor.top - 3 - box.height;
+			body.dataset.side = 'above';
+		}
+		const left = Math.max(0, Math.min(anchor.left - origin.left, host.clientWidth - box.width));
+		body.style.setProperty('--uf-tip-x', left + 'px');
+		body.style.setProperty('--uf-tip-y', (top - origin.top - host.clientTop) + 'px');
 	}
-	summary.addEventListener('pointerenter', ev => {
-		if (ev.pointerType !== 'mouse' || help.open || !window.matchMedia('(min-width: 701px) and (hover: hover)').matches) return;
-		if (help.closest('.uf-settings').querySelector('.uf-help[open]:not([data-side])')) return;
-		preview = true;
-		help.open = true;
-		place();
+	const canHover = () => window.matchMedia('(hover: hover)').matches;
+	trigger.addEventListener('pointerenter', ev => { if (ev.pointerType === 'mouse' && canHover()) open(true); });
+	trigger.addEventListener('focus', () => { if (canHover() && trigger.matches(':focus-visible')) open(true); });
+	trigger.addEventListener('click', () => {
+		if (body.hidden || body.hasAttribute('data-preview')) open(false);
+		else closeSettingsHelp(trigger.closest('.uf-settings'));
 	});
-	help.addEventListener('pointerenter', () => window.clearTimeout(hideTimer));
-	help.addEventListener('pointerleave', () => {
-		if (preview) hideTimer = window.setTimeout(() => { if (preview) help.open = false; }, 140);
-	});
-	summary.addEventListener('click', ev => {
-		// Pinned help sits in the card so the fields remain available while reading.
-		if (preview && help.open) ev.preventDefault();
-		preview = false;
-		help.removeAttribute('data-side');
-	});
-	help.addEventListener('toggle', () => {
-		if (help.open && help.isConnected) place();
-		else preview = false;
-	});
-	return help;
+	for (const part of [trigger, body]) {
+		part.addEventListener('pointerenter', () => window.clearTimeout(hideTimer));
+		part.addEventListener('pointerleave', () => {
+			if (body.hasAttribute('data-preview')) hideTimer = window.setTimeout(() => {
+				if (body.isConnected && body.hasAttribute('data-preview') && !trigger.matches(':focus-visible'))
+					closeSettingsHelp(trigger.closest('.uf-settings'));
+			}, 150);
+		});
+	}
+	return { trigger, body };
 }
 
 // LuCI handles Escape on the overlay, which also owns focus when help opens on hover.
 function dismissSettingsHelp(ev) {
-	const help = ev.currentTarget.querySelector('.uf-settings-dialog .uf-help[open]');
-	if (!help) return;
+	const form = ev.currentTarget.querySelector('.uf-settings-dialog .uf-settings');
+	const trigger = form?.querySelector('.uf-help-trigger[aria-expanded="true"]');
+	if (!trigger) return;
 	if (ev.type === 'keydown') {
-		if (ev.key === 'Tab') { help.open = false; return; }
+		if (ev.key === 'Tab') { closeSettingsHelp(form); return; }
 		if (ev.key !== 'Escape') return;
 		ev.preventDefault();
 		ev.stopImmediatePropagation();
 	}
-	else if (help.contains(ev.target)) return;
-	help.open = false;
+	else if (trigger.contains(ev.target) || ev.target.closest('.uf-help-body')) return;
+	closeSettingsHelp(form);
 }
 
-function settingsGroup(title, children, notes = []) {
-	const header = div('uf-group-head', [E('h5', {}, t(title))]);
-	if (notes.length) header.appendChild(settingsHelp(title, notes));
-	return E('section', { 'class': 'uf-settings-group' }, [header, ...children]);
+function settingsGroup(title, children, help) {
+	const header = div('uf-form-caption uf-group-head', [E('h5', {}, t(title)), ...(help ? [help.trigger] : [])]);
+	return E('section', { 'class': 'uf-settings-group' }, [header, ...(help ? [help.body] : []), ...children]);
 }
 
-function settingsField(id, title, control, description) {
+function settingsField(id, title, control, notes) {
 	control.id = 'uf-' + id;
+	const help = notes && settingsHelp(id, title, notes);
 	const error = E('small', { id: control.id + '-error', 'class': 'uf-error', role: 'alert' });
-	control.setAttribute('aria-describedby', [description, error.id].filter(Boolean).join(' '));
+	control.setAttribute('aria-describedby', help ? help.body.id + ' ' + error.id : error.id);
 	control.addEventListener('input', () => {
 		control.removeAttribute('aria-invalid');
 		error.textContent = '';
 	});
-	return div('uf-field', [E('label', { for: control.id }, t(title)), control, error]);
+	const caption = div('uf-form-caption', [E('label', { for: control.id }, t(title)), ...(help ? [help.trigger] : [])]);
+	return div('uf-field', [caption, control, error, ...(help ? [help.body] : [])]);
 }
 
 function invalidField(control, message) {
@@ -638,7 +658,7 @@ function settingsCategories(items, error) {
 	let current;
 	function select(key) {
 		if (current === key) return;
-		for (const help of form.querySelectorAll('.uf-help[open]')) help.open = false;
+		closeSettingsHelp(form);
 		current = key;
 		error.textContent = '';
 		items.forEach((item, i) => {
@@ -662,8 +682,10 @@ function localWifiSettings(reload, back) {
 	}, reload));
 	const paths = div('uf-paths', []);
 	const routingNotes = div('uf-help-lines', []);
-	const local = settingsGroup(_('Local Wi-Fi via UCG'), [
-		div('uf-action-row', [E('p', {}, t(_('A separate Wi-Fi uses the UCG gateway. Your existing Wi-Fi keeps its routing rules.'))), manage])]);
+	const localTitle = _('Local Wi-Fi via UCG');
+	const local = settingsGroup(localTitle, [manage], settingsHelp('local-wifi', localTitle,
+		_('A separate Wi-Fi uses the UCG gateway. Your existing Wi-Fi keeps its routing rules.')));
+	local.classList.add('uf-settings-action');
 	function loadPaths() {
 		const loading = E('small', { role: 'status' }, t(_('Loading…')));
 		paths.replaceChildren(loading);
@@ -683,8 +705,10 @@ function localWifiSettings(reload, back) {
 				btn(_('Retry'), 'btn cbi-button', loadPaths));
 		});
 	}
-	return { key: 'advanced', label: _('Advanced options'), sections: [local, settingsGroup(_('Current Wi-Fi paths'), [paths],
-		[helpLine(_('Each row shows the wireless interface and its bridge. “UCG uplink” marks a Wi-Fi bridged directly to the gateway.')), routingNotes])],
+	const title = _('Current Wi-Fi paths');
+	const pathHelp = settingsHelp('paths', title, [
+		helpLine(_('“UCG uplink” means that clients on this Wi-Fi use the UCG as their gateway.')), routingNotes]);
+	return { key: 'advanced', label: _('Advanced options'), sections: [local, settingsGroup(title, [paths], pathHelp)],
 		onShow: loadPaths };
 }
 
@@ -730,12 +754,12 @@ async function showDirectWifi(back, reload) {
 		t(d.issue ? upstream : _('%s · %s · Gateway %s').format(d.network, d.bridge, d.gateway)));
 	const create = settingsGroup(_('Create a direct Wi-Fi network'), [
 		routeNote,
-		settingsField('direct-ssid', _('Wi-Fi name (SSID)'), ssid, 'uf-direct-name-help'),
-		settingsField('direct-key', _('WPA3-Personal password'), key, 'uf-direct-key-help'),
+		settingsField('direct-ssid', _('Wi-Fi name (SSID)'), ssid, nameHelp),
+		settingsField('direct-key', _('WPA3-Personal password'), key, keyHelp),
 		bandGroup,
 		...(d.issue ? [] : [E('small', { 'class': 'uf-note uf-caution' },
 			t(available.length ? _('Applying may briefly disconnect clients on the selected bands.') : errors.slot))])
-	], [helpLine(nameHelp, 'uf-direct-name-help'), helpLine(keyHelp, 'uf-direct-key-help')]);
+	]);
 	const removal = E('small', { 'class': 'uf-note uf-caution' });
 	function select() {
 		create.hidden = !!action.value;
@@ -906,9 +930,12 @@ function showSettings(d, reload) {
 	showUplink(d.upstream_error, false, d.upstream_conflicts);
 	bridge.addEventListener('change', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
 	url.addEventListener('input', () => showUplink(d.upstream_error, false, d.upstream_conflicts));
-	const bridgeField = settingsField('uplink', _('Dedicated AP uplink'), bridge, 'uf-bridge-help uf-uplink-note');
+	const bridgeField = settingsField('uplink', _('Dedicated AP uplink'), bridge,
+		_('Choose the bridge connected to the UCG. The UCG gives clients their IP addresses.'));
 	bridgeField.appendChild(uplinkNote);
-	const wlanField = settingsField('wlan', _('Wi-Fi name (SSID)'), wlan, 'uf-wlan-help');
+	bridge.setAttribute('aria-describedby', bridge.getAttribute('aria-describedby') + ' ' + uplinkNote.id);
+	const wlanField = settingsField('wlan', _('Wi-Fi name (SSID)'), wlan,
+		_('Choose a native personal or OWE network assigned to the E7. Create a secondary AP here or select an unused, disabled AP.'));
 	const selectableWlan = wlans.some(w => !w.in_use);
 	const emptyWlan = d.settings_received ? _('Assign a Wi-Fi with a new name to this E7 in UniFi Network, then reopen settings.') :
 		_('Wait for the adopted E7 to receive Wi-Fi settings from the UCG.');
@@ -917,15 +944,18 @@ function showSettings(d, reload) {
 		wlan.setAttribute('aria-describedby', wlan.getAttribute('aria-describedby') + ' uf-wlan-empty');
 	}
 	const quick = settingsGroup(_('Controller Wi-Fi'), [wlanField, bandFields, reconnectNote,
-		...(old.auto_provision ? [E('small', { 'class': 'uf-provision-state' }, t(provisionState))] : [])],
-		[helpLine(_('Choose a native personal or OWE network assigned to the E7. Create a secondary AP here or select an unused, disabled AP.'), 'uf-wlan-help')]);
+		...(old.auto_provision ? [E('small', { 'class': 'uf-provision-state' }, t(provisionState))] : [])]);
 	const manual = settingsGroup(_('Manual binding'), [
-		settingsField('wlan-id', _('Controller WLAN ID'), wid, 'uf-binding-help'),
-		...(checks.length ? checks.map(c => c.node) : [E('small', {}, t(_('No eligible independent BSS interfaces.')))])],
-		[helpLine(_('Leave unbound to report existing SSIDs. Select independent BSS interfaces to allow provisioning.'), 'uf-binding-help')]);
+		settingsField('wlan-id', _('Controller WLAN ID'), wid, _('Leave unbound to report existing SSIDs. Select independent BSS interfaces to allow provisioning.')),
+		...(checks.length ? checks.map(c => c.node) : [E('small', {}, t(_('No eligible independent BSS interfaces.')))])]);
+	const modeHelp = E('p');
+	const modeDescriptions = { off: _('Report existing Wi-Fi networks to the UCG.'),
+		auto: _('Create or reuse a dedicated AP for the Wi-Fi selected below.'),
+		manual: _('Link a controller WLAN ID to specific local APs.') };
 	function switchMode() {
 		bridgeField.hidden = quick.hidden = mode.value !== 'auto';
 		manual.hidden = mode.value !== 'manual';
+		modeHelp.textContent = modeDescriptions[mode.value];
 	}
 	mode.addEventListener('change', switchMode);
 	switchMode();
@@ -939,7 +969,7 @@ function showSettings(d, reload) {
 		conflict: _('Settings changed in another session. Close and reopen this form.'),
 		service: _('Settings were saved. The agent could not reload. Tap Save and apply to retry.') };
 	let reopen;
-	const managementField = settingsField('management', _('Management interface'), net, 'uf-management-help');
+	const managementField = settingsField('management', _('Management interface'), net, _('Select the interface the E7 uses to reach its controller.'));
 	if (d.paired && (d.inform_age == null || d.inform_age > 120)) {
 		managementField.appendChild(E('small', { id: 'uf-management-note', 'class': 'uf-note uf-caution' },
 			t(_('If the E7 went offline after switching interfaces, select the interface used for adoption. The dedicated AP uplink is under Wi-Fi provisioning.'))));
@@ -947,18 +977,16 @@ function showSettings(d, reload) {
 	}
 	const connection = settingsGroup(_('Controller connection'), [
 		E('label', { 'class': 'uf-check' }, [enabled, t(_('Enable UniFi agent'))]),
-		settingsField('inform', _('Controller inform URL'), url, 'uf-inform-help'), managementField],
-		[helpLine(_('Enter the controller IP, such as 192.168.1.1, to use HTTP on port 8080. You can also paste its full /inform URL.'), 'uf-inform-help'),
-			helpLine(_('Use the management interface that the E7 uses to reach its controller.'), 'uf-management-help')]);
-	wired.setAttribute('aria-describedby', 'uf-wired-help');
+		settingsField('inform', _('Controller inform URL'), url, [
+			helpLine(_('Enter the controller IP to use HTTP port 8080, or paste the full address.')),
+			E('code', { dir: 'ltr' }, t(firstInform))]), managementField]);
+	const wiredTitle = _('Show BPI-R4 as a wired client');
+	const wiredHelp = settingsHelp('wired', wiredTitle, _('BPI-R4 requests its own DHCP address so it appears alongside the E7 in the UCG client list.'));
+	wired.setAttribute('aria-describedby', wiredHelp.body.id);
 	const identity = settingsGroup(_('Device identity'), [
-		E('label', { 'class': 'uf-check' }, [wired, t(_('Show BPI-R4 as a wired client'))]),
-		settingsField('firmware', _('Reported E7 firmware'), version, 'uf-firmware-help')],
-		[helpLine(_('Requests a separate DHCP address on the Ethernet uplink. The gateway can list BPI-R4 alongside the adopted E7.'), 'uf-wired-help'),
-			helpLine(_('Leave empty to use %s. This value is sent to UniFi Network.').format(d.default_version), 'uf-firmware-help')]);
-	const provisioning = settingsGroup(_('WLAN provisioning'), [settingsField('mode', _('Provisioning mode'), mode), bridgeField],
-		[helpLine(_('Report only lists existing Wi-Fi networks. Automatic provisioning creates or uses a dedicated AP for the selected bands.')),
-			helpLine(_('Choose the bridge connected to the UCG. The UCG provides DHCP and identifies client traffic on this Wi-Fi.'), 'uf-bridge-help')]);
+		div('uf-check-field', [div('uf-form-caption', [E('label', { 'class': 'uf-check' }, [wired, t(wiredTitle)]), wiredHelp.trigger]), wiredHelp.body]),
+		settingsField('firmware', _('Reported E7 firmware'), version, _('Leave empty to report %s to the controller.').format(d.default_version))]);
+	const provisioning = settingsGroup(_('WLAN provisioning'), [settingsField('mode', _('Provisioning mode'), mode, [modeHelp]), bridgeField]);
 	const categories = settingsCategories([
 		{ key: 'basic', label: _('Basic settings'), sections: [connection, identity] },
 		{ key: 'wifi', label: _('Wi-Fi provisioning'), sections: [provisioning, quick, manual] },
@@ -1082,7 +1110,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r2' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r3' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

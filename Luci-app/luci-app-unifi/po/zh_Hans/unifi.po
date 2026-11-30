@@ -137,8 +137,8 @@ msgstr "启用 UniFi 代理"
 msgid "Controller IP address"
 msgstr "控制器 IP 地址"
 
-msgid "Enter the controller IP, such as 192.168.1.1, to use HTTP on port 8080. You can also paste its full /inform URL."
-msgstr "可直接填控制器 IP，例如 192.168.1.1，默认使用 HTTP 8080 端口。也可粘贴以 /inform 结尾的完整地址。"
+msgid "Enter the controller IP to use HTTP port 8080, or paste the full address."
+msgstr "只填控制器 IP 即可，默认使用 HTTP 8080 端口。也可以粘贴完整地址。"
 
 msgid "Enter a controller IP such as 192.168.1.1, or a valid HTTP(S) inform URL."
 msgstr "请填写控制器的 IP 地址，例如 192.168.1.1。使用完整地址时，请带上 http:// 或 https://，并以 /inform 结尾。"
@@ -176,8 +176,8 @@ msgstr "已配对 · 应答超时"
 msgid "Radio refresh failed · last sample"
 msgstr "射频刷新失败 · 显示上次数据"
 
-msgid "Leave empty to use %s. This value is sent to UniFi Network."
-msgstr "固件版本留空时，E7 会向 UniFi Network 上报默认版本 %s。"
+msgid "Leave empty to report %s to the controller."
+msgstr "留空时，E7 向控制器上报 %s。"
 
 msgid "Leave unbound to report existing SSIDs. Select independent BSS interfaces to allow provisioning."
 msgstr "留空时上报现有 SSID。绑定独立 BSS 接口后，允许控制器向这些接口下发配置。"
@@ -248,8 +248,8 @@ msgstr "E7 上报固件版本"
 msgid "Reported firmware"
 msgstr "上报的固件版本"
 
-msgid "Requests a separate DHCP address on the Ethernet uplink. The gateway can list BPI-R4 alongside the adopted E7."
-msgstr "开启有线客户端显示后，BPI-R4 会单独申请一个 DHCP 地址。网关会同时列出 BPI-R4 和已采用的 E7。"
+msgid "BPI-R4 requests its own DHCP address so it appears alongside the E7 in the UCG client list."
+msgstr "BPI-R4 会单独申请一个 IP，方便在 UCG 客户端列表中同时找到它和 E7。"
 
 msgid "Retrying DHCP"
 msgstr "尚未获取租约，正在重试"
@@ -429,7 +429,7 @@ msgid "SSID already in use"
 msgstr "已有 AP 正在使用"
 
 msgid "Choose a native personal or OWE network assigned to the E7. Create a secondary AP here or select an unused, disabled AP."
-msgstr "请选择 UCG 已分配给 E7 的原生网络 Wi-Fi，支持个人认证和 OWE。可在此新建独立 AP，或选择已停用的备用 AP。"
+msgstr "选择 UCG 分配给 E7 的原生网络 Wi-Fi，支持个人认证和 OWE。下方可新建 AP 或选择已停用的备用 AP。"
 
 msgid "WLAN withdrawn by controller"
 msgstr "UCG 已撤下此 Wi-Fi"
@@ -498,7 +498,7 @@ msgid "Use visible characters and regular spaces in the Wi-Fi name."
 msgstr "名称中含有不可见字符，请使用可见文字或普通空格。"
 
 msgid "Use 8–63 characters for the password. You can use English letters, digits, spaces and ASCII punctuation."
-msgstr "密码需要 8–63 个字符，可使用英文字母、数字、空格和半角标点。"
+msgstr "请输入 8–63 个字符，可用英文字母、数字、空格和半角标点。"
 
 msgid "No spare wireless interface on the selected bands."
 msgstr "请选择有空余无线接口的频段。"
@@ -575,20 +575,23 @@ msgstr "配置直连 Wi-Fi"
 msgid "A separate Wi-Fi uses the UCG gateway. Your existing Wi-Fi keeps its routing rules."
 msgstr "新 Wi-Fi 通过 UCG 上网，原有 Wi-Fi 继续使用当前网关和分流规则。"
 
-msgid "Help"
-msgstr "说明"
-
 msgid "Help for %s"
 msgstr "%s说明"
 
-msgid "Use the management interface that the E7 uses to reach its controller."
-msgstr "管理接口用于 E7 与控制器通信。请选择采用 E7 时使用的接口。"
+msgid "Select the interface the E7 uses to reach its controller."
+msgstr "请选择 E7 连接控制器所用的接口。"
 
-msgid "Report only lists existing Wi-Fi networks. Automatic provisioning creates or uses a dedicated AP for the selected bands."
-msgstr "「仅上报」会把现有 Wi-Fi 上报给控制器。「自动下发」会在所选频段新建或使用独立 AP。"
+msgid "Report existing Wi-Fi networks to the UCG."
+msgstr "把现有 Wi-Fi 上报给 UCG。"
 
-msgid "Choose the bridge connected to the UCG. The UCG provides DHCP and identifies client traffic on this Wi-Fi."
-msgstr "上联网桥应直连 UCG。连接此 Wi-Fi 的终端从 UCG 获取地址，UCG 可按终端识别流量。"
+msgid "Create or reuse a dedicated AP for the Wi-Fi selected below."
+msgstr "为下方选中的 Wi-Fi 新建或复用独立 AP。"
+
+msgid "Link a controller WLAN ID to specific local APs."
+msgstr "将控制器的 WLAN ID 绑定到指定的本地 AP。"
+
+msgid "Choose the bridge connected to the UCG. The UCG gives clients their IP addresses."
+msgstr "选择直连 UCG 的网桥。连上此 Wi-Fi 的设备会从 UCG 获取 IP。"
 
 msgid "Assign a Wi-Fi with a new name to this E7 in UniFi Network, then reopen settings."
 msgstr "请在 UniFi Network 把一个名称未被使用的 Wi-Fi 分配给此 E7，然后重新打开设置。"
@@ -596,8 +599,8 @@ msgstr "请在 UniFi Network 把一个名称未被使用的 Wi-Fi 分配给此 E
 msgid "Choose a Wi-Fi from the list."
 msgstr "请从列表中选择要下发的 Wi-Fi。"
 
-msgid "Each row shows the wireless interface and its bridge. “UCG uplink” marks a Wi-Fi bridged directly to the gateway."
-msgstr "每行依次显示无线接口和网桥。路径末尾的「UCG 上联」表示这个 Wi-Fi 直接桥接到 UCG。"
+msgid "“UCG uplink” means that clients on this Wi-Fi use the UCG as their gateway."
+msgstr "标有「UCG 上联」的 Wi-Fi 使用 UCG 作为网关。"
 
 msgid "Retry"
 msgstr "重试"
