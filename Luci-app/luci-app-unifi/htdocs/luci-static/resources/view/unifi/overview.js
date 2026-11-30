@@ -48,7 +48,7 @@ function traffic(aps, key) {
 }
 
 function trafficPair(aps) {
-	return div('uf-traffic-pair', [
+	return E('span', { 'class': 'uf-traffic-pair' }, [
 		E('span', { title: _('Wireless RX total') }, t('RX ' + traffic(aps, 'rx'))),
 		E('span', { title: _('Wireless TX total') }, t('TX ' + traffic(aps, 'tx')))
 	]);
@@ -70,13 +70,19 @@ function connection(d) {
 	return [d.last_inform ? _('Paired · response overdue') : _('Paired · awaiting response'), 'warn'];
 }
 
-const colors = { ng: '#0a84ff', na: '#29b793', '6e': '#9974ed' };
+// Apple model identifiers published at support.apple.com/102852.
+const macMiniModels = new Map([
+	['Mac16,10', 'Mac mini (2024)'], ['Mac16,11', 'Mac mini (2024)'],
+	['Mac14,3', 'Mac mini (2023)'], ['Mac14,12', 'Mac mini (2023)'],
+	['Macmini9,1', 'Mac mini (M1, 2020)']
+]);
+
 const clientShapes = [
 	['tablet', /ipad|tablet|galaxy[ -]?tab|平板/i],
 	['laptop', /macbook|thinkpad|laptop|notebook|笔记本/i],
 	['speaker', /homepod|audioaccessory|speaker|sonos|音箱/i],
 	['television', /apple[ -]?tv|smart[ -]?tv|chromecast|电视/i],
-	['phone', /iphone|smartphone|pixel[ -]?\d{1,2}(?:a|pro|fold|\b)|手机/i],
+	['phone', /iphone|smartphone|pixel[ -]?\d{1,2}(?:a|pro|fold|\b)|(?:galaxy|samsung)[ -]?(?:z[ -]?)?(?:flip|fold)[ -]?\d|手机/i],
 	['desktop', /imac|mac[ -]?(?:mini|studio|pro)|desktop|workstation|台式/i]
 ];
 
@@ -95,7 +101,8 @@ function icon(name) {
 function clientMark(client) {
 	// The reported model takes precedence over the local hostname. This is a display hint only.
 	let shape;
-	for (const hint of [client.model, client.name]) {
+	const product = client.model_source === 'mdns' && macMiniModels.get(client.model);
+	for (const hint of [product || client.model, client.name]) {
 		shape = hint && clientShapes.find(([, pattern]) => pattern.test(hint));
 		if (shape) break;
 	}
@@ -124,7 +131,10 @@ function heading(d, reload, openSettings) {
 }
 
 function summaryMetric(label, value, cls, glyph) {
-	return div('uf-metric ' + cls, [E('dt', {}, [icon(glyph), t(label)]), E('dd', {}, t(value))]);
+	const space = typeof value === 'string' ? value.lastIndexOf(' ') : -1;
+	const display = space < 0 ? t(value) : [t(value.slice(0, space)),
+		E('span', { 'class': 'uf-unit' }, t(value.slice(space)))];
+	return div('uf-metric ' + cls, [E('dt', {}, [icon(glyph), t(label)]), E('dd', {}, display)]);
 }
 
 function metrics(d) {
@@ -198,33 +208,46 @@ function topology(d, stale) {
 
 function distribution(d, active, select, current) {
 	const radio = new Map(d.radios.map(r => [r.band, r]));
-	const complete = Object.keys(bands).every(k => Number.isInteger(radio.get(k)?.clients));
-	const count = complete ? d.radios.reduce((sum, r) => sum + r.clients, 0) : null;
-	const stops = [];
+	const keys = Object.keys(bands);
+	const complete = keys.every(k => Number.isInteger(radio.get(k)?.clients) && radio.get(k).clients >= 0);
+	const count = complete ? keys.reduce((sum, k) => sum + radio.get(k).clients, 0) : null;
+	const arcs = [];
 	let used = 0;
 	const legend = Object.entries(bands).map(([key, title]) => {
 		const r = radio.get(key);
 		const aps = r?.aps || [];
-		const channel = !r ? _('Unavailable') : !r.up ? _('Radio down') : _('Channel %s').format(r.channel ?? unknown);
+		const channel = !r ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
 		const width = r?.up && (r.width ? r.width + ' MHz' : r.configured && _('Configured %s').format(r.configured));
-		if (count && r.clients) {
-			const from = used * 100 / count;
+		const share = count ? r.clients / count : 0;
+		if (share > 0) {
+			const start = used;
 			used += r.clients;
-			stops.push(colors[key] + ' ' + from + '% ' + (used * 100 / count) + '%');
+			arcs.push('var(--uf-band-' + key + ') ' + (100 * start / count) + '% ' + (100 * used / count) + '%');
 		}
 		return E('button', { type: 'button', 'class': 'uf-legend-row', 'data-band': key,
 			'aria-pressed': String(active === key), click: () => select(key) }, [
-			E('span', { 'class': 'uf-band-mark', style: '--band-color:' + colors[key] }, [icon('radio')]), div('uf-legend-name', [
-				div('uf-band-line', [E('strong', { 'class': 'uf-band-name' }, t(title)),
-					E('small', {}, t([channel, width].filter(Boolean).join(' · ')))]),
-				...(aps.length ? [div('uf-band-aps', aps.map(ap => div('uf-band-ap', [
-					E('span', { dir: 'ltr' }, t(ap.ifname)), E('bdi', {}, t(ap.ssid))
-				]))), trafficPair(aps)] : [])
-			]), E('b', { title: _('Associated clients') }, t(r?.clients))]);
+			E('span', { 'class': 'uf-band-id' }, [
+				E('strong', { 'class': 'uf-band-name' }, [E('i', { 'aria-hidden': 'true' }), t(title)]),
+				...(aps.length ? [E('span', { 'class': 'uf-band-aps' }, aps.map(ap =>
+					E('span', { 'class': 'uf-band-ap' }, [
+						E('span', { dir: 'ltr' }, t(ap.ifname)), E('bdi', {}, t(ap.ssid))
+					])))] : [])
+			]),
+			E('span', { 'class': 'uf-band-channel' }, [
+				...(r?.up ? [E('span', { 'class': 'uf-compact-label' }, t(_('Channel') + ' '))] : []),
+				t(channel), ...(width ? [E('small', {}, t(width))] : [])
+			]),
+			trafficPair(aps),
+			E('span', { 'class': 'uf-band-count', title: _('Associated clients') }, [
+				E('span', { 'class': 'uf-band-meter', 'aria-hidden': 'true' }, [
+					E('i', { style: 'width:' + (100 * share) + '%' })]), t(r?.clients)])
+		]);
 	});
-	const ring = div('uf-ring', [E('i', { 'aria-hidden': 'true',
-		style: stops.length ? 'background:conic-gradient(' + stops.join(',') + ')' : '' }),
-		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Associations')))])]);
+	const ring = div('uf-ring', [
+		E('i', { 'class': 'uf-ring-fill', 'aria-hidden': 'true',
+			style: arcs.length ? 'background-image:conic-gradient(' + arcs.join(',') + ')' : '' }),
+		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Associations')))])
+	]);
 	const apCount = d.radios.reduce((n, r) => n + r.aps.length, 0);
 	const caption = d.radio_error && d.radios.length ? _('Radio refresh failed · last sample') :
 		Object.keys(bands).every(k => typeof radio.get(k)?.up === 'boolean')
@@ -233,7 +256,8 @@ function distribution(d, active, select, current) {
 		: _('Unavailable');
 	if (current) {
 		current.querySelector('.uf-caption').textContent = caption;
-		current.querySelector('.uf-ring').replaceWith(ring);
+		const previous = current.querySelector('.uf-ring');
+		if (!previous.isEqualNode(ring)) previous.replaceWith(ring);
 		current.querySelectorAll('.uf-legend-row').forEach((row, i) => {
 			row.setAttribute('aria-pressed', legend[i].getAttribute('aria-pressed'));
 			if (!row.isEqualNode(legend[i])) row.replaceChildren(...legend[i].childNodes);
@@ -243,16 +267,11 @@ function distribution(d, active, select, current) {
 	return E('section', { 'class': 'uf-card uf-composition' }, [
 		div('uf-card-head', [E('h3', {}, t(_('Band distribution'))),
 			E('small', { 'class': 'uf-caption' }, t(caption))]),
-		div('uf-composition-body', [ring, div('uf-legend', legend)])]);
-}
-
-function managementFacts(d) {
-	const facts = [metric(_('Operating system'), d.system), metric(_('Management MAC'), d.mac?.toUpperCase()),
-		metric(_('Last inform response'), d.last_inform ? new Date(d.last_inform * 1000).toLocaleTimeString() : unknown)];
-	if (d.settings.wired_host) {
-		facts.push(metric(_('Wired gateway check'), gatewayState(d)));
-	}
-	return facts;
+		div('uf-composition-body', [ring, div('uf-legend', [
+			E('div', { 'class': 'uf-band-columns', 'aria-hidden': 'true' }, [
+				_('Band / SSID'), _('Channel / width'), _('RX / TX bytes'), _('Associations')
+			].map(label => E('span', {}, t(label)))), ...legend
+		])])]);
 }
 
 function devices(d) {
@@ -264,7 +283,10 @@ function devices(d) {
 		metric(_('Negotiated link'), link.name && link.up === false ? _('Down') : rate(link)),
 		metric(_('BPI-R4 wired client'), hostState(d)), metric(_('Wired client MAC'), d.wired_host?.mac?.toUpperCase()),
 		metric(_('UniFi model'), d.model),
-		metric(_('Reported firmware'), reportedVersion(d)), ...managementFacts(d)
+		metric(_('Reported firmware'), reportedVersion(d)), metric(_('Operating system'), d.system),
+		metric(_('Management MAC'), d.mac?.toUpperCase()),
+		metric(_('Last inform response'), d.last_inform ? new Date(d.last_inform * 1000).toLocaleTimeString() : unknown),
+		...(d.settings.wired_host ? [metric(_('Wired gateway check'), gatewayState(d))] : [])
 	]);
 }
 
@@ -381,13 +403,6 @@ function editModel(client, reload) {
 	}, reload);
 }
 
-// Apple model identifiers published at support.apple.com/102852.
-const macMiniModels = new Map([
-	['Mac16,10', 'Mac mini (2024)'], ['Mac16,11', 'Mac mini (2024)'],
-	['Mac14,3', 'Mac mini (2023)'], ['Mac14,12', 'Mac mini (2023)'],
-	['Macmini9,1', 'Mac mini (M1, 2020)']
-]);
-
 function modelCell(client, reload) {
 	const discovered = client.model_source === 'mdns';
 	const product = discovered && macMiniModels.get(client.model);
@@ -402,14 +417,21 @@ function modelCell(client, reload) {
 	return source ? [primary, E('small', {}, t(source))] : [primary];
 }
 
+function signalReading(dbm) {
+	if (!Number.isFinite(dbm)) return E('small', {}, t(unknown));
+	const bars = E('span', { 'class': 'uf-signal-bars', 'aria-hidden': 'true' },
+		[-Infinity, -75, -67, -55].map(min => E('i', { 'class': dbm >= min ? 'on' : '' })));
+	return E('small', { 'class': 'uf-signal' }, [bars, t(dbm + ' dBm')]);
+}
+
 function clientsPanel(d, band, reload) {
 	const clients = d.clients.filter(c => !band || c.band === band);
 	const rows = clients.map(c => [
 		[div('uf-client', [clientMark(c), div('', [
 			E('strong', {}, t(c.name || c.mac)), E('small', {}, t(c.name ? c.mac : c.ip))])])],
 		modelCell(c, reload),
-		t(c.ip || c.ipv6[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
-		[t(c.wifi ? 'Wi-Fi ' + c.wifi : unknown), E('small', {}, t(c.signal != null ? c.signal + ' dBm' : unknown))],
+		t(c.ip || c.ipv6?.[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
+		[t(c.wifi ? 'Wi-Fi ' + c.wifi : unknown), signalReading(c.signal)],
 		[t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))],
 		[E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx)))]
 	]);
@@ -426,18 +448,12 @@ function detailPanel(change, clear, reload) {
 	const head = div('uf-detail-head', [div('uf-tabs', buttons), filter]);
 	const body = E('div', { id: 'uf-detail-body' });
 	const panel = E('section', { 'class': 'uf-card uf-detail' }, [head, body]);
-	const facts = E('dl');
-	const aside = E('aside', { 'class': 'uf-card uf-management' }, [
-		div('uf-card-head', [E('h3', {}, t(_('Management status')))]), facts]);
-	const node = div('uf-lower', [panel, aside]);
-	return { node, head, panel, update(d, tab, band) {
+	return { head, panel, update(d, tab, band) {
 		for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.panel === tab));
 		filter.hidden = tab !== 'clients' || !band;
 		if (!filter.hidden) filter.textContent = bands[band] + ' ×';
-		node.classList.toggle('uf-full', tab === 'device');
 		const next = tab === 'device' ? devices(d) : tab === 'radios' ? radiosPanel(d) : clientsPanel(d, band, reload);
 		if (!body.firstElementChild?.isEqualNode(next)) body.replaceChildren(next);
-		facts.replaceChildren(...managementFacts(d));
 	} };
 }
 
@@ -449,8 +465,8 @@ function scrollParent(node) {
 }
 
 function keepReadingPosition(detail, visuals, draw, switching) {
-	if (!detail.node.isConnected || getComputedStyle(detail.head).position !== 'sticky') return draw();
-	const scroll = scrollParent(detail.node);
+	if (!detail.panel.isConnected || getComputedStyle(detail.head).position !== 'sticky') return draw();
+	const scroll = scrollParent(detail.panel);
 	const scrolled = scroll.scrollTop > 0;
 	const top = scroll === document.scrollingElement ? 0 : scroll.getBoundingClientRect().top + scroll.clientTop;
 	const bottom = Math.min(window.innerHeight, top + scroll.clientHeight);
@@ -675,7 +691,7 @@ return view.extend({
 		}
 		function draw() {
 			const graph = topology(latest, stale);
-			if (root.contains(detail.node)) {
+			if (root.contains(detail.panel)) {
 				const summary = root.firstElementChild;
 				summary.querySelector('.uf-title p').textContent = subtitle(latest);
 				summary.querySelector('.uf-metrics').replaceWith(metrics(latest));
@@ -685,7 +701,7 @@ return view.extend({
 				const summary = E('section', { 'class': 'uf-card uf-hero uf-summary' }, [
 					heading(latest, reload, () => showSettings(latest, reload)), metrics(latest)]);
 				visuals.replaceChildren(graph, distribution(latest, band, choose));
-				root.replaceChildren(summary, visuals, detail.node);
+				root.replaceChildren(summary, visuals, detail.panel);
 			}
 			detail.update(latest, tab, band);
 		}
@@ -719,7 +735,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=18' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=19' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

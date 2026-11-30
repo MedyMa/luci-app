@@ -62,8 +62,8 @@ msgstr "取消"
 msgid "Channel"
 msgstr "信道"
 
-msgid "Channel %s"
-msgstr "信道 %s"
+msgid "Channel / width"
+msgstr "信道 / 带宽"
 
 msgid "Channel width"
 msgstr "信道带宽"
@@ -190,9 +190,6 @@ msgstr "管理 MAC"
 
 msgid "Management interface"
 msgstr "管理接口"
-
-msgid "Management status"
-msgstr "管理状态"
 
 msgid "Manual"
 msgstr "手动指定"
