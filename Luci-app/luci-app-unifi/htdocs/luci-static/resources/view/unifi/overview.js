@@ -501,11 +501,9 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 		}
 	});
 	const buttons = div('right', [cancel, t(' '), save]);
-	const close = layout && E('button', { type: 'button', 'class': 'uf-dialog-close',
-		'aria-label': _('Close'), title: _('Close'), click: () => cancel.click() }, t('×'));
 	function openForm() {
 		if (layout) {
-			const modal = ui.showModal(title, [close, form, buttons], 'uf-settings-dialog', layout);
+			const modal = ui.showModal(title, [form, buttons], 'uf-settings-dialog', layout);
 			for (const event of ['keydown', 'click'])
 				modal.parentElement.addEventListener(event, dismissSettingsHelp, true);
 		}
@@ -1110,7 +1108,7 @@ return view.extend({
 		}
 		accept(initial);
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r3' }), root]);
+		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r4' }), root]);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

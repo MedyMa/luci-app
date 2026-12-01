@@ -383,20 +383,13 @@
 }
 #modal_overlay > .uf-direct-dialog { --uf-dialog-width: 38rem; }
 .uf-settings-dialog > h4 {
-	flex: none; margin: 0; padding: 10px var(--uf-inset); padding-inline-end: 60px;
+	flex: none; margin: 0; padding: 10px var(--uf-inset);
 	border-bottom: 1px solid var(--uf-line);
 	background: var(--uf-paper);
 }
 .uf-dialog-heading { display: flex; align-items: center; gap: 12px; font-size: 20px; font-weight: 650; line-height: 1.3; }
 .uf-dialog-heading .uf-mark { width: 38px; height: 38px; border-radius: 10px; }
 .uf-dialog-heading small { display: block; font-size: 12px; font-weight: 450; color: var(--uf-muted); }
-.uf-settings-dialog .uf-dialog-close {
-	position: absolute; z-index: 1; inset-block-start: 12px; inset-inline-end: var(--uf-inset);
-	display: grid; place-items: center; width: 36px; height: 36px; padding: 0;
-	border: 1px solid var(--uf-line); border-radius: 9px; background: var(--uf-paper);
-	color: var(--uf-muted); font: inherit; font-size: 23px; line-height: 1; cursor: pointer;
-}
-.uf-settings-dialog .uf-dialog-close:hover { color: var(--uf-ink); }
 .uf-settings-dialog > .uf-settings-layout {
 	display: grid; grid-template-columns: 8rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
 	flex: 1 1 auto; min-height: 0; margin: 0; gap: 0; overflow: hidden;
@@ -444,7 +437,7 @@
 	font: 600 11px/1 Georgia, serif; text-transform: none;
 }
 .uf-settings .uf-help-trigger:hover, .uf-settings .uf-help-trigger[aria-expanded=true] { background: var(--uf-wash); color: var(--uf-accent-ink); }
-.uf-help-trigger:focus-visible, .uf-settings-nav button:focus-visible, .uf-dialog-close:focus-visible {
+.uf-help-trigger:focus-visible, .uf-settings-nav button:focus-visible {
 	outline: 2px solid var(--uf-focus); outline-offset: -2px;
 }
 .uf-help-body {
