@@ -13,6 +13,23 @@ const setModel = rpc.declare({ object: 'luci.unifi', method: 'set_model', nobatc
 const bands = { ng: '2.4 GHz', na: '5 GHz', '6e': '6 GHz' };
 const unknown = '—';
 
+let stylesheetReady;
+function loadStylesheet() {
+	if (!stylesheetReady) {
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r5' });
+		stylesheetReady = new Promise(resolve => {
+			link.onload = () => resolve();
+			link.onerror = () => {
+				link.remove();
+				stylesheetReady = null;
+				resolve();
+			};
+		});
+		document.head.appendChild(link);
+	}
+	return stylesheetReady;
+}
+
 function t(value) {
 	return document.createTextNode(value == null || value === '' ? unknown : String(value));
 }
@@ -89,15 +106,81 @@ const clientShapes = [
 	['desktop', /imac|mac[ -]?(?:mini|studio|pro)|desktop|workstation|台式/i]
 ];
 
+// Keep the glyphs in the view so they are ready for the first styled frame.
+const iconSymbols = new DOMParser().parseFromString(`<svg xmlns="http://www.w3.org/2000/svg">
+  <symbol id="access-point" viewBox="0 0 24 24">
+    <path fill="currentColor" fill-opacity=".14" stroke="none" d="M2.5 14.5c0-2.7 4.3-4.9 9.5-4.9s9.5 2.2 9.5 4.9v2.3c0 2.7-4.3 5-9.5 5s-9.5-2.3-9.5-5z"/>
+    <path d="M7.2 10.8c-2.8.7-4.6 2-4.6 3.6 0 2.4 4.2 4.1 9.4 4.1s9.4-1.7 9.4-4.1c0-1.6-1.8-2.9-4.6-3.6M2.6 14.5v2c0 2.4 4.2 4.3 9.4 4.3s9.4-1.9 9.4-4.3v-2M5.9 5.8a8.5 8.5 0 0 1 12.2 0M8.6 8.6a4.8 4.8 0 0 1 6.8 0"/>
+    <circle cx="12" cy="11.6" r="1.15" fill="currentColor" stroke="none"/>
+  </symbol>
+  <symbol id="refresh" viewBox="0 0 24 24">
+    <path d="M20.4 9A8.8 8.8 0 0 0 5.3 6.1L3.1 8.5m0-5v5h5M3.6 15a8.8 8.8 0 0 0 15.1 2.9l2.2-2.4m0 5v-5h-5"/>
+  </symbol>
+  <symbol id="clients" viewBox="0 0 24 24">
+    <path fill="currentColor" fill-opacity=".12" stroke="none" d="M3 4.7h14.4v10.4H3zM16.8 10.2h4v9.6h-4z"/>
+    <path d="M12.8 15.5H3.1a1.1 1.1 0 0 1-1.1-1.1V5.5a1.1 1.1 0 0 1 1.1-1.1h13.4a1.1 1.1 0 0 1 1.1 1.1v1.7M7.5 19.2h5.2m-3.7-3.7v3.7"/>
+    <rect x="15.3" y="9.3" width="6.7" height="11.3" rx="1.6"/>
+    <path d="M18 18.6h1.3" stroke-width="1.25"/>
+  </symbol>
+  <symbol id="wire" viewBox="0 0 24 24">
+    <path fill="currentColor" fill-opacity=".13" stroke="none" d="M3 4.6h18v12.9h-4.1v2.1H7.1v-2.1H3z"/>
+    <path d="M4 4.4h16a1 1 0 0 1 1 1v11.1a1 1 0 0 1-1 1h-3.2v2.1H7.2v-2.1H4a1 1 0 0 1-1-1V5.4a1 1 0 0 1 1-1ZM6.9 7.5v3.2m3.4-3.2v3.2m3.4-3.2v3.2m3.4-3.2v3.2"/>
+  </symbol>
+  <symbol id="receive" viewBox="0 0 24 24"><path d="M12 2.9v11.3m-4.4-4.3 4.4 4.4 4.4-4.4M4.2 14.8v4.3a1.7 1.7 0 0 0 1.7 1.7h12.2a1.7 1.7 0 0 0 1.7-1.7v-4.3"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path d="M12 14.5V3.2M7.6 7.6 12 3.2l4.4 4.4M4.2 14.8v4.3a1.7 1.7 0 0 0 1.7 1.7h12.2a1.7 1.7 0 0 0 1.7-1.7v-4.3"/></symbol>
+  <symbol id="radio" viewBox="0 0 24 24">
+    <path d="M5.8 4.8a9.4 9.4 0 0 0 0 14.4m12.4-14.4a9.4 9.4 0 0 1 0 14.4M8.5 7.8a5.4 5.4 0 0 0 0 8.4m7-8.4a5.4 5.4 0 0 1 0 8.4"/>
+    <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/>
+  </symbol>
+  <symbol id="controller" viewBox="0 0 24 24">
+    <path d="M12 6v3M8.9 14.1l-3.2 2M15.1 14.1l3.2 2"/>
+    <circle cx="12" cy="3.9" r="2"/><circle cx="4.1" cy="17.4" r="2"/><circle cx="19.9" cy="17.4" r="2"/>
+    <path d="m12 8.4 3.6 2.1v4.1L12 16.7l-3.6-2.1v-4.1z" fill="currentColor" fill-opacity=".18"/>
+  </symbol>
+  <symbol id="phone" viewBox="0 0 24 24">
+    <rect x="6.1" y="2" width="11.8" height="20" rx="2.8" fill="currentColor" fill-opacity=".12"/>
+    <path d="M9.8 4.5h4.4m-3.9 15.1h3.4" stroke-width="1.4"/>
+  </symbol>
+  <symbol id="tablet" viewBox="0 0 24 24">
+    <rect x="3.9" y="2.4" width="16.2" height="19.2" rx="2.5" fill="currentColor" fill-opacity=".12"/>
+    <circle cx="12" cy="4.5" r=".68" fill="currentColor" stroke="none"/>
+    <path d="M10.1 19.2h3.8" stroke-width="1.3"/>
+  </symbol>
+  <symbol id="laptop" viewBox="0 0 24 24">
+    <rect x="4.15" y="4.25" width="15.7" height="11.8" rx="1.6" fill="currentColor" fill-opacity=".12"/>
+    <path d="m3.9 16.1-2.3 2.5c-.4.5-.1 1.2.6 1.2h19.6c.7 0 1-.7.6-1.2l-2.3-2.5M9.7 17.7h4.6" stroke-width="1.5"/>
+  </symbol>
+  <symbol id="desktop" viewBox="0 0 24 24">
+    <rect x="2.2" y="3.8" width="19.6" height="13.5" rx="1.8" fill="currentColor" fill-opacity=".12"/>
+    <path d="M2.9 14.2h18.2M9.7 17.5l-.5 2.8m5.1-2.8.5 2.8M7.4 20.5h9.2"/>
+  </symbol>
+  <symbol id="speaker" viewBox="0 0 24 24">
+    <rect x="5.4" y="2.3" width="13.2" height="19.4" rx="3" fill="currentColor" fill-opacity=".12"/>
+    <circle cx="12" cy="14.3" r="3.55"/><circle cx="12" cy="6.9" r="1.05" fill="currentColor" stroke="none"/>
+  </symbol>
+  <symbol id="television" viewBox="0 0 24 24">
+    <rect x="1.8" y="4.2" width="20.4" height="13.5" rx="1.65" fill="currentColor" fill-opacity=".12"/>
+    <path d="m6.5 17.9-1.6 2.2m12.6-2.2 1.6 2.2"/>
+  </symbol>
+  <symbol id="endpoint" viewBox="0 0 24 24">
+    <rect x="5" y="5" width="14" height="14" rx="3.4" fill="currentColor" fill-opacity=".12"/>
+    <rect x="9.1" y="9.1" width="5.8" height="5.8" rx="1.2"/>
+    <path d="M9 2.5v2m6-2v2m4.5 4.5h2m-2 6h2M9 19.5v2m6-2v2M2.5 9h2m-2 6h2" stroke-width="1.4"/>
+  </symbol>
+</svg>`, 'image/svg+xml');
+
 function icon(name) {
 	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-	const use = document.createElementNS(svg.namespaceURI, 'use');
 	svg.setAttribute('viewBox', '0 0 24 24');
+	svg.setAttribute('width', '20');
+	svg.setAttribute('height', '20');
+	svg.setAttribute('fill', 'none');
+	svg.setAttribute('stroke', 'currentColor');
 	svg.setAttribute('aria-hidden', 'true');
 	svg.setAttribute('focusable', 'false');
 	svg.setAttribute('class', 'uf-icon');
-	use.setAttribute('href', L.resource('view/unifi/assets/icons.svg') + '#' + name);
-	svg.appendChild(use);
+	for (const shape of iconSymbols.getElementById(name).children)
+		svg.appendChild(document.importNode(shape, true));
 	return svg;
 }
 
@@ -122,32 +205,54 @@ function subtitle(d) {
 	return [d.hostname || _('Access point management'), d.model].filter(Boolean).join(' · ');
 }
 
-function heading(d, reload, openSettings) {
+function summaryMetric(label, cls, glyph) {
+	return div('uf-metric ' + cls, [E('dt', {}, [icon(glyph), t(label)]), E('dd', {}, t(unknown))]);
+}
+
+function setMetric(metric, value) {
+	const cell = metric.lastElementChild;
+	const text = String(value ?? unknown);
+	if (cell.textContent === text) return;
+	const space = text.lastIndexOf(' ');
+	if (space < 0) cell.textContent = text;
+	else cell.replaceChildren(t(text.slice(0, space)), E('span', { 'class': 'uf-unit' }, t(text.slice(space))));
+}
+
+function summaryCard(reload, openSettings) {
 	const buttons = [E('button', { type: 'button', 'class': 'uf-cmd uf-icon-only',
 		title: _('Refresh'), 'aria-label': _('Refresh'), click: reload }, [icon('refresh')])];
-	if (openSettings && L.hasViewPermission() !== false)
-		buttons.push(btn(_('Settings'), 'btn cbi-button cbi-button-apply', openSettings));
-	return div('uf-mast', [div('uf-id', [
+	const settings = L.hasViewPermission() !== false ? btn(_('Settings'), 'btn cbi-button cbi-button-apply', openSettings) : null;
+	if (settings) {
+		settings.disabled = true;
+		buttons.push(settings);
+	}
+	const caption = E('p', { role: 'status' });
+	const mast = div('uf-mast', [div('uf-id', [
 		div('uf-mark', [icon('access-point')]),
-		div('uf-title', [E('h2', {}, t('UniFi')), E('p', {}, t(subtitle(d)))])
+		div('uf-title', [E('h2', {}, t('UniFi')), caption])
 	]), div('uf-actions', buttons)]);
-}
+	const total = summaryMetric(_('Wireless clients'), 'uf-total', 'clients');
+	const speed = summaryMetric(_('Wired uplink'), 'uf-speed', 'wire');
+	const rx = summaryMetric(_('Wireless RX total'), 'uf-rx', 'receive');
+	const tx = summaryMetric(_('Wireless TX total'), 'uf-tx', 'send');
+	const metrics = E('dl', { 'class': 'uf-metrics' }, [total, speed, rx, tx]);
+	const node = E('section', { 'class': 'uf-card uf-hero uf-summary' }, [mast, metrics]);
 
-function summaryMetric(label, value, cls, glyph) {
-	const space = typeof value === 'string' ? value.lastIndexOf(' ') : -1;
-	const display = space < 0 ? t(value) : [t(value.slice(0, space)),
-		E('span', { 'class': 'uf-unit' }, t(value.slice(space)))];
-	return div('uf-metric ' + cls, [E('dt', {}, [icon(glyph), t(label)]), E('dd', {}, display)]);
-}
-
-function metrics(d) {
-	const aps = d.radio_error ? [] : d.radios.flatMap(r => r.aps);
-	return E('dl', { 'class': 'uf-metrics' }, [
-		summaryMetric(_('Wireless clients'), d.total, 'uf-total', 'clients'),
-		summaryMetric(_('Wired uplink'), rate(d.uplink), 'uf-speed', 'wire'),
-		summaryMetric(_('Wireless RX total'), traffic(aps, 'rx'), 'uf-rx', 'receive'),
-		summaryMetric(_('Wireless TX total'), traffic(aps, 'tx'), 'uf-tx', 'send')
-	]);
+	return { node, loading() {
+		caption.textContent = _('Loading…');
+		metrics.setAttribute('aria-busy', 'true');
+	}, update(d) {
+		const message = d ? subtitle(d) : _('Unable to read the UniFi agent.');
+		if (caption.textContent !== message) caption.textContent = message;
+		metrics.removeAttribute('aria-busy');
+		if (!d) return;
+		if (settings) settings.disabled = false;
+		const aps = d.radio_error ? [] : d.radios.flatMap(r => r.aps);
+		setMetric(total, d.total);
+		setMetric(speed, rate(d.uplink));
+		setMetric(rx, traffic(aps, 'rx'));
+		setMetric(tx, traffic(aps, 'tx'));
+	} };
 }
 
 function topologyNode(glyph, title, value) {
@@ -1045,12 +1150,13 @@ function showSettings(d, reload) {
 }
 
 return view.extend({
-	load() { return getStatus().catch(() => ({})); },
-	render(initial) {
-		const root = div('uf-page');
+	render() {
+		const styles = loadStylesheet();
+		let band = null, tab = 'clients', latest = null, stale = false, inFlight = null;
+		const summary = summaryCard(reload, () => showSettings(latest, reload));
+		const root = div('uf-page', [summary.node]);
 		const visuals = div('uf-visuals');
 		const detail = detailPanel(show, () => choose(band), reload);
-		let band = null, tab = 'clients', latest = null, stale = false, inFlight = null;
 		function show(key) {
 			if (tab === key) return;
 			tab = key;
@@ -1063,18 +1169,14 @@ return view.extend({
 			keepReadingPosition(detail, visuals, draw);
 		}
 		function draw() {
+			summary.update(latest);
 			const graph = topology(latest, stale);
 			if (root.contains(detail.panel)) {
-				const summary = root.firstElementChild;
-				summary.querySelector('.uf-title p').textContent = subtitle(latest);
-				summary.querySelector('.uf-metrics').replaceWith(metrics(latest));
 				visuals.firstElementChild.replaceWith(graph);
 				distribution(latest, band, choose, visuals.lastElementChild);
 			} else {
-				const summary = E('section', { 'class': 'uf-card uf-hero uf-summary' }, [
-					heading(latest, reload, () => showSettings(latest, reload)), metrics(latest)]);
 				visuals.replaceChildren(graph, distribution(latest, band, choose));
-				root.replaceChildren(summary, visuals, detail.panel);
+				root.append(visuals, detail.panel);
 			}
 			detail.update(latest, tab, band);
 		}
@@ -1090,9 +1192,7 @@ return view.extend({
 				latest = Object.assign({}, data, { radios: latest.radios, clients: latest.clients, total: latest.total });
 				stale = false;
 			} else if (failed) {
-				if (!root.firstElementChild)
-					root.appendChild(E('section', { 'class': 'uf-card uf-hero' }, [heading({}, reload),
-						E('p', { 'class': 'uf-empty' }, t(_('Unable to read the UniFi agent.')))]));
+				summary.update(null);
 				return;
 			} else {
 				latest = data;
@@ -1102,13 +1202,15 @@ return view.extend({
 		}
 		function reload(fresh) {
 			if (inFlight) return fresh === true ? inFlight.then(() => reload(true)) : inFlight;
+			loadStylesheet();
+			if (!latest) summary.loading();
 			inFlight = getStatus().catch(() => ({})).then(accept)
 				.finally(() => { inFlight = null; });
 			return inFlight;
 		}
-		accept(initial);
+		reload();
 		poll.add(reload, 15);
-		return E('div', {}, [E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r4' }), root]);
+		return styles.then(() => root);
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });
