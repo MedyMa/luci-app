@@ -413,6 +413,18 @@ msgstr "应用时，所选频段的设备可能短暂断线。"
 msgid "Controller Wi-Fi applied"
 msgstr "UCG 配置已生效"
 
+msgid "MLO configured on %s"
+msgstr "MLO 已配置 · %s"
+
+msgid "Broadcasting independently. The MLO group is in use."
+msgstr "当前按独立 AP 广播。已有配置占用了 MLO 组。"
+
+msgid "Broadcasting independently. MLO needs at least two selected Wi-Fi 7 radios."
+msgstr "当前按独立 AP 广播。MLO 需要选中至少两个可用的 Wi-Fi 7 射频。"
+
+msgid "Broadcasting independently. MLO links need matching Wi-Fi and security settings."
+msgstr "当前按独立 AP 广播。MLO 各链路需属于同一组，并使用一致的无线名称和安全设置。"
+
 msgid "Waiting for an applicable controller configuration"
 msgstr "正在等待可用的 UCG 配置"
 
@@ -584,8 +596,8 @@ msgstr "请选择 E7 连接控制器所用的接口。"
 msgid "Report existing Wi-Fi networks to the UCG."
 msgstr "把现有 Wi-Fi 上报给 UCG。"
 
-msgid "Create or reuse a dedicated AP for the Wi-Fi selected below."
-msgstr "为下方选中的 Wi-Fi 新建或复用独立 AP。"
+msgid "Each SSID uses its radio’s channel. Enable MLO on the UCG Wi-Fi to group links across radios."
+msgstr "同一物理射频上的 Wi-Fi 共用信道。在 UCG 为这个 Wi-Fi 开启 MLO，即可跨射频自动组建多链路。"
 
 msgid "Link a controller WLAN ID to specific local APs."
 msgstr "将控制器的 WLAN ID 绑定到指定的本地 AP。"

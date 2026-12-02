@@ -995,6 +995,14 @@ function showSettings(d, reload) {
 	chooseTargets();
 	let provisionState = d.withdrawn ? _('WLAN withdrawn by controller') : d.provisioned ?
 		_('Controller Wi-Fi applied') : _('Waiting for an applicable controller configuration');
+	if (d.mlo_status === 'configured' && d.mlo_bands?.length >= 2)
+		provisionState = _('MLO configured on %s').format(d.mlo_bands.map(b => bands[b]).join(' / '));
+	else if (d.mlo_status === 'busy')
+		provisionState = _('Broadcasting independently. The MLO group is in use.');
+	else if (d.mlo_status === 'links')
+		provisionState = _('Broadcasting independently. MLO needs at least two selected Wi-Fi 7 radios.');
+	else if (d.mlo_status === 'policy')
+		provisionState = _('Broadcasting independently. MLO links need matching Wi-Fi and security settings.');
 	if (d.restricted_bands?.length)
 		provisionState = _('Paused on %s due to an unsupported access policy').format(d.restricted_bands.map(b => bands[b]).join(', '));
 	const uplinkMessages = {
@@ -1053,7 +1061,7 @@ function showSettings(d, reload) {
 		...(checks.length ? checks.map(c => c.node) : [E('small', {}, t(_('No eligible independent BSS interfaces.')))])]);
 	const modeHelp = E('p');
 	const modeDescriptions = { off: _('Report existing Wi-Fi networks to the UCG.'),
-		auto: _('Create or reuse a dedicated AP for the Wi-Fi selected below.'),
+		auto: _('Each SSID uses its radio’s channel. Enable MLO on the UCG Wi-Fi to group links across radios.'),
 		manual: _('Link a controller WLAN ID to specific local APs.') };
 	function switchMode() {
 		bridgeField.hidden = quick.hidden = mode.value !== 'auto';

@@ -110,6 +110,15 @@ def status():
                               all((not b.get("observed") and (b.get("missing") or b.get("disabled") == "1")) if band in inactive
                                   else b.get("bridge_attached") and b.get("observed") == b.get("ssid") and
                                   b.get("be14_ucg_managed") == "1" for band, b in snap["bindings"].items()))
+    if out["provisioned"] and state.get("mlo_status") == "configured":
+        expected = state.get("mlo_bands", [])
+        out["mlo_bands"] = [band for band in ("ng", "na", "6e") if band in expected and band in snap["bindings"]
+                            and snap["bindings"][band].get("be14_ucg_mlo") == cfg["wlan_id"]
+                            and snap["bindings"][band].get("applied", {}).get("mldgroup") == "1"
+                            and snap["bindings"][band].get("profile_group") == "1"]
+        out["provisioned"] = len(expected) >= 2 and len(out["mlo_bands"]) == len(expected)
+    if out["provisioned"]:
+        out["mlo_status"] = state.get("mlo_status")
     out["restricted_bands"] = state.get("restricted_bands", []) if out["provisioned"] else []
     out["withdrawn"] = out["provisioned"] and not out["restricted_bands"] and set(inactive) == set(snap["bindings"])
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
