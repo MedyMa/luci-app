@@ -16,7 +16,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r11' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r12' });
 		stylesheetReady = new Promise(resolve => {
 			link.onload = () => resolve();
 			link.onerror = () => {
@@ -72,10 +72,6 @@ function trafficPair(aps) {
 		E('span', { title: _('Wireless RX total') }, t('RX ' + traffic(aps, 'rx'))),
 		E('span', { title: _('Wireless TX total') }, t('TX ' + traffic(aps, 'tx')))
 	]);
-}
-
-function endpointHost(url) {
-	try { return new URL(url).host; } catch (e) { return unknown; }
 }
 
 function connection(d) {
@@ -255,19 +251,19 @@ function summaryCard(reload, openSettings) {
 	} };
 }
 
-function topologyNode(glyph, title, value) {
+function topologyNode(glyph, title) {
 	return div('uf-device uf-' + glyph, [div('uf-node-mark', [icon(glyph)]),
-		E('strong', {}, t(title)), E('small', {}, t(value))]);
+		E('strong', {}, t(title))]);
 }
 
 function reportedVersion(d) {
 	return d.last_version || d.settings.firmware_version || d.default_version;
 }
 
-function hostState(d) {
+function hostState(d, leaseLabel = d.wired_host?.ip) {
 	if (!d.settings.enabled || !d.settings.wired_host) return _('Disabled');
 	const host = d.wired_host || {};
-	if (host.state === 'leased' && host.ip) return host.ip;
+	if (host.state === 'leased' && host.ip) return leaseLabel;
 	if (host.state === 'dhcp') return _('Waiting for DHCP');
 	if (host.state === 'retrying') return _('Retrying DHCP');
 	if (host.state === 'starting') return _('Awaiting wired client status');
@@ -296,13 +292,13 @@ function topology(d, stale) {
 	const linkRate = d.uplink?.up === false ? _('Down') : rate(d.uplink);
 	const connectionLabel = port ? [port, linkRate].filter(x => x !== unknown).join(' · ') : _('Inform');
 	const graph = div('uf-graph' + (online ? ' uf-online' : ''), [
-		topologyNode('controller', _('Controller'), endpointHost(d.settings.inform_url)),
+		topologyNode('controller', _('Controller')),
 		E('div', { 'class': 'uf-edge' + (d.uplink?.up ? ' uf-carrier' : ''), title: _('R4 uplink') }, [
 			E('span', { 'class': 'uf-edge-label', title: connectionLabel }, t(connectionLabel)),
 			E('span', { 'class': 'uf-rail', 'aria-hidden': 'true' }, [
 				E('i', { 'class': 'uf-report' }), E('i', { 'class': 'uf-reply' })])
 		]),
-		topologyNode('radio', 'BPI-R4 · BE14', d.ip)
+		topologyNode('radio', 'BPI-R4 · BE14')
 	]);
 	// Keep the pulse in phase when fresh telemetry rebuilds the graph.
 	if (online) graph.style.setProperty('--uf-phase', -Math.round(performance.now()) + 'ms');
@@ -310,7 +306,9 @@ function topology(d, stale) {
 		div('uf-card-head', [E('h3', {}, t(_('Network topology'))), chip(status, tone)]),
 		graph,
 		...(d.settings.wired_host && d.settings.enabled ? [div('uf-host', [
-			icon('wire'), E('strong', {}, t(_('BPI-R4 wired client'))), E('small', {}, t(hostState(d)))])] : [])
+			icon('wire'), E('strong', {}, t(_('BPI-R4 wired client'))),
+			E('small', {}, t(hostState(d, _('DHCP lease active'))))
+		])] : [])
 	]);
 }
 

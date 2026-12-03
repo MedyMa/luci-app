@@ -311,6 +311,9 @@ msgstr "请输入三段或四段数字版本号，例如 8.8.14.20179。"
 msgid "WLAN provisioning"
 msgstr "WLAN 配置下发"
 
+msgid "DHCP lease active"
+msgstr "已获取 DHCP 租约"
+
 msgid "Waiting for DHCP"
 msgstr "正在获取 DHCP 地址"
 

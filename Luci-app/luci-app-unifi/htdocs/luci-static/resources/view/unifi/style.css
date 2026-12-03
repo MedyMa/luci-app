@@ -150,8 +150,7 @@
 .uf-online .uf-controller .uf-node-mark { color: var(--uf-blue); }
 .uf-online .uf-radio .uf-node-mark { color: var(--uf-teal); }
 .uf-node-mark .uf-icon { width: 55%; height: 55%; }
-.uf-device strong, .uf-device small { max-width: 100%; overflow-wrap: anywhere; }
-.uf-device strong { font-size: var(--uf-body-size); font-weight: 600; line-height: 1.4; }
+.uf-device strong { max-width: 100%; overflow-wrap: anywhere; font-size: var(--uf-body-size); font-weight: 600; line-height: 1.4; }
 .uf-edge {
 	position: absolute; top: calc(var(--uf-graph-pad) + var(--uf-node-size) / 2); transform: translateY(-50%);
 	inset-inline: calc(var(--uf-node-center) + var(--uf-node-size) / 2 + 3px);
@@ -531,7 +530,9 @@
 	.uf-settings-group .uf-field { grid-template-columns: minmax(0, 1fr); }
 	.uf-settings-group .uf-field > small, .uf-field > .uf-help-body:not([data-side]) { grid-column: 1; }
 	.uf-settings-dialog input:not([type=checkbox]), .uf-settings-dialog select { font-size: 16px; }
-	.uf-settings-dialog > .right:has(> .btn) { display: grid; grid-template-columns: 1fr 1.5fr; }
+	.uf-settings-dialog > .right:has(> .btn) {
+		display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch;
+	}
 }
 
 :is([data-argon-mode=dark],[data-darkmode=true],[data-theme=dark],.dark) .uf-page { --uf-blue: #65baff; --uf-green: #66dba9; --uf-teal: #71d7d6; --uf-violet: #c7abff;
