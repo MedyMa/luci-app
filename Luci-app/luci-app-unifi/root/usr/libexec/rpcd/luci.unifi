@@ -14,13 +14,13 @@ from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL,
                    contact_record, endpoint, firmware_version, inform_mac, inform_receipt, local, locked, run, state_for)
 import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
-from radio_stats import associated_tx_retries
+from luci_retries import station_retries
 from telemetry import wireless_report
 from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
 
-METHODS = {"status": {"radio_details": False}, "configure": {"previous": "", "settings": ""},
+METHODS = {"status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
            "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
            "set_model": {"mac": "", "previous": "", "model": ""}}
 FLAGS = ("enabled", "wired_host", "auto_provision")
@@ -43,7 +43,7 @@ def station_mode(row):
             return generation
 
 
-def status(radio_details=False):
+def status(radio_details=False, client_details=False):
     cfg = settings()
     board = ubus("system", "board")
     svc = ubus("service", "list", {"name": "be14-ucg"}).get("be14-ucg", {})
@@ -123,7 +123,7 @@ def status(radio_details=False):
     out["restricted_bands"] = state.get("restricted_bands", []) if out["provisioned"] else []
     out["withdrawn"] = out["provisioned"] and not out["restricted_bands"] and set(inactive) == set(snap["bindings"])
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
-    retries = associated_tx_retries(data["vap_table"]) if radio_details else {}
+    retries = station_retries(data["vap_table"]) if radio_details or client_details else {}
     local_aps = {bss["name"]: bss for bss in snap["aps"]}
     for radio in data["radio_table_stats"]:
         band = radio["radio"]
@@ -138,7 +138,11 @@ def status(radio_details=False):
             item = dict(ifname=ap["name"], ssid=ap["essid"], bssid=ap.get("bssid"),
                         matched=bool(ap.get("id")), clients=ap.get("num_sta"), rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
             if radio_details:
-                item.update(multi_user=local_ap.get("multi_user"), sta_tx_retries=retries.get(ap["name"]),
+                stations = ap.get("sta_table")
+                total = None
+                if stations is not None and all((ap["name"], s["mac"]) in retries for s in stations):
+                    total = sum(retries[ap["name"], s["mac"]] for s in stations)
+                item.update(multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
                             rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
             row["aps"].append(item)
             for sta in local_ap.get("sta_table", []):
@@ -147,6 +151,8 @@ def status(radio_details=False):
                     ip=sta.get("ip"), ipv6=sta.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
                     rx=sta.get("rx_bytes"), tx=sta.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
+                if radio_details or client_details:
+                    out["clients"][-1]["tx_retries"] = retries.get((ap["name"], sta["mac"]))
         out["radios"].append(row)
     return out
 
@@ -328,7 +334,7 @@ if __name__ == "__main__":
         try:
             request = json.load(sys.stdin)
             if sys.argv[2] == "status":
-                result = status(request.get("radio_details") is True)
+                result = status(request.get("radio_details") is True, request.get("client_details") is True)
             elif sys.argv[2] == "direct_info":
                 result = direct_wifi.info()
             elif sys.argv[2] == "direct_apply":
