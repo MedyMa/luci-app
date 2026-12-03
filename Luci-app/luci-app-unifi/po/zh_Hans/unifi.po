@@ -617,23 +617,14 @@ msgstr "标有「UCG 上联」的 Wi-Fi 使用 UCG 作为网关。"
 msgid "Retry"
 msgstr "重试"
 
-msgid "Downlink and uplink"
-msgstr "上行和下行"
-
-msgid "Downlink only"
-msgstr "仅下行"
-
-msgid "Uplink only"
-msgstr "仅上行"
-
 msgid "On"
 msgstr "开"
 
 msgid "Off"
 msgstr "关"
 
-msgid "DL %s · UL %s"
-msgstr "下行 %s · 上行 %s"
+msgid "UL %s · DL %s"
+msgstr "UL %s · DL %s"
 
 msgid "OFDMA configuration"
 msgstr "OFDMA 配置"
@@ -652,6 +643,3 @@ msgstr "下行重发"
 
 msgid "Traffic / retries"
 msgstr "流量 / 重发"
-
-msgid "No clients"
-msgstr "无关联终端"
