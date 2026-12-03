@@ -655,8 +655,18 @@ chk "25g 引号成对（偶数个双引号）"          "0"                 "$((
 # the service is not running; without it, a collector stuck in round one looks
 # exactly like one that never started.
 chk "25h 轮次计数器在快照里"                "1"                 "$(grep -c '"rounds":[0-9]' "$T/state5/summary.json")"
-mkdir -p "$T/state8" "$T/data8"
-( UCI=/bin/true LUA="$T/bin/lua" CT="$T/ct" TRAFFIC_QUERYLOG="$T/ql" TRAFFIC_LAN4=192.168.2. \
+mkdir -p "$T/state8" "$T/data8" "$T/start-bin"
+# Capture the bootstrap snapshot at the first conntrack scan. A fast first
+# round can otherwise replace it between two checks by the test process.
+cat > "$T/start-bin/awk" <<'EOF'
+#!/bin/sh
+case " $* " in
+  *'/connections.awk '*) [ -e "$STATE_DIR/startup.json" ] || cp "$STATE_DIR/summary.json" "$STATE_DIR/startup.json" ;;
+esac
+exec "$START_AWK" "$@"
+EOF
+chmod +x "$T/start-bin/awk"
+( START_AWK="$(command -v awk)" PATH="$T/start-bin:$PATH" UCI=/bin/true LUA="$T/bin/lua" CT="$T/ct" TRAFFIC_QUERYLOG="$T/ql" TRAFFIC_LAN4=192.168.2. \
   TRAFFIC_INTERVAL=30 TRAFFIC_DATADIR="$T/data8" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state8" \
   SELF_DIR="$(cd "$SELF/../root/usr/share/traffic" && pwd)" \
@@ -664,11 +674,11 @@ mkdir -p "$T/state8" "$T/data8"
 stpid=$!
 i=0
 while [ "$i" -lt 40 ]; do
-  [ -s "$T/state8/summary.json" ] && break
+  [ -s "$T/state8/startup.json" ] && break
   sleep 0.2; i=$((i + 1))
 done
-chk "25i 启动即写出快照（第一轮之前）"      "0"                 "$(rounds_at "$T/state8/summary.json")"
-chk "25j 启动快照已带版本与自身地址"        "yes"               "$(grep -q '"version":"' "$T/state8/summary.json" && grep -q '"self":"' "$T/state8/summary.json" && echo yes || echo no)"
+chk "25i 启动即写出快照（第一轮之前）"      "0"                 "$(rounds_at "$T/state8/startup.json")"
+chk "25j 启动快照已带版本与自身地址"        "yes"               "$(grep -q '"version":"' "$T/state8/startup.json" && grep -q '"self":"' "$T/state8/startup.json" && echo yes || echo no)"
 kill $stpid 2>/dev/null; wait $stpid 2>/dev/null
 
 echo

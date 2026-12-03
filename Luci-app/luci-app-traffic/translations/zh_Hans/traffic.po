@@ -766,3 +766,21 @@ msgstr "报文方向未确定"
 
 msgid "Candidate location; owner unverified"
 msgstr "候选流项，归属尚未验证"
+
+msgid "Sustained WAN packet rate"
+msgstr "WAN 收发包速率持续偏高"
+
+msgid "New connections observed by R4"
+msgstr "R4 观测到的新连接速率偏高"
+
+msgid "Sustained WAN drops"
+msgstr "WAN 丢包速率持续偏高"
+
+msgid "packets/s"
+msgstr "包/秒"
+
+msgid "connections/s"
+msgstr "连接/秒"
+
+msgid "drops/s"
+msgstr "丢包/秒"

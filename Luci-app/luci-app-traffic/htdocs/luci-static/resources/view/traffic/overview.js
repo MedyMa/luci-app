@@ -1767,6 +1767,18 @@ return view.extend({
 		 * (an error string, the hour label) costs nothing the way it would in a
 		 * box of fixed width. */
 		var diag = [];
+		if (s.alerts && at && age >= 0 && age <= iv * 3 + 15) {
+			[
+				['pps', _('Sustained WAN packet rate'), _('packets/s')],
+				['cps', _('New connections observed by R4'), _('connections/s')],
+				['drops', _('Sustained WAN drops'), _('drops/s')]
+			].forEach(function(rule) {
+				var reading = s.alerts[rule[0]];
+				if (!reading || !reading.active || !Number.isFinite(reading.rate)) return;
+				var port = rule[0] !== 'cps' && s.alerts.device ? s.alerts.device + ' · ' : '';
+				diag.push({ cap: rule[1], val: port + reading.rate.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + rule[2], warn: true });
+			});
+		}
 		if (Number(s.pending) > 0)
 			diag.push({ cap: _('Waiting to resolve'), val: String(Number(s.pending)), warn: true });
 		if (!s.acct && s.acct_error)

@@ -97,6 +97,8 @@ ACCT_OFFLOAD=0
 # wan_if(); empty means no device could be identified, and then the attributed
 # numbers are all there is to publish.
 WAN_IF=
+ALERT_SAMPLE=
+CT_NEW_CPS=
 CFG_APPMAP=$CFG_DATADIR/apps.tsv
 CFG_CATEGORIES=$CFG_DATADIR/categories.tsv
 CFG_RETENTION=7
@@ -309,6 +311,11 @@ load_config() {
     v=$(uci_get resolve_interval); [ -n "$v" ] && CFG_RESOLVE=$v
     v=$(uci_get dnsmap_max);     [ -n "$v" ] && CFG_DNSMAP_MAX=$v
     v=$(uci_get purge_size_mb);  [ -n "$v" ] && CFG_PURGE_MB=$v
+
+    CFG_ALERT_PPS=$(uci_get alert_pps)
+    CFG_ALERT_CPS=$(uci_get alert_cps)
+    CFG_ALERT_DROPS=$(uci_get alert_drops)
+    CFG_ALERT_SECONDS=$(uci_get alert_seconds)
 
     # sanity
     case "$CFG_INTERVAL" in ''|*[!0-9]*) CFG_INTERVAL=10 ;; esac
@@ -652,7 +659,9 @@ resolve_names() {
 
 # ---------------------------------------------------------------- conntrack deltas
 poll_ct() {
-    local now mono closed
+    local now mono closed contiguous=${CT_CONTIGUOUS:-0}
+    CT_CONTIGUOUS=0
+    CT_NEW_CPS=
     now=$(date +%s)
     mono=$(awk '{ printf "%.0f", $1*1000; exit }' "${TRAFFIC_PROC_UPTIME:-/proc/uptime}" 2>/dev/null)
     closed=${TRAFFIC_CT_CLOSED:-/proc/net/nf_conntrack_closed}
@@ -664,17 +673,37 @@ poll_ct() {
     fi
     set -- "$CT"
     [ ! -r "$closed" ] || set -- "$@" "$closed"
-    if awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
+    if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
         -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
         -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" \
-        -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@"; then
-        [ ! -f "$STATE_DIR/flow.new" ] || mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"
+        -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
+        -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@"); then
+        if mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
+            CT_CONTIGUOUS=1
+        else
+            CT_NEW_CPS=
+        fi
     else
         # Keep the previous baseline, so the next valid round spans this gap.
         rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
         printf '{"available":false,"coverage":"incomplete_snapshot","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new"
     fi
     [ ! -f "$STATE_DIR/conntrack.json.new" ] || mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
+}
+
+poll_alerts() {
+    local sample events="$STATE_DIR/alerts.events" message
+    ALERT_SAMPLE=
+    : > "$events" || return
+    if sample=$(LC_ALL=C awk -v state="$STATE_DIR/alerts.state" -v next_state="$STATE_DIR/alerts.next" \
+        -v events="$events" -v dev="$WAN_IF" -v ifindex="${TRAFFIC_SYS_CLASS_NET:-/sys/class/net}/$WAN_IF/ifindex" \
+        -v netdev="$PROC_NET_DEV" -v uptime="${TRAFFIC_PROC_UPTIME:-/proc/uptime}" \
+        -v new_cps="$CT_NEW_CPS" -v interval="$CFG_INTERVAL" -v hold="$CFG_ALERT_SECONDS" \
+        -v pps_limit="$CFG_ALERT_PPS" -v cps_limit="$CFG_ALERT_CPS" -v drop_limit="$CFG_ALERT_DROPS" \
+        -f "$SELF_DIR/alerts.awk") && mv -f "$STATE_DIR/alerts.next" "$STATE_DIR/alerts.state"; then
+        ALERT_SAMPLE=$sample
+        while IFS= read -r message; do log "$message"; done < "$events"
+    fi
 }
 
 collect_npu() {
@@ -1872,6 +1901,7 @@ write_summary() {
         # partial when it does, and the page has to be able to say so even in the
         # shipped "auto" accounting mode, where the nft counters never end up
         # being the layer being reported.
+        [ -z "$ALERT_SAMPLE" ] || printf ',"alerts":%s' "$ALERT_SAMPLE"
         printf ',"offload":%s' "$ACCT_OFFLOAD"
         printf ',"pending":%s' "$(sed -n '1p' "$STATE_DIR/pending" 2>/dev/null || echo 0)"
         printf ',"rounds":%s' "$(sed -n '1p' "$STATE_DIR/rounds" 2>/dev/null || echo 0)"
@@ -2035,6 +2065,7 @@ run() {
         # is published beside, so that the share the page shows describes one
         # window rather than two.
         iface_account
+        poll_alerts
         classify
         # what the one-second sampler needs: the same counters this round read,
         # and the same decision about which layer is authoritative

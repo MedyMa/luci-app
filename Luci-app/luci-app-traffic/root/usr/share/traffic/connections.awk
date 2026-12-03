@@ -23,6 +23,7 @@ BEGIN {
         else if(f[1]=="@gaps") { old_gaps=f[2]+0 }
         else if(f[1]=="@floor") { floor_id=f[2] }
         else if(f[1]=="@closed") { cursor=f[2]+0; have_cursor=1 }
+        else if(f[1]=="@clean") { prior_clean=f[2]=="1" }
         else if(f[1]=="@sample") { previous_mono=f[2]+0; have_sample=1 }
         else if(f[1]!="") {
             prev1[f[1]]=f[2]; prev2[f[1]]=f[3]; pp1[f[1]]=f[4]; pp2[f[1]]=f[5]
@@ -118,7 +119,7 @@ BEGIN {
         if(migration||(id!=""&&cmp(id,floor_id)<=0)) {
             d1=0; d2=0; dp1=0; dp2=0; rate_ok=0
             if(!migration)baseline_lost++
-        }
+        } else new_seen++
     }
     if(d1+d2>0) { changes[attribution]+=d1; replies[attribution]+=d2; activity[key]=at }
     # Preserve a terminal value for the rest of this scan if it appears twice.
@@ -161,9 +162,16 @@ END {
             if(uint(forgotten)&&cmp(forgotten,floor_id)>0)floor_id=forgotten
         }
     }
+    clean=!invalid && !lost && !gap_events && !baseline_lost && !resets && !migration
+    print "@clean\t" (clean?1:0) > newst
+    rate="null"
+    if(clean && prior_clean && contiguous && sample_dt>0 && sample_dt<=(2*poll_interval+5)*1000) {
+        rate=sprintf("%.3f",new_seen*1000/sample_dt)
+        print rate
+    }
     print "@floor\t" floor_id > newst
     for(k in changes)if(changes[k]+replies[k]>0)
         printf "%s\t%.0f\t%.0f\n",k,changes[k],replies[k] > delta
     coverage=ring?(lost>0?"overflow":(gap_events>0?"gap":"complete")):"unavailable"
-    printf "{\"available\":true,\"sampled_at\":%.0f,\"interval_ms\":%.0f,\"source\":\"conntrack\",\"counter_coverage\":\"%s\",\"closed_coverage\":\"%s\",\"closed_gap_events\":%.0f,\"closed_lost\":%.0f,\"closed_merged\":%.0f,\"invalid_rows\":%.0f,\"counter_resets\":%.0f,\"unknown_baselines\":%.0f,\"active_connections\":%.0f,\"transferring_connections\":%.0f,\"packet_lifetime_rows\":%.0f}\n",at,(sample_dt>0?sample_dt:0),(resettable?(lifetime?"mixed":"resettable"):(lifetime?"lifetime":"empty")),coverage,gap_events,lost,closed_seen,invalid,resets,baseline_lost,live_count,active_count,packet_lifetime > status
+    printf "{\"available\":true,\"sampled_at\":%.0f,\"interval_ms\":%.0f,\"source\":\"conntrack\",\"counter_coverage\":\"%s\",\"closed_coverage\":\"%s\",\"closed_gap_events\":%.0f,\"closed_lost\":%.0f,\"closed_merged\":%.0f,\"invalid_rows\":%.0f,\"counter_resets\":%.0f,\"unknown_baselines\":%.0f,\"active_connections\":%.0f,\"transferring_connections\":%.0f,\"packet_lifetime_rows\":%.0f,\"new_connections_per_second\":%s}\n",at,(sample_dt>0?sample_dt:0),(resettable?(lifetime?"mixed":"resettable"):(lifetime?"lifetime":"empty")),coverage,gap_events,lost,closed_seen,invalid,resets,baseline_lost,live_count,active_count,packet_lifetime,rate > status
 }

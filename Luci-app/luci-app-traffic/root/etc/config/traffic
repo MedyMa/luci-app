@@ -3,6 +3,11 @@ config traffic 'settings'
 	option enabled '1'
 	# sampling interval in seconds
 	option interval '10'
+	# Sustained rates measured on the WAN port and in local conntrack. Set a threshold to 0 to disable it.
+	option alert_pps '100000'
+	option alert_cps '1000'
+	option alert_drops '10'
+	option alert_seconds '30'
 	# where the hourly history is kept (the live counters stay in /tmp)
 	option datadir '/etc/traffic'
 	# leave empty to auto-detect from AdGuard Home's workdir

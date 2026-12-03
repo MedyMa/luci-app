@@ -577,6 +577,19 @@ node ../../tools/router-status-boundary-test.js
 python3 tools/tops-rpc-selftest.py --jshn-bin /path/to/host/jshn --jshn-shell /path/to/jshn.sh --output /tmp/rpc-receipts
 ```
 
+### Sustained traffic alerts
+
+The collector checks the WAN port and local conntrack on each round, including when LuCI is closed. Active thresholds appear in the traffic overview. The system log records each activation and recovery with the measured rate. Only valid consecutive samples count towards a transition.
+
+| UCI option in `traffic.settings` | Default | Measurement |
+| --- | ---: | --- |
+| `alert_pps` | 100000 | Combined RX and TX packets per second on the measured WAN port |
+| `alert_cps` | 1000 | Newly observed local conntrack entries per second, including available final records |
+| `alert_drops` | 10 | Combined RX and TX drops per second from the same interface counters |
+| `alert_seconds` | 30 | Minimum duration for activation and recovery, with at least two valid intervals |
+
+Set a rate threshold to zero to disable its alert. Recovery requires the rate to stay below 80% of the threshold. Port recreation, counter resets and sampling gaps start a fresh measurement interval. A directly bridged client can bypass local conntrack. The UCG provides per-client application attribution for traffic it routes.
+
 ## Limitations — read before trusting the numbers
 
 * **Coverage is not 100%.** Attribution needs a DNS answer. QUIC, ECH,
