@@ -480,9 +480,9 @@
 }
 .uf-settings-group p, .uf-settings-group .uf-check { font-size: var(--uf-body-size); }
 .uf-settings-group .uf-field {
-	position: relative; grid-template-columns: 10rem minmax(0, 1fr); align-items: center; gap: 4px 10px; font-size: var(--uf-body-size);
+	position: relative; grid-template-columns: 12rem minmax(0, 1fr); align-items: center; gap: 4px 10px; font-size: var(--uf-label-size);
 }
-.uf-settings .uf-form-caption label { line-height: 1.55; margin: 0; font-weight: 400; color: var(--uf-ink); }
+.uf-settings .uf-form-caption label { line-height: 1.55; margin: 0; font-weight: 400; color: var(--uf-ink); text-wrap: pretty; }
 .uf-settings-group .uf-field > small, .uf-field > .uf-help-body:not([data-side]) { grid-column: 2; }
 .uf-check-field { position: relative; display: grid; gap: 4px; }
 .uf-settings-dialog .uf-note { display: block; margin: 0; padding-inline-start: 9px; border-inline-start: 2px solid var(--uf-line); }
