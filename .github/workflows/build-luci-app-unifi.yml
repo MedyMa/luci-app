@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: e069e7b3a661257f44df131a0d265aef04cd334a
+            revision: 9cae4207c46f04861d29c6790c975b0284ce7981
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: f94f9cb8e6cc78b9cba998ab6f80a7693b05683c
+            revision: e606fc020209911380ea1fa9f3841e75cfa3260b
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139
@@ -60,7 +60,9 @@ jobs:
           sudo apt-get -q update
           sudo apt-get install -y build-essential file gawk gettext libncurses-dev lua5.1 python3-cryptography python3-pyelftools rsync zstd
           lua5.1 vendor/package/mtk/applications/be14-ucg/tests/test_client_models.lua
+          lua5.1 vendor/package/mtk/applications/be14-ucg/tests/test_multi_user.lua
           /usr/bin/python3 -B -m unittest discover -s vendor/package/mtk/applications/be14-ucg/tests
+          PYTHONPATH=vendor/package/mtk/applications/be14-ucg/files /usr/bin/python3 -B Luci-app/luci-app-unifi/tests/test_radio_details.py
           archive="openwrt-sdk-${RELEASE}-mediatek-filogic_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
           curl -fL --retry 4 --output "$RUNNER_TEMP/sdk.tar.zst" \
             "https://downloads.openwrt.org/releases/${RELEASE}/targets/mediatek/filogic/$archive"

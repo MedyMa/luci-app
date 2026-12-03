@@ -4,7 +4,7 @@
 'require poll';
 'require ui';
 
-const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', expect: { '': {} } });
+const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', params: ['radio_details'], expect: { '': {} } });
 const configure = rpc.declare({ object: 'luci.unifi', method: 'configure', nobatch: true, params: ['previous', 'settings'], expect: { '': {} } });
 const getDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_info', expect: { '': {} } });
 const applyDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_apply', nobatch: true, params: ['change'], expect: { '': {} } });
@@ -16,7 +16,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r5' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r9' });
 		stylesheetReady = new Promise(resolve => {
 			link.onload = () => resolve();
 			link.onerror = () => {
@@ -405,10 +405,25 @@ function dataTable(columns, rows, empty) {
 		E('th', { scope: 'col' }, t(col))))]), E('tbody', {}, body)]);
 }
 
+function muDirections(config, key) {
+	const dl = config?.[key + '_dl'], ul = config?.[key + '_ul'];
+	if (typeof dl !== 'boolean' && typeof ul !== 'boolean') return unknown;
+	if (dl === true && ul === true) return _('Downlink and uplink');
+	if (dl === false && ul === false) return _('Disabled');
+	if (dl === true && ul === false) return _('Downlink only');
+	if (dl === false && ul === true) return _('Uplink only');
+	const state = value => typeof value === 'boolean' ? (value ? _('On') : _('Off')) : unknown;
+	return _('DL %s · UL %s').format(state(dl), state(ul));
+}
+
+function packetCount(value) {
+	return Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : unknown;
+}
+
 function radiosPanel(d) {
 	if (!d.radios.length)
 		return E('p', { 'class': 'uf-empty' }, t(d.radio_error ? _('Radio data could not be read.') : _('No radios reported.')));
-	return div('uf-radios', d.radios.map(r => E('section', { 'class': 'uf-radio-group', 'data-band': r.band }, [
+	const groups = div('uf-radios', d.radios.map(r => E('section', { 'class': 'uf-radio-group', 'data-band': r.band }, [
 		div('uf-radio-head', [E('h4', {}, [icon('radio'), t(bands[r.band])]),
 			chip(r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
 		E('dl', { 'class': 'uf-radio-facts' }, [
@@ -423,9 +438,18 @@ function radiosPanel(d) {
 				div('uf-ap-stats', [
 					E('small', {}, t(_('Associated clients') + ' ' + (ap.clients ?? unknown))),
 					trafficPair([ap])
+				]),
+				E('dl', { 'class': 'uf-ap-details' }, [
+					metric(_('OFDMA configuration'), muDirections(ap.multi_user, 'ofdma')),
+					metric(_('MU-MIMO configuration'), muDirections(ap.multi_user, 'mumimo')),
+					metric(_('RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
+					metric(_('AP TX retries · associated clients'), packetCount(ap.sta_tx_retries))
 				])
 			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
+	return d.radio_error ? E('div', {}, [
+		E('p', { 'class': 'uf-empty', role: 'status' }, t(_('Refresh failed · showing last data'))), groups
+	]) : groups;
 }
 
 function radioWidth(r) {
@@ -1169,6 +1193,7 @@ return view.extend({
 			if (tab === key) return;
 			tab = key;
 			keepReadingPosition(detail, visuals, () => detail.update(latest, tab, band), true);
+			if (key === 'radios') reload(true);
 			if (key === 'device') reload();
 		}
 		function choose(key) {
@@ -1212,7 +1237,7 @@ return view.extend({
 			if (inFlight) return fresh === true ? inFlight.then(() => reload(true)) : inFlight;
 			loadStylesheet();
 			if (!latest) summary.loading();
-			inFlight = getStatus().catch(() => ({})).then(accept)
+			inFlight = getStatus(tab === 'radios').catch(() => ({})).then(accept)
 				.finally(() => { inFlight = null; });
 			return inFlight;
 		}

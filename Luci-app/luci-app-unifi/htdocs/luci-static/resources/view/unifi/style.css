@@ -356,6 +356,12 @@
 .uf-ap-identity bdi { display: block; font-size: var(--uf-body-size); font-weight: 500; }
 .uf-ap-identity small { display: block; overflow-wrap: anywhere; }
 .uf-ap-stats { grid-column: 1 / -1; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }
+.uf-page .uf-ap-details {
+	grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 6px 12px; margin: 3px 0 0; padding: 0;
+}
+.uf-ap-details dt, .uf-ap-details dd { overflow-wrap: anywhere; }
+.uf-ap-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
 .uf-ap-empty { display: block; padding-top: 10px; overflow-wrap: anywhere; }
 .uf-page .uf-link { background: transparent; color: var(--uf-accent-ink); border: 0; padding: 0; margin: 0; height: auto; font: inherit; text-align: start; cursor: pointer; }
 .uf-page .uf-link:hover { text-decoration: underline; }
