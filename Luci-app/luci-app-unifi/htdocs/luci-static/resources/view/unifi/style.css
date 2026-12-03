@@ -14,15 +14,16 @@
 	--uf-focus: var(--focus-ring, Highlight);
 	--uf-accent: var(--primary, #5e72e4);
 	--uf-accent-ink: color-mix(in srgb, var(--link-color, #5368c5) 80%, var(--uf-ink));
-	--uf-body-size: .9375rem;
-	--uf-label-size: .875rem;
-	--uf-meta-size: .8125rem;
-	--uf-caption-size: .75rem;
+	--uf-body-size: 1rem;
+	--uf-label-size: .9375rem;
+	--uf-meta-size: .875rem;
+	--uf-caption-size: .8125rem;
 	color: var(--uf-ink);
-	font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-	font-size: var(--uf-body-size); line-height: 1.5;
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+	font-size: var(--uf-body-size); font-weight: 400; line-height: 1.55;
 }
-.uf-metric dd, .uf-ring-value b, .uf-band-channel, .uf-band-count, .uf-traffic-pair, .uf-table {
+.uf-metric dd, .uf-ring-value b, .uf-band-channel, .uf-band-count, .uf-traffic-pair,
+.uf-device small, .uf-host small, .uf-table td, .uf-client small, .uf-ap-identity small {
 	font-variant-numeric: tabular-nums;
 }
 .uf-page {
@@ -56,7 +57,7 @@
 	color: inherit; padding: 0; width: auto; border: 0; background: none; box-shadow: none;
 	text-align: start; font-family: inherit; font-weight: 600; line-height: 1.35;
 }
-.uf-page .uf-title h2 { font-size: 1.625rem; letter-spacing: -.025em; }
+.uf-page .uf-title h2 { font-size: 1.625rem; letter-spacing: -.015em; }
 .uf-page .uf-card-head h3 { font-size: 1.125rem; }
 .uf-page small, .uf-caption, .uf-title p, .uf-page dt { font-size: var(--uf-meta-size); line-height: 1.5; color: var(--uf-muted); }
 .uf-page .uf-icon, .uf-dialog-heading .uf-icon {
@@ -101,14 +102,14 @@
 	border-inline-start: 1px solid var(--uf-line);
 }
 .uf-metrics > :first-child { --uf-inset: 0px; border-inline-start: 0; }
-.uf-page .uf-metric dt { float: none; width: auto; margin: 0; font-weight: 500; }
+.uf-page .uf-metric dt { float: none; width: auto; margin: 0; font-weight: 400; }
 .uf-metrics dt .uf-icon {
 	position: absolute; top: 50%; inset-inline-start: var(--uf-inset); transform: translateY(-50%);
 	width: var(--uf-glyph); height: var(--uf-glyph); padding: 8px; border-radius: 11px;
 	color: var(--uf-stat-color, var(--uf-accent-ink)); background: color-mix(in srgb, currentColor 9%, var(--uf-paper));
 }
-.uf-page .uf-metrics dd { font-size: clamp(1.4375rem,2.3vw,2rem); font-weight: 600; letter-spacing: -.015em; line-height: 1.2; margin-top: 2px; overflow-wrap: anywhere; }
-.uf-unit { margin-inline-start: .1em; font-size: .57em; font-weight: 500; letter-spacing: 0; }
+.uf-page .uf-metrics dd { font-size: clamp(1.4375rem,2.3vw,2rem); font-weight: 600; line-height: 1.25; margin-top: 3px; overflow-wrap: anywhere; }
+.uf-unit { margin-inline-start: .12em; font-size: max(var(--uf-caption-size), .6em); font-weight: 500; }
 .uf-speed { --uf-stat-color: var(--uf-teal); }
 .uf-rx { --uf-stat-color: var(--uf-blue); }.uf-tx { --uf-stat-color: var(--uf-green); }
 .uf-metrics .uf-rx dd, .uf-received { color: var(--uf-blue); }
@@ -151,6 +152,7 @@
 .uf-online .uf-radio .uf-node-mark { color: var(--uf-teal); }
 .uf-node-mark .uf-icon { width: 55%; height: 55%; }
 .uf-device strong { max-width: 100%; overflow-wrap: anywhere; font-size: var(--uf-body-size); font-weight: 600; line-height: 1.4; }
+.uf-device small { max-width: 100%; margin-top: 2px; overflow-wrap: anywhere; }
 .uf-edge {
 	position: absolute; top: calc(var(--uf-graph-pad) + var(--uf-node-size) / 2); transform: translateY(-50%);
 	inset-inline: calc(var(--uf-node-center) + var(--uf-node-size) / 2 + 3px);
@@ -210,7 +212,8 @@
 }
 .uf-host { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--uf-line); }
 .uf-host .uf-icon { width: 16px; height: 16px; color: var(--uf-blue); }
-.uf-host strong { font-size: var(--uf-meta-size); font-weight: 500; }.uf-host small { margin-inline-start: auto; }
+.uf-host strong { font-size: var(--uf-meta-size); font-weight: 500; }
+.uf-host small { min-width: 0; margin-inline-start: auto; text-align: end; overflow-wrap: anywhere; }
 .uf-client-mark {
 	display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 9px;
 	color: var(--uf-muted); background: color-mix(in srgb, currentColor 9%, var(--uf-paper));
@@ -319,7 +322,7 @@
 .uf-page .uf-table tbody tr:hover { background: var(--uf-wash); }
 .uf-page .uf-table tbody tr:last-child > * { border-bottom: 0; }
 .uf-page .uf-table tbody th strong { color: var(--uf-ink); font-weight: 600; }
-.uf-page .uf-table small { display: block; margin-top: 2px; font-weight: 400; }
+.uf-page .uf-table small { display: block; margin-top: 3px; font-weight: 400; }
 .uf-client > div { min-width: 0; }
 .uf-table .uf-signal-bars { display: inline-flex; align-items: end; gap: 1px; height: 10px; margin-inline-end: 5px; }
 .uf-signal-bars i { width: 3px; background: var(--uf-line); border-radius: 1px; }
@@ -363,7 +366,7 @@
 }
 .uf-ap-details dt, .uf-ap-details dd { overflow-wrap: anywhere; }
 .uf-page .uf-ap-details dt, .uf-page .uf-facts dt { font-weight: 400; font-size: var(--uf-caption-size); }
-.uf-ap-details dd { margin: 1px 0 0; font-variant-numeric: tabular-nums; }
+.uf-page .uf-ap-details dd { margin-top: 3px; font-variant-numeric: tabular-nums; }
 .uf-ap-empty { display: block; padding-top: 10px; overflow-wrap: anywhere; }
 .uf-page .uf-link { background: transparent; color: var(--uf-accent-ink); border: 0; padding: 0; margin: 0; height: auto; font: inherit; text-align: start; cursor: pointer; }
 .uf-page .uf-link:hover { text-decoration: underline; }
@@ -377,8 +380,8 @@
 .uf-page .uf-empty { padding: 18px 8px; color: var(--uf-muted); font-size: var(--uf-label-size); }
 .uf-settings { display: grid; gap: 14px; min-width: 0; margin: 10px 0 18px; padding: 0; border: 0; }
 .uf-settings .uf-field { display: grid; gap: 5px; }
-.uf-settings .uf-field input, .uf-settings .uf-field select { width: 100%; }
-.uf-settings .uf-field > span, .uf-settings .uf-field > label, .uf-bands legend { font-weight: 600; }
+.uf-settings .uf-field input, .uf-settings .uf-field select { width: 100%; font-size: var(--uf-body-size); }
+.uf-settings .uf-field > span, .uf-settings .uf-field > label, .uf-bands legend { font-weight: 500; }
 .uf-settings small { font-size: var(--uf-meta-size); color: var(--uf-muted); line-height: 1.5; }
 .uf-settings .uf-field [aria-invalid=true] { border-color: var(--strength-weak-text,#a52c26); }
 .uf-settings small.uf-error { color: var(--strength-weak-text,#a52c26); }
@@ -479,7 +482,7 @@
 .uf-settings-group .uf-field {
 	position: relative; grid-template-columns: 10rem minmax(0, 1fr); align-items: center; gap: 4px 10px; font-size: var(--uf-body-size);
 }
-.uf-settings .uf-form-caption label { line-height: 1.5; margin: 0; font-weight: 500; color: var(--uf-ink); }
+.uf-settings .uf-form-caption label { line-height: 1.55; margin: 0; font-weight: 400; color: var(--uf-ink); }
 .uf-settings-group .uf-field > small, .uf-field > .uf-help-body:not([data-side]) { grid-column: 2; }
 .uf-check-field { position: relative; display: grid; gap: 4px; }
 .uf-settings-dialog .uf-note { display: block; margin: 0; padding-inline-start: 9px; border-inline-start: 2px solid var(--uf-line); }
@@ -529,7 +532,7 @@
 	.uf-settings .uf-help-trigger { width: 44px; height: 44px; margin-block: -5px; cursor: pointer; }
 	.uf-settings-group .uf-field { grid-template-columns: minmax(0, 1fr); }
 	.uf-settings-group .uf-field > small, .uf-field > .uf-help-body:not([data-side]) { grid-column: 1; }
-	.uf-settings-dialog input:not([type=checkbox]), .uf-settings-dialog select { font-size: 16px; }
+	.uf-settings .uf-field input, .uf-settings .uf-field select { font-size: max(16px, var(--uf-body-size)); }
 }
 @media (max-width: 700px), (hover: none) and (pointer: coarse) {
 	.uf-settings-dialog > .right:has(> .btn) {
@@ -580,7 +583,7 @@
 	.uf-metrics > .uf-metric { --uf-inset: 8px; --uf-glyph: 28px; }
 	.uf-metrics > .uf-metric:nth-child(odd) { --uf-inset: 0px; border: 0; }
 	.uf-metrics dt .uf-icon { padding: 6px; border-radius: 8px; }
-	.uf-page .uf-title h2 { font-size: 1.375rem; }.uf-page .uf-card-head h3 { font-size: 1rem; }
+	.uf-page .uf-title h2 { font-size: 1.375rem; }.uf-page .uf-card-head h3 { font-size: 1.0625rem; }
 	.uf-page .uf-cmd { height: 40px; }.uf-page .uf-cmd.uf-icon-only { width: 40px; }
 	.uf-graph { --uf-node-size: 44px; }
 	.uf-device strong { font-size: var(--uf-label-size); }
