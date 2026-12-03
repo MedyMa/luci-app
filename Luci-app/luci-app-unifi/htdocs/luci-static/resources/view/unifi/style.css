@@ -530,6 +530,8 @@
 	.uf-settings-group .uf-field { grid-template-columns: minmax(0, 1fr); }
 	.uf-settings-group .uf-field > small, .uf-field > .uf-help-body:not([data-side]) { grid-column: 1; }
 	.uf-settings-dialog input:not([type=checkbox]), .uf-settings-dialog select { font-size: 16px; }
+}
+@media (max-width: 700px), (hover: none) and (pointer: coarse) {
 	.uf-settings-dialog > .right:has(> .btn) {
 		display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch;
 	}
