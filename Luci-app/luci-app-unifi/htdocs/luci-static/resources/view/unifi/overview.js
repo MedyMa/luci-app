@@ -16,7 +16,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r10' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r11' });
 		stylesheetReady = new Promise(resolve => {
 			link.onload = () => resolve();
 			link.onerror = () => {
@@ -413,12 +413,12 @@ function dataTable(columns, rows, empty) {
 function muDirections(config, key) {
 	const dl = config?.[key + '_dl'], ul = config?.[key + '_ul'];
 	if (typeof dl !== 'boolean' && typeof ul !== 'boolean') return unknown;
-	if (dl === true && ul === true) return _('Downlink and uplink');
+	if (dl === true && ul === true) return 'UL + DL';
 	if (dl === false && ul === false) return _('Disabled');
-	if (dl === true && ul === false) return _('Downlink only');
-	if (dl === false && ul === true) return _('Uplink only');
+	if (dl === true && ul === false) return 'DL';
+	if (dl === false && ul === true) return 'UL';
 	const state = value => typeof value === 'boolean' ? (value ? _('On') : _('Off')) : unknown;
-	return _('DL %s · UL %s').format(state(dl), state(ul));
+	return _('UL %s · DL %s').format(state(ul), state(dl));
 }
 
 function packetCount(value) {
@@ -454,7 +454,7 @@ function radiosPanel(d) {
 					metric(_('OFDMA configuration'), muDirections(ap.multi_user, 'ofdma')),
 					metric(_('MU-MIMO configuration'), muDirections(ap.multi_user, 'mumimo')),
 					metric(_('RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
-					metric(_('Downlink retry frames'), ap.clients === 0 ? _('No clients') : retryCount(ap.sta_tx_retries))
+					metric(_('Downlink retry frames'), ap.clients === 0 ? '-' : retryCount(ap.sta_tx_retries))
 				])
 			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
