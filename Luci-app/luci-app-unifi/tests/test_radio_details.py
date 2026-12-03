@@ -3,10 +3,16 @@ from contextlib import ExitStack
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 from unittest.mock import patch
 
-loader = SourceFileLoader("unifi_rpc", str(Path(__file__).resolve().parents[1] / "root/usr/libexec/rpcd/luci.unifi"))
+root = Path(__file__).resolve().parents[1] / "root/usr"
+sys.path.insert(0, str(root / "lib/be14-ucg"))
+import luci_retries
+
+loader = SourceFileLoader("unifi_rpc", str(root / "libexec/rpcd/luci.unifi"))
 rpc = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(rpc)
 
@@ -25,7 +31,7 @@ class RadioDetails(TestCase):
                                      provision_uplinks=({}, None), wired_uplink={}, controller_bridge_error=None).items():
                 mocks.enter_context(patch.object(rpc, name, return_value=result))
             read = mocks.enter_context(patch.object(rpc, "local", return_value=snap))
-            sample = mocks.enter_context(patch.object(rpc, "associated_tx_retries", return_value={"ra1": 0}))
+            sample = mocks.enter_context(patch.object(rpc, "station_retries", return_value={}))
             mocks.enter_context(patch("telemetry.interface_counters", return_value={"ra1": {"rx_dropped": 0, "rx_bytes": 42}}))
             base = rpc.status()["radios"][0]["aps"][0]
             self.assertEqual(base["rx"], 42)
@@ -40,6 +46,43 @@ class RadioDetails(TestCase):
             report = rpc.wireless_report(snap, {})["vap_table"][0]
             self.assertNotIn("multi_user", report)
             self.assertNotIn("key", report)
+            a, b = "02:00:00:00:00:01", "02:00:00:00:00:02"
+            sample.return_value = {("ra1", a): 42, ("ra1", b): 0}
+            local_bss["sta_table"] = [{"mac": a}, {"mac": b}]
+            clients = rpc.status(client_details=True)
+            self.assertEqual([s["tx_retries"] for s in clients["clients"]], [42, 0])
+            self.assertNotIn("multi_user", clients["radios"][0]["aps"][0])
+            self.assertEqual(rpc.status(True)["radios"][0]["aps"][0]["sta_tx_retries"], 42)
+            del sample.return_value["ra1", a]
+            self.assertIsNone(rpc.status(True)["radios"][0]["aps"][0]["sta_tx_retries"])
+            del local_bss["sta_table"]
+            self.assertIsNone(rpc.status(True)["radios"][0]["aps"][0]["sta_tx_retries"])
+
+    def test_driver_table_uses_the_mpdu_column_and_a_single_header(self):
+        mac = "02:00:00:00:00:01"
+        header = r"\x0a\x0aMAC  AID TxPackets RxPackets TXFail TXMpduRetry TXMsduRetry TxMsduDrop TxBytes RxBytes TP(Tx) TP(Rx)"
+        row = f"{mac} 1 8000 400 8 3428 4749 140 30000 20000 0 Mbps 0 Mbps"
+        self.assertEqual(luci_retries.table_counts([row, header, row], {mac}), {mac: 3428})
+        self.assertEqual(luci_retries.table_counts([header, row, header, row], {mac}), {})
+        self.assertEqual(luci_retries.table_counts([header, row, row], {mac}), {})
+        self.assertEqual(luci_retries.table_counts([header, row], set()), {})
+        self.assertEqual(luci_retries.table_counts([header, row.replace("3428", "-")], {mac}), {})
+
+    def test_cached_samples_require_the_same_association(self):
+        mac = "02:00:00:00:00:01"
+        vaps = [{"radio": "na", "name": "rai1", "sta_table": [{"mac": mac, "uptime": 300}]}]
+        with TemporaryDirectory() as tmp, patch.object(luci_retries, "CACHE", str(Path(tmp) / "cache")), \
+                patch.object(luci_retries, "station_counters", return_value={}), \
+                patch.object(luci_retries, "driver_table", side_effect=[{mac: 14}, {mac: 0}]) as table, \
+                patch.object(luci_retries.time, "monotonic", side_effect=[500, 515, 520, 561]):
+            self.assertEqual(luci_retries.station_retries(vaps), {("rai1", mac): 14})
+            self.assertEqual(luci_retries.station_retries(vaps), {("rai1", mac): 14})
+            vaps[0]["sta_table"][0]["uptime"] = 1
+            self.assertEqual(luci_retries.station_retries(vaps), {})
+            self.assertEqual(luci_retries.station_retries(vaps), {("rai1", mac): 0})
+            self.assertEqual(table.call_count, 2)
+            vaps.append(dict(vaps[0], name="rai2"))
+            self.assertEqual(luci_retries.station_retries(vaps), {})
 
 
 if __name__ == "__main__":

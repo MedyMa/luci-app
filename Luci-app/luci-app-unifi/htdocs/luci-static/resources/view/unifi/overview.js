@@ -4,7 +4,7 @@
 'require poll';
 'require ui';
 
-const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', params: ['radio_details'], expect: { '': {} } });
+const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', params: ['radio_details', 'client_details'], expect: { '': {} } });
 const configure = rpc.declare({ object: 'luci.unifi', method: 'configure', nobatch: true, params: ['previous', 'settings'], expect: { '': {} } });
 const getDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_info', expect: { '': {} } });
 const applyDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_apply', nobatch: true, params: ['change'], expect: { '': {} } });
@@ -16,7 +16,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r9' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r10' });
 		stylesheetReady = new Promise(resolve => {
 			link.onload = () => resolve();
 			link.onerror = () => {
@@ -383,17 +383,22 @@ function distribution(d, active, select, current) {
 
 function devices(d) {
 	const link = d.uplink || {};
-	return E('dl', { 'class': 'uf-facts' }, [
-		metric(_('Hardware'), d.board),
-		metric(_('Management interface'), [d.settings.management_network, d.management_device].filter(Boolean).join(' · ')),
-		metric(_('Ethernet port'), link.name),
-		metric(_('Negotiated link'), link.name && link.up === false ? _('Down') : rate(link)),
-		metric(_('BPI-R4 wired client'), hostState(d)), metric(_('Wired client MAC'), d.wired_host?.mac?.toUpperCase()),
-		metric(_('UniFi model'), d.model),
-		metric(_('Reported firmware'), reportedVersion(d)), metric(_('Operating system'), d.system),
-		metric(_('Management MAC'), d.mac?.toUpperCase()),
-		metric(_('Last inform response'), d.last_inform ? new Date(d.last_inform * 1000).toLocaleTimeString() : unknown),
-		...(d.settings.wired_host ? [metric(_('Wired gateway check'), gatewayState(d))] : [])
+	const group = (title, items) => E('section', { 'class': 'uf-detail-record' }, [
+		E('h4', {}, t(title)), E('dl', { 'class': 'uf-facts' }, items)
+	]);
+	return div('uf-record-grid', [
+		group(_('Device identity'), [metric(_('Hardware'), d.board), metric(_('Operating system'), d.system),
+			metric(_('UniFi model'), d.model), metric(_('Reported firmware'), reportedVersion(d))]),
+		group(_('Wired uplink'), [metric(_('Ethernet port'), link.name),
+			metric(_('Negotiated link'), link.name && link.up === false ? _('Down') : rate(link)),
+			metric(_('BPI-R4 wired client'), hostState(d)), ...(d.settings.wired_host ? [
+				metric(_('Wired client MAC'), d.wired_host?.mac?.toUpperCase()), metric(_('Wired gateway check'), gatewayState(d))
+			] : [])]),
+		group(_('Controller connection'), [
+			metric(_('Management interface'), [d.settings.management_network, d.management_device].filter(Boolean).join(' · ')),
+			metric(_('Management MAC'), d.mac?.toUpperCase()),
+			metric(_('Last inform response'), d.last_inform ? new Date(d.last_inform * 1000).toLocaleTimeString() : unknown)
+		])
 	]);
 }
 
@@ -420,11 +425,17 @@ function packetCount(value) {
 	return Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : unknown;
 }
 
+function retryCount(value) {
+	if (value === undefined) return _('Loading…');
+	const count = packetCount(value);
+	return count === unknown ? _('Unavailable') : count;
+}
+
 function radiosPanel(d) {
 	if (!d.radios.length)
 		return E('p', { 'class': 'uf-empty' }, t(d.radio_error ? _('Radio data could not be read.') : _('No radios reported.')));
-	const groups = div('uf-radios', d.radios.map(r => E('section', { 'class': 'uf-radio-group', 'data-band': r.band }, [
-		div('uf-radio-head', [E('h4', {}, [icon('radio'), t(bands[r.band])]),
+	const groups = div('uf-record-grid', d.radios.map(r => E('section', { 'class': 'uf-detail-record uf-radio-group', 'data-band': r.band }, [
+		div('uf-radio-head', [E('h4', {}, t(bands[r.band])),
 			chip(r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
 		E('dl', { 'class': 'uf-radio-facts' }, [
 			metric(_('Channel'), r.channel), metric(_('Configured mode'), r.configured),
@@ -443,7 +454,7 @@ function radiosPanel(d) {
 					metric(_('OFDMA configuration'), muDirections(ap.multi_user, 'ofdma')),
 					metric(_('MU-MIMO configuration'), muDirections(ap.multi_user, 'mumimo')),
 					metric(_('RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
-					metric(_('AP TX retries · associated clients'), packetCount(ap.sta_tx_retries))
+					metric(_('Downlink retry frames'), ap.clients === 0 ? _('No clients') : retryCount(ap.sta_tx_retries))
 				])
 			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
@@ -687,9 +698,10 @@ function clientsPanel(d, band, reload) {
 		t(c.ip || c.ipv6?.[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
 		[t(c.wifi ? 'Wi-Fi ' + c.wifi : unknown), signalReading(c.signal)],
 		[t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))],
-		[E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx)))]
+		[E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx))),
+			E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))]
 	]);
-	return dataTable([_('Client'), _('Device model'), _('IP address'), _('Band / SSID'), _('Link / signal'), _('AP PHY rate'), _('RX / TX bytes')], rows,
+	return dataTable([_('Client'), _('Device model'), _('IP address'), _('Band / SSID'), _('Link / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
 		d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null)
 			? _('Association data is unavailable.') : _('No associated clients.'));
 }
@@ -763,10 +775,6 @@ function keepReadingPosition(detail, visuals, draw, switching) {
 		anchor = detail.panel;
 		const inset = anchor.clientTop + parseFloat(getComputedStyle(anchor).paddingTop);
 		wanted = switching ? bar.top - inset : anchor.getBoundingClientRect().top;
-		// A shorter tab needs just enough room below the visible buttons to avoid scroll clamping.
-		anchor.style.setProperty('--uf-reading-room', Math.ceil(bottom - bar.top + inset) + 'px');
-	} else {
-		detail.panel.style.removeProperty('--uf-reading-room');
 	}
 	draw();
 	const shift = anchor.getBoundingClientRect().top - wanted;
@@ -1193,7 +1201,7 @@ return view.extend({
 			if (tab === key) return;
 			tab = key;
 			keepReadingPosition(detail, visuals, () => detail.update(latest, tab, band), true);
-			if (key === 'radios') reload(true);
+			if (key === 'radios' || (key === 'clients' && latest.clients.some(c => c.tx_retries === undefined))) reload(true);
 			if (key === 'device') reload();
 		}
 		function choose(key) {
@@ -1237,7 +1245,7 @@ return view.extend({
 			if (inFlight) return fresh === true ? inFlight.then(() => reload(true)) : inFlight;
 			loadStylesheet();
 			if (!latest) summary.loading();
-			inFlight = getStatus(tab === 'radios').catch(() => ({})).then(accept)
+			inFlight = getStatus(tab === 'radios', tab === 'clients').catch(() => ({})).then(accept)
 				.finally(() => { inFlight = null; });
 			return inFlight;
 		}

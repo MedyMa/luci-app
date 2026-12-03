@@ -644,5 +644,14 @@ msgstr "MU-MIMO 配置"
 msgid "RX / TX drops"
 msgstr "接收 / 发送丢包数"
 
-msgid "AP TX retries · associated clients"
-msgstr "AP 向当前终端重发的包数"
+msgid "Downlink retry frames"
+msgstr "下行重发帧数"
+
+msgid "Downlink retries"
+msgstr "下行重发"
+
+msgid "Traffic / retries"
+msgstr "流量 / 重发"
+
+msgid "No clients"
+msgstr "无关联终端"
