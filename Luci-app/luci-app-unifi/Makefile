@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-unifi
 PKG_VERSION:=2.0
-PKG_RELEASE:=16
+PKG_RELEASE:=17
 PKG_LICENSE:=GPL-2.0-or-later
 
 LUCI_TITLE:=UniFi management for the MediaTek BE14 access point
@@ -10,8 +10,8 @@ LUCI_DEPENDS:=+luci-base +be14-ucg +wireless-tools
 LUCI_EXTRA_DEPENDS:=be14-ucg (>=1.0-r25)
 PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
 LUCI_PKGARCH:=all
-# csstidy strips the container queries that separate the desktop and mobile layouts.
-LUCI_MINIFY_CSS:=0
+# Skip LuCI's CSS pass for this package because csstidy drops its @container rules.
+override CONFIG_LUCI_CSSTIDY:=
 
 include $(TOPDIR)/feeds/luci/luci.mk
 
