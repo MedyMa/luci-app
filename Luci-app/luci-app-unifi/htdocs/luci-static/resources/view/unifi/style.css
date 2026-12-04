@@ -69,12 +69,8 @@
 .uf-mast, .uf-card-head, .uf-detail-head { justify-content: space-between; }
 .uf-id, .uf-title { min-width: 0; }
 .uf-title p { margin-top: 1px; overflow-wrap: anywhere; }
-.uf-mark {
-	display: grid; place-items: center; width: 44px; height: 44px; flex: none; border-radius: 13px;
-	color: var(--uf-accent-ink); background: color-mix(in srgb, var(--uf-accent) 12%, var(--uf-paper));
-	border: 1px solid color-mix(in srgb, var(--uf-accent) 18%, transparent);
-}
-.uf-mark .uf-icon { width: 29px; height: 29px; }
+.uf-mark { display: grid; place-items: center; width: 44px; height: 44px; flex: none; }
+.uf-mark .uf-icon { width: 100%; height: 100%; }
 .uf-actions { gap: 7px; }
 .uf-page button, .uf-settings button, .uf-settings input, .uf-settings select, .uf-settings-dialog button { font-family: inherit; }
 .uf-page .uf-cmd, .uf-page .uf-filter {
@@ -409,7 +405,7 @@
 	background: var(--uf-paper);
 }
 .uf-dialog-heading { display: flex; align-items: center; gap: 12px; font-size: 1.25rem; font-weight: 600; line-height: 1.35; }
-.uf-dialog-heading .uf-mark { width: 38px; height: 38px; border-radius: 10px; }
+.uf-dialog-heading .uf-mark { width: 38px; height: 38px; }
 .uf-dialog-heading small { display: block; font-size: var(--uf-meta-size); font-weight: 400; color: var(--uf-muted); }
 .uf-settings-dialog > .uf-settings-layout {
 	display: grid; grid-template-columns: 8rem minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);

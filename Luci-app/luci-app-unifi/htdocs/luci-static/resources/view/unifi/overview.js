@@ -16,7 +16,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r15' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r16' });
 		stylesheetReady = new Promise(resolve => {
 			link.onload = () => resolve();
 			link.onerror = () => {
@@ -104,10 +104,12 @@ const clientShapes = [
 
 // Keep the glyphs in the view so they are ready for the first styled frame.
 const iconSymbols = new DOMParser().parseFromString(`<svg xmlns="http://www.w3.org/2000/svg">
-  <symbol id="access-point" viewBox="0 0 24 24">
-    <path fill="currentColor" fill-opacity=".14" stroke="none" d="M2.5 14.5c0-2.7 4.3-4.9 9.5-4.9s9.5 2.2 9.5 4.9v2.3c0 2.7-4.3 5-9.5 5s-9.5-2.3-9.5-5z"/>
-    <path d="M7.2 10.8c-2.8.7-4.6 2-4.6 3.6 0 2.4 4.2 4.1 9.4 4.1s9.4-1.7 9.4-4.1c0-1.6-1.8-2.9-4.6-3.6M2.6 14.5v2c0 2.4 4.2 4.3 9.4 4.3s9.4-1.9 9.4-4.3v-2M5.9 5.8a8.5 8.5 0 0 1 12.2 0M8.6 8.6a4.8 4.8 0 0 1 6.8 0"/>
-    <circle cx="12" cy="11.6" r="1.15" fill="currentColor" stroke="none"/>
+  <symbol id="ubiquiti" viewBox="48 52 160 160">
+    <g fill="#006fff" stroke="none">
+      <path d="M187.998 67h-7.999v7.999h7.999V67Z"/>
+      <path d="M160.01 123.02v-16.026l.004.005h15.993v15.997H192v5.071c0 5.861-.498 12.806-1.644 18.26-.642 3.048-1.615 6.077-2.756 8.986-1.169 2.976-2.516 5.827-3.982 8.382a62.78 62.78 0 0 1-6.695 9.547l-.136.158-.224.262c-.617.724-1.227 1.44-1.898 2.139a63.215 63.215 0 0 1-2.415 2.415c-10.237 9.859-23.575 16.017-37.521 17.431-1.678.172-5.047.35-6.729.35-1.687-.005-5.051-.178-6.729-.35-13.946-1.414-27.284-7.577-37.52-17.431a63.155 63.155 0 0 1-2.416-2.415c-.704-.729-1.339-1.477-1.98-2.233l-.002-.002-.276-.324a62.662 62.662 0 0 1-6.695-9.547c-1.466-2.559-2.813-5.406-3.983-8.382-1.14-2.909-2.113-5.938-2.755-8.986-1.146-5.459-1.644-12.399-1.644-18.26V68.002h31.99v55.018s0 4.218.053 5.598l.012.322v.002c.067 1.785.133 3.534.319 5.274.527 4.941 1.62 9.628 3.872 13.592.652 1.145 1.313 2.257 2.104 3.311 4.812 6.417 12.135 11.234 21.27 12.576 1.087.158 3.282.297 4.38.297 1.098 0 3.292-.139 4.38-.297 9.135-1.342 16.458-6.159 21.27-12.576.795-1.054 1.452-2.166 2.104-3.311 2.252-3.964 3.345-8.651 3.872-13.592.186-1.744.252-3.495.319-5.284l.012-.314c.053-1.38.053-5.598.053-5.598Z"/>
+      <path d="M164.002 79h12v11.996H192v15.998h-15.998V91.001h-12v-12Z"/>
+    </g>
   </symbol>
   <symbol id="refresh" viewBox="0 0 24 24">
     <path d="M20.4 9A8.8 8.8 0 0 0 5.3 6.1L3.1 8.5m0-5v5h5M3.6 15a8.8 8.8 0 0 0 15.1 2.9l2.2-2.4m0 5v-5h-5"/>
@@ -166,8 +168,9 @@ const iconSymbols = new DOMParser().parseFromString(`<svg xmlns="http://www.w3.o
 </svg>`, 'image/svg+xml');
 
 function icon(name) {
+	const symbol = iconSymbols.getElementById(name);
 	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-	svg.setAttribute('viewBox', '0 0 24 24');
+	svg.setAttribute('viewBox', symbol.getAttribute('viewBox'));
 	svg.setAttribute('width', '20');
 	svg.setAttribute('height', '20');
 	svg.setAttribute('fill', 'none');
@@ -175,7 +178,7 @@ function icon(name) {
 	svg.setAttribute('aria-hidden', 'true');
 	svg.setAttribute('focusable', 'false');
 	svg.setAttribute('class', 'uf-icon');
-	for (const shape of iconSymbols.getElementById(name).children)
+	for (const shape of symbol.children)
 		svg.appendChild(document.importNode(shape, true));
 	return svg;
 }
@@ -224,7 +227,7 @@ function summaryCard(reload, openSettings) {
 	}
 	const caption = E('p', { role: 'status' });
 	const mast = div('uf-mast', [div('uf-id', [
-		div('uf-mark', [icon('access-point')]),
+		div('uf-mark', [icon('ubiquiti')]),
 		div('uf-title', [E('h2', {}, t('UniFi')), caption])
 	]), div('uf-actions', buttons)]);
 	const total = summaryMetric(_('Wireless clients'), 'uf-total', 'clients');
@@ -473,7 +476,7 @@ function radioWidth(r) {
 
 function settingsTitle(title, device) {
 	return E('span', { 'class': 'uf-dialog-heading' }, [
-		E('span', { 'class': 'uf-mark' }, [icon('access-point')]),
+		E('span', { 'class': 'uf-mark' }, [icon('ubiquiti')]),
 		E('span', {}, [E('span', {}, t(title)), ...(device ? [E('small', {}, t(device))] : [])])
 	]);
 }
