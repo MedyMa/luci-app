@@ -108,6 +108,11 @@ def status(radio_details=False, client_details=False):
     failed = state.get("failed_mlo")
     out["mlo_retry_paused"] = bool(cfg["auto_provision"] and isinstance(failed, list) and len(failed) == 2
                                   and failed[1] == binding_signature(snap) and "pending" not in state)
+    failed_acl = state.get("failed_acl")
+    out["acl_retry_bands"] = []
+    if (cfg["auto_provision"] and isinstance(failed_acl, list) and len(failed_acl) == 3
+            and failed_acl[1] == binding_signature(snap) and "pending" not in state and isinstance(failed_acl[2], list)):
+        out["acl_retry_bands"] = [band for band in ("ng", "na", "6e") if band in failed_acl[2] and band in snap["bindings"]]
     inactive = state.get("inactive_bands", [])
     out["provisioned"] = bool(cfg["auto_provision"] and snap["bindings"] and not snap.get("missing_selection") and
                               state.get("applied_binding") == binding_signature(snap) and "pending" not in state and

@@ -652,3 +652,6 @@ msgstr "此 Wi-Fi 已启用 MLO"
 
 msgid "MLO was rolled back. Update the Wi-Fi settings in UniFi Network to retry."
 msgstr "MLO 已回滚。请在 UniFi Network 更新该 Wi-Fi 的配置后重试。"
+
+msgid "MAC filter could not be verified on %s. Update the Wi-Fi settings in UniFi Network to retry."
+msgstr "%s 的 MAC 过滤未能验证，请在 UniFi Network 更新 Wi-Fi 配置后重试。"

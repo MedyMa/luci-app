@@ -1032,22 +1032,26 @@ function showSettings(d, reload) {
 	}
 	wlan.addEventListener('change', () => { bindingEdited = true; chooseTargets(); });
 	chooseTargets();
-	let provisionState = d.withdrawn ? _('WLAN withdrawn by controller') : d.provisioned ?
+	const defaultProvisionState = d.withdrawn ? _('WLAN withdrawn by controller') : d.provisioned ?
 		_('Controller Wi-Fi applied') : _('Waiting for an applicable controller configuration');
-	if (d.mlo_status === 'configured' && d.mlo_bands?.length >= 2)
-		provisionState = _('MLO configured on %s').format(d.mlo_bands.map(b => bands[b]).join(' / '));
-	else if (d.mlo_status === 'busy')
-		provisionState = _('Broadcasting independently. The MLO group is in use.');
-	else if (d.mlo_status === 'links')
-		provisionState = _('Broadcasting independently. MLO needs at least two selected Wi-Fi 7 radios.');
-	else if (d.mlo_status === 'policy')
-		provisionState = _('Broadcasting independently. MLO links need matching Wi-Fi and security settings.');
+	const provisionNotices = [];
 	if (d.mlo_retry_paused)
-		provisionState = _('MLO was rolled back. Update the Wi-Fi settings in UniFi Network to retry.');
+		provisionNotices.push(_('MLO was rolled back. Update the Wi-Fi settings in UniFi Network to retry.'));
+	else if (d.mlo_status === 'configured' && d.mlo_bands?.length >= 2)
+		provisionNotices.push(_('MLO configured on %s').format(d.mlo_bands.map(b => bands[b]).join(' / ')));
+	else if (d.mlo_status === 'busy')
+		provisionNotices.push(_('Broadcasting independently. The MLO group is in use.'));
+	else if (d.mlo_status === 'links')
+		provisionNotices.push(_('Broadcasting independently. MLO needs at least two selected Wi-Fi 7 radios.'));
+	else if (d.mlo_status === 'policy')
+		provisionNotices.push(_('Broadcasting independently. MLO links need matching Wi-Fi and security settings.'));
 	if (d.scheduled_bands?.length)
-		provisionState = _('Paused by Wi-Fi schedule on %s').format(d.scheduled_bands.map(b => bands[b]).join(', '));
+		provisionNotices.push(_('Paused by Wi-Fi schedule on %s').format(d.scheduled_bands.map(b => bands[b]).join(', ')));
 	if (d.restricted_bands?.length)
-		provisionState = _('Paused on %s due to an unsupported access policy').format(d.restricted_bands.map(b => bands[b]).join(', '));
+		provisionNotices.push(_('Paused on %s due to an unsupported access policy').format(d.restricted_bands.map(b => bands[b]).join(', ')));
+	if (d.acl_retry_bands?.length)
+		provisionNotices.push(_('MAC filter could not be verified on %s. Update the Wi-Fi settings in UniFi Network to retry.').format(d.acl_retry_bands.map(b => bands[b]).join(', ')));
+	const provisionState = provisionNotices.length ? provisionNotices.join(' · ') : defaultProvisionState;
 	const uplinkMessages = {
 		upstream_device: _('No active network device was found for %s.'),
 		upstream_bridge: _('%s is not a network bridge. Select the bridge connected to the UCG.'),
