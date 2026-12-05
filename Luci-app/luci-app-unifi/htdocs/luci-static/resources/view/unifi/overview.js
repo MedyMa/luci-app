@@ -1042,6 +1042,8 @@ function showSettings(d, reload) {
 		provisionState = _('Broadcasting independently. MLO needs at least two selected Wi-Fi 7 radios.');
 	else if (d.mlo_status === 'policy')
 		provisionState = _('Broadcasting independently. MLO links need matching Wi-Fi and security settings.');
+	if (d.mlo_retry_paused)
+		provisionState = _('MLO was rolled back. Update the Wi-Fi settings in UniFi Network to retry.');
 	if (d.restricted_bands?.length)
 		provisionState = _('Paused on %s due to an unsupported access policy').format(d.restricted_bands.map(b => bands[b]).join(', '));
 	const uplinkMessages = {

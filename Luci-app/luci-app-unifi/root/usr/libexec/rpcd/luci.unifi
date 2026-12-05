@@ -105,6 +105,9 @@ def status(radio_details=False, client_details=False):
     out["upstream_ready"] = out["upstream_error"] is None
     out["upstream_conflicts"] = snap.get("upstream_conflicts") or []
     out["controller_wlans"] = [dict(w, in_use=w["ssid"] in snap["other_ssids"]) for w in out["controller_wlans"]]
+    failed = state.get("failed_mlo")
+    out["mlo_retry_paused"] = bool(cfg["auto_provision"] and isinstance(failed, list) and len(failed) == 2
+                                  and failed[1] == binding_signature(snap) and "pending" not in state)
     inactive = state.get("inactive_bands", [])
     out["provisioned"] = bool(cfg["auto_provision"] and snap["bindings"] and not snap.get("missing_selection") and
                               state.get("applied_binding") == binding_signature(snap) and "pending" not in state and

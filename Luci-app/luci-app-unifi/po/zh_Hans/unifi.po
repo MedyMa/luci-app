@@ -646,3 +646,6 @@ msgstr "流量 / 重发"
 
 msgid "MLO enabled on this Wi-Fi"
 msgstr "此 Wi-Fi 已启用 MLO"
+
+msgid "MLO was rolled back. Update the Wi-Fi settings in UniFi Network to retry."
+msgstr "MLO 已回滚。请在 UniFi Network 更新该 Wi-Fi 的配置后重试。"
