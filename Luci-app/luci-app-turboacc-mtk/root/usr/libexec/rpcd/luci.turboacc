@@ -61,7 +61,47 @@ local function is_hnat_enabled(value)
 end
 
 local function hnat_hook_enabled()
-	return is_hnat_enabled(readfile("/sys/kernel/debug/hnat/hook_toggle"))
+	for _, root in ipairs({ "/sys/kernel/debug/hnat", "/sys/kernel/debug/mtk_hnat" }) do
+		local value = readfile(root .. "/hook_toggle")
+		if value then
+			return is_hnat_enabled(value), root
+		end
+	end
+end
+
+local function ppe_stats(fd)
+	local rows, declared, version, inferred = {}, nil, nil, 0
+	local fields = { BIND=true, ALL=true, AVAILABLE=true, IPV4=true, IPV6=true, OTHER=true }
+	for line in fd:lines() do
+		local key, value = line:match("^%s*([%w_]+)%s*=%s*(%d+)%s*$")
+		if key == "PPE_NUM" then
+			declared = tonumber(value)
+		elseif key == "STATS_VERSION" then
+			version = tonumber(value)
+		else
+			local field, id = (key or ""):match("^(%w+)_PPE(%d+)$")
+			local index = tonumber(id)
+			if index and index < 16 and fields[field] then
+				rows[index] = rows[index] or {}
+				rows[index][field] = value
+				inferred = math.max(inferred, index + 1)
+			end
+		end
+	end
+	-- Legacy MediaTek hnat_stats labels the currently selected debug state BIND.
+	-- Only the versioned passive snapshot identifies actual hardware bindings.
+	local count = declared or (not version and inferred or 0)
+	if count > 16 then count = 0 end
+	local result = { PPE_NUM=tostring(count), STATS_VERSION=version and tostring(version) }
+	for i = 0, count - 1 do
+		local row = rows[i] or {}
+		if version == 2 and row.AVAILABLE == "1" then
+			for field, value in pairs(row) do result[field .. "_PPE" .. i] = value end
+		else
+			result["AVAILABLE_PPE" .. i] = "0"
+		end
+	end
+	return result
 end
 
 local function has_mediatek_wireless_dat()
@@ -139,140 +179,17 @@ local methods = {
 	},
 	getMTKPPEStat = {
 		call = function()
-			local ppe_stat = {}
-			local ppe_path = "/sys/kernel/debug/hnat/hnat_stats"
-
-			local enabled = hnat_hook_enabled()
-			if enabled ~= nil then
-				ppe_stat.HNAT_ENABLED = enabled and "1" or "0"
-			end
-			if not enabled then
-				ppe_stat.PPE_NUM = "0"
-				print(json.stringify(ppe_stat))
-				return
-			end
-
-			if not fs.access(ppe_path) then
-				-- try alternate locations
-				local alts = {
-					"/sys/kernel/debug/hnat/hnat_stats",
-					"/sys/kernel/debug/mtk_hnat/hnat_stats",
-					"/sys/kernel/debug/ppe0/bind"
-				}
-				local found = false
-				for _, alt in ipairs(alts) do
-					if fs.access(alt) then
-						ppe_path = alt
-						found = true
-						break
-					end
-				end
-				if not found then
-					ppe_stat.PPE_NUM = "0"
-					print(json.stringify(ppe_stat))
-					return
+			local enabled, root = hnat_hook_enabled()
+			local result = { PPE_NUM="0" }
+			if enabled then
+				local fd = io.open(root .. "/hnat_stats", "r")
+				if fd then
+					result = ppe_stats(fd)
+					fd:close()
 				end
 			end
-
-			local function ensure_ppe(index)
-				index = tonumber(index or "")
-				if not index then
-					return nil
-				end
-
-				local current = tonumber(ppe_stat.PPE_NUM or "0") or 0
-				if index + 1 > current then
-					ppe_stat.PPE_NUM = tostring(index + 1)
-				end
-
-				return tostring(index)
-			end
-
-			local function set_ppe_value(kind, index, value)
-				index = ensure_ppe(index)
-				if index and value and value:match("^%d+$") then
-					ppe_stat[kind .. "_PPE" .. index] = tostring(value)
-				end
-			end
-
-			local function parse_compact_ppe_line(line)
-				local ppe = line:match("[Pp][Pp][Ee]%s*(%d+)")
-				local value
-
-				if not ppe then
-					return
-				end
-
-				value = line:match("[Bb][Ii][Nn][Dd]%w*%s*[:=]%s*(%d+)") or
-					line:match("[Bb][Oo][Uu][Nn][Dd]%w*%s*[:=]%s*(%d+)") or
-					line:match("[Bb][Ii][Nn][Dd]%w*%s+(%d+)") or
-					line:match("[Bb][Oo][Uu][Nn][Dd]%w*%s+(%d+)")
-				set_ppe_value("BIND", ppe, value)
-
-				value = line:match("[Aa][Ll][Ll]%w*%s*[:=]%s*(%d+)") or
-					line:match("[Ee][Nn][Tt][Rr][Yy]%w*%s*[:=]%s*(%d+)") or
-					line:match("[Ee][Nn][Tt][Rr][Ii][Ee][Ss]%w*%s*[:=]%s*(%d+)") or
-					line:match("[Tt][Oo][Tt][Aa][Ll]%w*%s*[:=]%s*(%d+)") or
-					line:match("[Aa][Ll][Ll]%w*%s+(%d+)") or
-					line:match("[Ee][Nn][Tt][Rr][Yy]%w*%s+(%d+)") or
-					line:match("[Ee][Nn][Tt][Rr][Ii][Ee][Ss]%w*%s+(%d+)") or
-					line:match("[Tt][Oo][Tt][Aa][Ll]%w*%s+(%d+)")
-				set_ppe_value("ALL", ppe, value)
-			end
-
-			local fd = io.open(ppe_path, 'r')
-
-			if fd then
-				for line in fd:lines() do
-					local i = string.find(line, "=")
-					if i then
-						local key = (string.sub(line, 1, i - 1):gsub("^%s+", ""):gsub("%s+$", ""))
-						local value = (string.sub(line, i + 1):gsub("^%s+", ""):gsub("%s+$", ""))
-						local ppe, kind = key:match("^[Pp][Pp][Ee]%s*(%d+)%s*[_%-%s%.]*(.+)$")
-						local reverse_kind, reverse_ppe = key:match("^(.+)%s*[_%-%s%.]*[Pp][Pp][Ee]%s*(%d+)$")
-
-						if ppe and kind then
-							kind = kind:lower()
-
-							if kind:match("bind") or kind:match("bound") then
-								set_ppe_value("BIND", ppe, value)
-							elseif kind:match("all") or kind:match("entry") or kind:match("entries") or kind:match("total") then
-								set_ppe_value("ALL", ppe, value)
-							else
-								ppe_stat[key] = value
-							end
-						elseif reverse_kind and reverse_ppe then
-							reverse_kind = reverse_kind:lower()
-
-							if reverse_kind:match("bind") or reverse_kind:match("bound") then
-								set_ppe_value("BIND", reverse_ppe, value)
-							elseif reverse_kind:match("all") or reverse_kind:match("entry") or reverse_kind:match("entries") or reverse_kind:match("total") then
-								set_ppe_value("ALL", reverse_ppe, value)
-							else
-								ppe_stat[key] = value
-							end
-						else
-							ppe_stat[key] = value
-						end
-					else
-						parse_compact_ppe_line(line)
-					end
-				end
-				fd:close()
-			end
-
-			local count = tonumber(ppe_stat.PPE_NUM)
-			local versioned = (tonumber(ppe_stat.STATS_VERSION) or 0) >= 2
-			if count and count >= 1 and count <= 16 then
-				for index = 0, count - 1 do
-					local flag = ppe_stat["AVAILABLE_PPE" .. index]
-					if (versioned or flag ~= nil) and flag ~= "1" then
-						ppe_stat["BIND_PPE" .. index] = nil
-						ppe_stat["ALL_PPE" .. index] = nil
-					end
-				end
-			end
-			print(json.stringify(ppe_stat))
+			if enabled ~= nil then result.HNAT_ENABLED = enabled and "1" or "0" end
+			print(json.stringify(result))
 		end
 	}
 }
