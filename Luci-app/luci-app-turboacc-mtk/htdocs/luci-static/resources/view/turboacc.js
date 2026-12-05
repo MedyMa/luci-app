@@ -286,59 +286,55 @@ function getIPv6ModeDetail(config, features) {
 	}
 }
 
+function ppeCounter(value) {
+	if (typeof value !== 'number' && typeof value !== 'string')
+		return null;
+
+	return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+}
+
 function getPPESummary(ppeStats) {
-	var count = parseInteger(ppeStats.PPE_NUM);
-	var index;
+	var count = ppeCounter(ppeStats.PPE_NUM);
 	var cards = [];
 	var totalBound = 0;
 	var totalAll = 0;
-	var bound;
-	var all;
+	var complete = true;
+	var versioned = Number(ppeStats.STATS_VERSION) >= 2;
 
-	if (count == null) {
-		return {
-			count: null,
-			cards: [],
-			totalBound: null,
-			totalAll: null
-		};
-	}
+	if (!count || count > 16)
+		return { count: count === 0 ? 0 : null, cards: [], totalBound: null, totalAll: null };
 
-	if (count <= 0) {
-		return {
-			count: 0,
-			cards: [],
-			totalBound: null,
-			totalAll: null
-		};
-	}
+	for (var index = 0; index < count; index++) {
+		var flag = ppeStats['AVAILABLE_PPE' + index];
+		var bound = ppeCounter(ppeStats['BIND_PPE' + index]);
+		var all = ppeCounter(ppeStats['ALL_PPE' + index]);
+		var available = ((flag == null && !versioned) || boolValue(flag)) &&
+			bound != null && all > 0 && bound <= all;
+		if (available) {
+			totalBound += bound;
+			totalAll += all;
+		}
+		else
+			complete = false;
 
-	for (index = 0; index < count; index++) {
-		bound = parseInteger(ppeStats['BIND_PPE' + index]) || 0;
-		all = parseInteger(ppeStats['ALL_PPE' + index]) || 0;
-		totalBound += bound;
-		totalAll += all;
 		cards.push({
 			index: index,
-			bound: bound,
-			all: all,
-			percent: all > 0 ? Math.round((bound / all) * 100) : 0
+			bound: available ? bound : null,
+			all: available ? all : null,
+			percent: available ? bound * 100 / all : null
 		});
 	}
 
 	return {
 		count: count,
 		cards: cards,
-		totalBound: totalBound,
-		totalAll: totalAll
+		totalBound: complete ? totalBound : null,
+		totalAll: complete ? totalAll : null
 	};
 }
 
-function formatSessions(bound, all) {
-	if (bound == null || all == null)
-		return '--';
-
-	return String(bound) + ' / ' + String(all);
+function formatPPEEntries(bound, all) {
+	return bound == null || all == null ? _('暂不可用') : bound + ' / ' + all;
 }
 
 function isDarkTheme() {
@@ -534,24 +530,24 @@ function renderPPEPanel(ppe) {
 	return E('div', { 'class': 'ta-panel ta-ppe-panel' }, [
 		E('div', { 'class': 'ta-panel-head' }, [
 			E('div', { 'class': 'ta-panel-title' }, _('PPE 明细')), 
-			E('div', { 'class': 'ta-panel-subtitle' }, _('PPE 通道的已绑定连接数。'))
+			E('div', { 'class': 'ta-panel-subtitle' }, _('已绑定流表项 / 容量'))
 		]),
 		E('div', { 'class': 'ta-progress-list' }, rows.map(function(card) {
-			var width = card.bound > 0 && card.all > 0 ? Math.max(card.percent, 1) : 0;
-			var value = card.bound == null || card.all == null
-				? '--'
-				: formatSessions(card.bound, card.all) + ' (' + card.percent + '%)';
-			var fillClass = 'ta-progress-fill' + (width > 0 ? ' is-active' : '');
+			var percent = card.percent;
+			var value = formatPPEEntries(card.bound, card.all);
+			if (percent != null)
+				value += ' (' + percent.toFixed(4) + '%)';
+			var fillClass = 'ta-progress-fill' + (percent > 0 ? ' is-active' : '');
 
-			return E('div', { 'class': 'ta-progress-row' }, [
+			return E('div', { 'class': 'ta-progress-row' }, compactChildren([
 				E('div', { 'class': 'ta-progress-head' }, [
 					E('div', { 'class': 'ta-progress-label' }, 'PPE' + card.index),
 					E('div', { 'class': 'ta-progress-value' }, value)
 				]),
-				E('div', { 'class': 'ta-progress-track' }, [
-					E('div', { 'class': fillClass, 'style': 'width:' + String(width) + '%' })
+				percent == null ? null : E('div', { 'class': 'ta-progress-track' }, [
+					E('div', { 'class': fillClass, 'style': 'width:' + percent + '%' })
 				])
-			]);
+			]));
 		}))
 	]);
 }
@@ -613,7 +609,7 @@ function getHealthState(state) {
 	pills.push(renderChip(_('配置') + ' · ' + getEngineLabel(configuredKey), 'is-info'));
 	pills.push(renderChip(_('实时') + ' · ' + runtimeMeta.primary, runtimeKey === 'disabled' ? 'is-muted' : 'is-ok'));
 	if (configuredKey === 'mediatek_hnat' && ppe.totalAll != null)
-		pills.push(renderChip(_('PPE') + ' · ' + formatSessions(ppe.totalBound, ppe.totalAll), 'is-info'));
+		pills.push(renderChip(_('PPE') + ' · ' + formatPPEEntries(ppe.totalBound, ppe.totalAll), 'is-info'));
 
 	if (!aligned && configuredKey !== 'disabled')
 		notes.push(_('已选择 ') + getEngineLabel(configuredKey) + _('，但实时内核仍显示 ') + runtimeMeta.primary + _('。'));
@@ -631,7 +627,7 @@ function getHealthState(state) {
 		notes.push(_('桥接加速已打开，若桥接模式 VPN 出现异常，应优先回看这一项。'));
 
 	if (configuredKey === 'mediatek_hnat' && ppe.totalAll != null)
-		notes.push(_('当前 PPE 总容量：') + formatSessions(ppe.totalBound, ppe.totalAll));
+		notes.push(_('已绑定流表项 / 容量：') + formatPPEEntries(ppe.totalBound, ppe.totalAll));
 
 	return {
 		level: level,
@@ -656,7 +652,7 @@ function renderHero(state, health) {
 		: normalizeFastpathValue(config.fastpath);
 	var hnatProfile = activeKey === 'mediatek_hnat';
 	var summaryValue = hnatProfile
-		? formatSessions(ppe.totalBound, ppe.totalAll)
+		? formatPPEEntries(ppe.totalBound, ppe.totalAll)
 		: getEngineLabel(activeKey);
 
 	return E('div', { 'class': 'ta-hero ' + health.level }, [
@@ -673,7 +669,7 @@ function renderHero(state, health) {
 		]),
 		E('div', { 'class': 'ta-hero-side' }, compactChildren([
 			renderSectionPill(_('实时通路'), health.runtimeMeta.primary, health.runtimeKey === 'disabled' ? 'is-muted' : 'is-good'),
-			renderSectionPill(hnatProfile ? _('PPE 连接数') : _('当前配置'), summaryValue, hnatProfile ? 'is-accent' : 'is-info')
+			renderSectionPill(hnatProfile ? _('PPE 已绑定流表项') : _('当前配置'), summaryValue, hnatProfile ? 'is-accent' : 'is-info')
 		]))
 	]);
 }
@@ -713,7 +709,7 @@ function renderSummaryGrid(state, health) {
 	var availableEngines = getAvailableEngines(features, config);
 	var engineCount = availableEngines.length;
 	var sessionValue = normalizeFastpathValue(config.fastpath) === 'mediatek_hnat'
-		? formatSessions(ppe.totalBound, ppe.totalAll)
+		? formatPPEEntries(ppe.totalBound, ppe.totalAll)
 		: String(engineCount);
 	var sessionDetail = normalizeFastpathValue(config.fastpath) === 'mediatek_hnat'
 		? (_('PPE 通道') + ': ' + displayValue(ppe.count) + ' · ' + _('绑定阈值') + ': ' + config.fastpath_mh_eth_hnat_bind_rate + ' pps')
@@ -729,7 +725,7 @@ function renderSummaryGrid(state, health) {
 		renderStatCard(_('NAT / TCP 策略'), getFullconeConfigLabel(config.fullcone), _('TCP CCA') + ' · ' + health.tcpccaLabel, 'is-warning', [
 			renderChip(_('IPv6') + ' · ' + ipv6Text, ipv6Text === _('已启用') ? 'is-ok' : 'is-muted')
 		]),
-		renderStatCard(normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? _('PPE 会话') : _('引擎储备'), sessionValue, sessionDetail, 'is-accent', [
+		renderStatCard(normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? _('PPE 已绑定流表项') : _('引擎储备'), sessionValue, sessionDetail, 'is-accent', [
 			renderChip(_('实时遥测'), 'is-info')
 		])
 	]);
@@ -776,7 +772,7 @@ function renderFocusGrid(state, health) {
 			'is-accent',
 			[
 				[ _('绑定阈值'), hnatEnabled && config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ],
-				[ _('PPE 总览'), hnatEnabled ? formatSessions(ppe.totalBound, ppe.totalAll) : null ]
+				[ _('PPE 总览'), hnatEnabled ? formatPPEEntries(ppe.totalBound, ppe.totalAll) : null ]
 			],
 			[
 				renderChip(_('高级项'), 'is-muted')
@@ -822,7 +818,7 @@ function renderTelemetryGrid(state, health) {
 				[ _('TCP CCA'), health.tcpccaLabel ],
 				[ _('IPv6 加速'), getIPv6ModeText(config, features) ],
 				[ _('PPE 通道数'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? displayValue(ppe.count) : null ],
-				[ _('已绑定会话'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? formatSessions(ppe.totalBound, ppe.totalAll) : null ]
+				[ _('已绑定流表项'), normalizeFastpathValue(config.fastpath) === 'mediatek_hnat' ? formatPPEEntries(ppe.totalBound, ppe.totalAll) : null ]
 			])
 		]),
 		E('div', { 'class': 'ta-side-stack' }, compactChildren([
@@ -858,7 +854,7 @@ function renderCompactHero(state, health) {
 		renderChip(_('配置') + ' · ' + getEngineLabel(config.fastpath), 'is-info'),
 		renderChip(_('实时') + ' · ' + health.runtimeMeta.primary, health.runtimeKey === 'disabled' ? 'is-muted' : 'is-ok'),
 		renderChip(_('TCP') + ' · ' + health.tcpccaLabel, 'is-info'),
-		hnatProfile ? renderChip(_('PPE') + ' · ' + formatSessions(ppe.totalBound, ppe.totalAll), 'is-info') : null
+		hnatProfile ? renderChip(_('PPE') + ' · ' + formatPPEEntries(ppe.totalBound, ppe.totalAll), 'is-info') : null
 	]);
 
 	return E('div', { 'class': 'ta-panel ta-compact-hero ' + health.level }, compactChildren([
@@ -889,7 +885,7 @@ function renderCompactOverviewLegacy(state, health) {
 	if (normalizeFastpathValue(config.fastpath) === 'mediatek_hnat') {
 		rows.push(
 			[ _('PPE 通道数'), displayValue(ppe.count) ],
-			[ _('PPE 连接数'), formatSessions(ppe.totalBound, ppe.totalAll) ],
+			[ _('PPE 已绑定流表项'), formatPPEEntries(ppe.totalBound, ppe.totalAll) ],
 			[ _('绑定阈值'), config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ]
 		);
 	}
@@ -959,8 +955,8 @@ function renderCompactOverview(state, health) {
 
 	if (normalizeFastpathValue(config.fastpath) === 'mediatek_hnat') {
 		metricCards.push(renderStatCard(
-			_('PPE 连接'),
-			formatSessions(ppe.totalBound, ppe.totalAll),
+			_('PPE 已绑定流表项'),
+			formatPPEEntries(ppe.totalBound, ppe.totalAll),
 			_('通道') + ' 路 ' + displayValue(ppe.count) + ' 路 ' + _('阈值') + ' 路 ' +
 				(config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : '--'),
 			'is-accent',
@@ -973,7 +969,7 @@ function renderCompactOverview(state, health) {
 		));
 		rows.push(
 			[ _('PPE 通道数'), displayValue(ppe.count) ],
-			[ _('PPE 连接数'), formatSessions(ppe.totalBound, ppe.totalAll) ],
+			[ _('PPE 已绑定流表项'), formatPPEEntries(ppe.totalBound, ppe.totalAll) ],
 			[ _('绑定阈值'), config.fastpath_mh_eth_hnat ? (config.fastpath_mh_eth_hnat_bind_rate + ' pps') : null ]
 		);
 	}
@@ -1485,7 +1481,7 @@ function renderStyle() {
 
 		'.ta-progress-fill{position:relative;height:100%;border-radius:999px;background:linear-gradient(90deg,#44c15b,#3ebf78);box-shadow:none}',
 
-		'.ta-progress-fill.is-active:before{content:"";position:absolute;left:0;top:50%;width:14px;height:14px;border-radius:50%;background:#44c15b;transform:translateY(-50%);box-shadow:0 0 0 2px rgba(68,193,91,.18)}',
+		'.ta-progress-fill.is-active{min-width:2px}',
 
 		/* ===== Config panel (form) ===== */
 		'.ta-config-shell{padding:18px}',
@@ -1640,7 +1636,6 @@ function renderStyle() {
 
 		'.ta-progress-track{height:8px;border:none;background:#e8edf4}',
 
-		'.ta-progress-fill.is-active:before{width:9px;height:9px;box-shadow:0 0 0 2px rgba(68,193,91,.18)}',
 
 		'.ta-config-shell{padding:14px}',
 

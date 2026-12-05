@@ -50,8 +50,14 @@ local function is_hnat_enabled(value)
 	value = value:match("^value%s*=%s*([01])%s*[,;]") or
 		value:match("^value%s*=%s*([01])%s*$") or value
 
-	return value == "1" or value == "enabled" or value == "enable" or
-		value == "on" or value == "true" or value == "y" or value == "yes"
+	if value == "1" or value == "enabled" or value == "enable" or
+		value == "on" or value == "true" or value == "y" or value == "yes" then
+		return true
+	end
+	if value == "0" or value == "disabled" or value == "disable" or
+		value == "off" or value == "false" or value == "n" or value == "no" then
+		return false
+	end
 end
 
 local function hnat_hook_enabled()
@@ -136,7 +142,11 @@ local methods = {
 			local ppe_stat = {}
 			local ppe_path = "/sys/kernel/debug/hnat/hnat_stats"
 
-			if not hnat_hook_enabled() then
+			local enabled = hnat_hook_enabled()
+			if enabled ~= nil then
+				ppe_stat.HNAT_ENABLED = enabled and "1" or "0"
+			end
+			if not enabled then
 				ppe_stat.PPE_NUM = "0"
 				print(json.stringify(ppe_stat))
 				return
@@ -180,8 +190,7 @@ local methods = {
 
 			local function set_ppe_value(kind, index, value)
 				index = ensure_ppe(index)
-				value = tonumber(value or "")
-				if index and value then
+				if index and value and value:match("^%d+$") then
 					ppe_stat[kind .. "_PPE" .. index] = tostring(value)
 				end
 			end
@@ -252,14 +261,17 @@ local methods = {
 				fd:close()
 			end
 
-			if ppe_stat.PPE_NUM then
-				local count = tonumber(ppe_stat.PPE_NUM) or 0
+			local count = tonumber(ppe_stat.PPE_NUM)
+			local versioned = (tonumber(ppe_stat.STATS_VERSION) or 0) >= 2
+			if count and count >= 1 and count <= 16 then
 				for index = 0, count - 1 do
-					ppe_stat["BIND_PPE" .. index] = ppe_stat["BIND_PPE" .. index] or "0"
-					ppe_stat["ALL_PPE" .. index] = ppe_stat["ALL_PPE" .. index] or "0"
+					local flag = ppe_stat["AVAILABLE_PPE" .. index]
+					if (versioned or flag ~= nil) and flag ~= "1" then
+						ppe_stat["BIND_PPE" .. index] = nil
+						ppe_stat["ALL_PPE" .. index] = nil
+					end
 				end
 			end
-
 			print(json.stringify(ppe_stat))
 		end
 	}
