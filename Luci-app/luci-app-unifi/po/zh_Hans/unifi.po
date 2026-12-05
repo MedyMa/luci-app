@@ -446,6 +446,9 @@ msgstr "选择 UCG 分配给 E7 的原生网络 Wi-Fi，支持个人认证和 OW
 msgid "WLAN withdrawn by controller"
 msgstr "UCG 已撤下此 Wi-Fi"
 
+msgid "Paused by Wi-Fi schedule on %s"
+msgstr "%s 已按 Wi-Fi 时间表暂停广播"
+
 msgid "Paused on %s due to an unsupported access policy"
 msgstr "%s 的独立 AP 已暂停，BE14 暂不支持该接入策略"
 

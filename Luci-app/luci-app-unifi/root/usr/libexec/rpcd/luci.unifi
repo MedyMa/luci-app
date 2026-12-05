@@ -124,7 +124,9 @@ def status(radio_details=False, client_details=False):
     if out["provisioned"]:
         out["mlo_status"] = state.get("mlo_status")
     out["restricted_bands"] = state.get("restricted_bands", []) if out["provisioned"] else []
-    out["withdrawn"] = out["provisioned"] and not out["restricted_bands"] and set(inactive) == set(snap["bindings"])
+    out["scheduled_bands"] = state.get("scheduled_bands", []) if out["provisioned"] else []
+    out["withdrawn"] = (out["provisioned"] and not out["restricted_bands"] and not out["scheduled_bands"]
+                        and set(inactive) == set(snap["bindings"]))
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
     retries = station_retries(data["vap_table"]) if radio_details or client_details else {}
     local_aps = {bss["name"]: bss for bss in snap["aps"]}
