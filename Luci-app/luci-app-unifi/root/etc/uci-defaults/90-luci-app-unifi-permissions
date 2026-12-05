@@ -1,0 +1,13 @@
+#!/bin/sh
+
+# apk upgrades replace files but can retain the 0700 directories from an older package.
+for dir in /www/luci-static /www/luci-static/resources /www/luci-static/resources/view \
+	/www/luci-static/resources/view/unifi /usr /usr/lib /usr/lib/be14-ucg \
+	/usr/libexec /usr/libexec/rpcd /usr/share /usr/share/luci /usr/share/luci/menu.d \
+	/usr/share/rpcd /usr/share/rpcd/acl.d /lib /lib/apk /lib/apk/packages; do
+	if [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c %a "$dir")" = 700 ]; then
+		chmod 0755 "$dir" || exit 1
+	fi
+done
+
+exit 0
