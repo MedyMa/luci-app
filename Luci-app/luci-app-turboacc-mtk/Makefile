@@ -6,6 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-turboacc-mtk
+PKG_VERSION:=1.0
 PKG_RELEASE:=5
 PKG_LICENSE:=GPL-3.0-only
 
@@ -22,6 +23,7 @@ LUCI_DEPENDS:= \
 	+kmod-ipt-physdev +kmod-nf-ipvs +kmod-veth +kmod-wireguard \
 	+kmod-ipt-fullconenat +kmod-fs-btrfs +kmod-bonding \
 	@!PACKAGE_luci-app-turboacc
+PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
 LUCI_PKGARCH:=all
 
 define Build/Prepare/$(PKG_NAME)
