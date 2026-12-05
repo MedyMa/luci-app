@@ -643,3 +643,6 @@ msgstr "下行重发"
 
 msgid "Traffic / retries"
 msgstr "流量 / 重发"
+
+msgid "MLO enabled on this Wi-Fi"
+msgstr "此 Wi-Fi 已启用 MLO"

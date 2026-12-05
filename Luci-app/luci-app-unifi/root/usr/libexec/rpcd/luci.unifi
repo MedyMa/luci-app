@@ -142,7 +142,8 @@ def status(radio_details=False, client_details=False):
                 total = None
                 if stations is not None and all((ap["name"], s["mac"]) in retries for s in stations):
                     total = sum(retries[ap["name"], s["mac"]] for s in stations)
-                item.update(multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
+                item.update(mlo_enabled=local_ap.get("mlo_enabled") is True,
+                            multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
                             rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
             row["aps"].append(item)
             for sta in local_ap.get("sta_table", []):

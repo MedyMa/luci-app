@@ -353,6 +353,13 @@
 .uf-ap:last-child { padding-bottom: 0; }
 .uf-ap + .uf-ap { border-top: 1px solid var(--uf-line); }
 .uf-ap-identity { min-width: 0; }
+.uf-ap-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: .1rem .5rem; }
+.uf-mlo { display: inline-flex; align-items: center; gap: .3em; color: var(--uf-green); font-size: .75rem; font-weight: 600; white-space: nowrap; }
+.uf-mlo::before { content: ''; width: .44rem; height: .44rem; flex: none; border-radius: 50%; background: currentColor; }
+@media (prefers-reduced-motion: no-preference) {
+	.uf-mlo::before { animation: uf-mlo-pulse 2.4s ease-in-out infinite; }
+	@keyframes uf-mlo-pulse { 50% { opacity: .48; } }
+}
 .uf-ap-identity bdi { display: block; font-size: var(--uf-body-size); font-weight: 500; }
 .uf-ap-identity small { display: block; overflow-wrap: anywhere; }
 .uf-ap-stats { grid-column: 1 / -1; display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 10px; }

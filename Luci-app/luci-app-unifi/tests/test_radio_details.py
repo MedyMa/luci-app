@@ -22,7 +22,7 @@ class RadioDetails(TestCase):
         radios = {band: dict(radio=band, name=name, up=True, applied_htmode="EHT40", live_htmode="EHT40")
                   for band, name in zip(("ng", "na", "6e"), ("wifi0", "wifi1", "wifi2"))}
         local_bss = dict(name="ra1", section="guest", radio="ng", essid="Guest", sta_table=[],
-                         multi_user={"ofdma_dl": False, "mumimo_ul": True}, key="private")
+                         multi_user={"ofdma_dl": False, "mumimo_ul": True}, mlo_enabled=True, key="private")
         snap = dict(radios=radios, aps=[local_bss], bindings={}, wlan_id="", other_ssids={})
         cfg = dict(inform_url="", enabled=False, wired_host=False, auto_provision=False,
                    provision_network="wan", management_network="lan")
@@ -36,15 +36,20 @@ class RadioDetails(TestCase):
             base = rpc.status()["radios"][0]["aps"][0]
             self.assertEqual(base["rx"], 42)
             self.assertNotIn("multi_user", base)
+            self.assertNotIn("mlo_enabled", base)
             sample.assert_not_called()
             read.assert_called_with("overview", provision_network="wan", radio_details=False)
             detail = rpc.status(True)["radios"][0]["aps"][0]
             read.assert_called_with("overview", provision_network="wan", radio_details=True)
             self.assertEqual(detail["multi_user"], local_bss["multi_user"])
+            self.assertIs(detail["mlo_enabled"], True)
+            local_bss["mlo_enabled"] = "0"
+            self.assertIs(rpc.status(True)["radios"][0]["aps"][0]["mlo_enabled"], False)
             self.assertEqual((detail["rx_dropped"], detail["tx_dropped"], detail["sta_tx_retries"]), (0, None, 0))
             self.assertNotIn("key", detail)
             report = rpc.wireless_report(snap, {})["vap_table"][0]
             self.assertNotIn("multi_user", report)
+            self.assertNotIn("mlo_enabled", report)
             self.assertNotIn("key", report)
             a, b = "02:00:00:00:00:01", "02:00:00:00:00:02"
             sample.return_value = {("ra1", a): 42, ("ra1", b): 0}

@@ -448,7 +448,9 @@ function radiosPanel(d) {
 		]),
 		r.aps.length ? E('ul', { 'class': 'uf-aps', 'aria-label': _('Controller WLAN') }, r.aps.map(ap =>
 			E('li', { 'class': 'uf-ap' }, [
-				div('uf-ap-identity', [E('bdi', {}, t(ap.ssid)), E('small', { dir: 'ltr' },
+				div('uf-ap-identity', [div('uf-ap-name', [E('bdi', {}, t(ap.ssid)),
+					ap.mlo_enabled === true ? E('span', { 'class': 'uf-mlo', title: _('MLO enabled on this Wi-Fi'),
+						'aria-label': _('MLO enabled on this Wi-Fi') }, 'MLO') : null]), E('small', { dir: 'ltr' },
 					t([ap.ifname, ap.bssid?.toUpperCase()].filter(Boolean).join(' · ')))]),
 				chip(ap.matched ? _('Matched') : _('Unmatched'), ap.matched ? 'ok' : ''),
 				div('uf-ap-stats', [
