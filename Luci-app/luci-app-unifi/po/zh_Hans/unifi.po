@@ -371,6 +371,21 @@ msgstr "独立 AP 上联网桥"
 msgid "Inform returned HTTP %s"
 msgstr "Inform 返回 HTTP %s"
 
+msgid "Retry adoption"
+msgstr "重新采用"
+
+msgid "Retrying adoption"
+msgstr "正在重新采用"
+
+msgid "Allow %s to adopt E7 (%s) again for the next five minutes?"
+msgstr "允许 %s 在接下来五分钟内重新采用 E7（%s）吗？"
+
+msgid "If E7 appears as pending in UniFi Network, select Adopt."
+msgstr "如果 UniFi Network 中的 E7 显示「待采用」，请点「采用」。"
+
+msgid "Refresh to check the current adoption status."
+msgstr "请刷新页面，查看最新的采用状态。"
+
 msgid "Invalid inform response"
 msgstr "Inform 应答校验失败"
 

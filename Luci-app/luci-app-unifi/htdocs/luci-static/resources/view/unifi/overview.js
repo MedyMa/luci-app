@@ -6,6 +6,7 @@
 
 const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', params: ['radio_details', 'client_details'], expect: { '': {} } });
 const configure = rpc.declare({ object: 'luci.unifi', method: 'configure', nobatch: true, params: ['previous', 'settings'], expect: { '': {} } });
+const recoverAdoption = rpc.declare({ object: 'luci.unifi', method: 'recover_adoption', nobatch: true, params: ['url', 'mac'], expect: { '': {} } });
 const getDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_info', expect: { '': {} } });
 const applyDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_apply', nobatch: true, params: ['change'], expect: { '': {} } });
 const directProgress = rpc.declare({ object: 'luci.unifi', method: 'direct_progress', params: ['request'], expect: { '': {} } });
@@ -79,6 +80,8 @@ function connection(d) {
 	if (!d.running) return [_('Agent stopped'), 'warn'];
 	if (d.state_error) return [_('Check adoption'), 'warn'];
 	if (!d.paired) return [_('Awaiting adoption'), 'warn'];
+	if (d.adoption_recovery === 'requested') return [_('Retrying adoption'), 'warn'];
+	if (d.adoption_recovery === 'available') return [_('Inform returned HTTP %s').format(400), 'warn'];
 	if (d.inform_age != null && d.inform_age <= 120) return [_('Adopted · online'), 'ok'];
 	if (Number.isInteger(d.inform_error)) return [_('Inform returned HTTP %s').format(d.inform_error), 'warn'];
 	if (d.inform_error === 'reply') return [_('Invalid inform response'), 'warn'];
@@ -292,7 +295,34 @@ function gatewayState(d) {
 	return host.gateway ? _('Checking gateway') : _('No gateway in DHCP lease');
 }
 
-function topology(d, stale) {
+function confirmRecovery(d, reload) {
+	const error = E('p', { 'class': 'uf-error', role: 'alert' });
+	const cancel = btn(_('Cancel'), 'btn cbi-button', ui.hideModal);
+	const retry = btn(_('Retry adoption'), 'btn cbi-button cbi-button-apply', async () => {
+		if (retry.disabled) return;
+		retry.disabled = cancel.disabled = true;
+		try {
+			const reply = await recoverAdoption(d.settings.inform_url, d.mac);
+			if (reply.requested) {
+				ui.hideModal();
+				await reload(true);
+				return;
+			}
+			error.textContent = reply.error === 'busy' ? _('Another configuration is still being applied. Please try again.') :
+				_('Refresh to check the current adoption status.');
+		} catch {
+			error.textContent = _('Refresh to check the current adoption status.');
+		} finally {
+			retry.disabled = cancel.disabled = false;
+		}
+	});
+	ui.showModal(_('Retry adoption'), [
+		helpLine(_('Allow %s to adopt E7 (%s) again for the next five minutes?').format(controllerAddress(d.settings.inform_url), d.mac)),
+		helpLine(_('If E7 appears as pending in UniFi Network, select Adopt.')), error, div('right', [cancel, t(' '), retry])
+	]);
+}
+
+function topology(d, stale, reload) {
 	const port = d.uplink?.name;
 	const [status, tone] = stale ? [_('Refresh failed · showing last data'), 'warn'] : connection(d);
 	const online = tone === 'ok' && d.uplink?.up !== false;
@@ -310,7 +340,10 @@ function topology(d, stale) {
 	// Keep the pulse in phase when fresh telemetry rebuilds the graph.
 	if (online) graph.style.setProperty('--uf-phase', -Math.round(performance.now()) + 'ms');
 	return E('section', { 'class': 'uf-card uf-topology' }, [
-		div('uf-card-head', [E('h3', {}, t(_('Network topology'))), chip(status, tone)]),
+		div('uf-card-head', [E('h3', {}, t(_('Network topology'))),
+			!stale && d.adoption_recovery === 'available' && L.hasViewPermission() !== false
+				? div('uf-actions', [chip(status, tone), btn(_('Retry adoption'), 'btn cbi-button', () => confirmRecovery(d, reload))])
+				: chip(status, tone)]),
 		graph,
 		...(d.settings.wired_host && d.settings.enabled ? [div('uf-host', [
 			icon('wire'), E('strong', {}, t(_('BPI-R4 wired client'))),
@@ -1226,7 +1259,7 @@ return view.extend({
 		}
 		function draw() {
 			summary.update(latest);
-			const graph = topology(latest, stale);
+			const graph = topology(latest, stale, reload);
 			if (root.contains(detail.panel)) {
 				visuals.firstElementChild.replaceWith(graph);
 				distribution(latest, band, choose, visuals.lastElementChild);

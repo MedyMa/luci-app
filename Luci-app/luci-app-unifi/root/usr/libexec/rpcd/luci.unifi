@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
 from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL, STATE, binding_signature,
-                   contact_record, endpoint, firmware_version, inform_mac, inform_receipt, local, locked, run, state_for)
+                   contact_record, endpoint, firmware_version, inform_mac, inform_receipt, local, locked,
+                   recover_pairing, recovery_requested, rejected_pairing, run, state_for)
 import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
 from luci_retries import station_retries
@@ -22,7 +23,7 @@ from wlan import valid_wlan_id
 
 METHODS = {"status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
            "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
-           "set_model": {"mac": "", "previous": "", "model": ""}}
+           "set_model": {"mac": "", "previous": "", "model": ""}, "recover_adoption": {"url": "", "mac": ""}}
 FLAGS = ("enabled", "wired_host", "auto_provision")
 OPTIONS = ("inform_url", "management_network", "provision_network", "firmware_version", "wlan_id")
 INIT = "/etc/init.d/be14-ucg"
@@ -88,7 +89,11 @@ def status(radio_details=False, client_details=False):
             out["state_error"] = True
         if not out.get("state_error") and receipt and receipt["mac"] == out["mac"]:
             out.update(receipt, inform_age=int(time.time()) - receipt["last_inform"])
-        if "inform_age" not in out or out["inform_age"] > 120:
+        if (cfg["enabled"] and out["running"] and not out.get("state_error") and "pending" not in state
+                and rejected_pairing(cfg["inform_url"], out["mac"])):
+            out["inform_error"] = 400
+            out["adoption_recovery"] = "requested" if recovery_requested(state, out["mac"]) else "available"
+        elif "inform_age" not in out or out["inform_age"] > 120:
             failure = contact_record(LAST_FAILURE, cfg["inform_url"])
             if failure and failure[0] == out["mac"] and time.time() - failure[2] <= 180:
                 out["inform_error"] = failure[1]
@@ -355,6 +360,8 @@ if __name__ == "__main__":
                 result = direct_wifi.progress(request["request"])
             elif sys.argv[2] == "set_model":
                 result = set_model(request)
+            elif sys.argv[2] == "recover_adoption":
+                result = recover_pairing(request["url"], request["mac"])
             else:
                 result = configure(request)
         except AgentBusy:
