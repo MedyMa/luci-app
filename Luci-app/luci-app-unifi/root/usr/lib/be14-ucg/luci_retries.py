@@ -28,11 +28,17 @@ def table_counts(records, expected):
                 columns = len(fields)
             elif columns and fields and fields[0].lower() in expected:
                 mac = fields[0].lower()
+                # stacountinfo prints AID with %-4d immediately before TxPackets.
+                # A four-digit AID (e.g. 1024 on MLO) consumes the separator.
+                body = line.lstrip()[len(mac):]
+                if body.startswith("  ") and re.match(r"[0-9]{5}", body[2:]):
+                    fields = [mac, body[2:6], *body[6:].split()]
                 if (mac in counts or len(fields) != columns + 2 or fields[-3::2] != ["Mbps", "Mbps"] or
                         not all(word.isascii() and word.isdecimal() for word in fields[1:10])):
-                    return {}
-                counts[mac] = int(fields[5])
-    return counts
+                    counts[mac] = None
+                else:
+                    counts[mac] = int(fields[5])
+    return {mac: value for mac, value in counts.items() if value is not None}
 
 
 def driver_table(ifname, expected):

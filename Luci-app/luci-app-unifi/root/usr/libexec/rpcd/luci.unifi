@@ -15,13 +15,14 @@ from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL,
                    recover_pairing, recovery_requested, rejected_pairing, run, state_for)
 import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
+from station_hints import current as station_hints
 from luci_retries import station_retries
 from telemetry import wireless_report
 from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
 
-METHODS = {"status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
+METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
            "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
            "set_model": {"mac": "", "previous": "", "model": ""}, "recover_adoption": {"url": "", "mac": ""}}
 FLAGS = ("enabled", "wired_host", "auto_provision")
@@ -139,6 +140,7 @@ def status(radio_details=False, client_details=False):
                         and set(inactive) == set(snap["bindings"]))
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
     retries = station_retries(data["vap_table"]) if radio_details or client_details else {}
+    hints = station_hints()
     local_aps = {bss["name"]: bss for bss in snap["aps"]}
     for radio in data["radio_table_stats"]:
         band = radio["radio"]
@@ -164,7 +166,8 @@ def status(radio_details=False, client_details=False):
             for sta in local_ap.get("sta_table", []):
                 out["clients"].append(dict(mac=sta["mac"], name=sta.get("hostname"), model=sta.get("device_name"),
                     model_source=sta.get("model_source"),
-                    ip=sta.get("ip"), ipv6=sta.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
+                    ip=sta.get("ip") or next(iter(hints.get(sta["mac"].upper(), {}).get("ipaddrs", [])), None),
+                    ipv6=sta.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
                     rx=sta.get("rx_bytes"), tx=sta.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
                 if radio_details or client_details:
@@ -351,6 +354,8 @@ if __name__ == "__main__":
             request = json.load(sys.stdin)
             if sys.argv[2] == "status":
                 result = status(request.get("radio_details") is True, request.get("client_details") is True)
+            elif sys.argv[2] == "station_hints":
+                result = station_hints()
             elif sys.argv[2] == "direct_info":
                 result = direct_wifi.info()
             elif sys.argv[2] == "direct_apply":
