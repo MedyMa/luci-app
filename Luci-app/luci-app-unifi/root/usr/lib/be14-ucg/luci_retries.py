@@ -121,12 +121,14 @@ def station_retries(vaps):
                 band, name = vap["radio"], vap["name"]
                 for sta in vap.get("sta_table", ()):
                     mac = sta["mac"]
-                    if sightings[band, mac] != 1:
+                    # The ioctl response confirms the station MAC, not a link ID.
+                    # Do not publish one ambiguous sample on several radios.
+                    if by_mac[mac] != 1:
                         continue
                     value = station_counters(sock, name, mac).get("tx_retries")
                     if value is not None:
                         counts[name, mac] = value
-                    elif by_mac[mac] == 1 and re.fullmatch(r"ra[ixe]?[0-9]{1,3}", name):
+                    elif re.fullmatch(r"ra[ixe]?[0-9]{1,3}", name):
                         groups[band][mac] = (name, sta.get("uptime"))
         if groups:
             sample_fallback(groups, counts)

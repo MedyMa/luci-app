@@ -18,6 +18,12 @@ from direct_wifi import network_interfaces, provision_uplinks, ubus
 from station_hints import current as station_hints
 from luci_retries import station_retries
 from telemetry import wireless_report
+try:
+    from mlo_identity import normalize as normalize_mlo
+except ModuleNotFoundError as exc:
+    if exc.name != "mlo_identity":
+        raise
+    normalize_mlo = None  # older be14-ucg (including 24.10)
 from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
@@ -43,6 +49,20 @@ def station_mode(row):
     for field, generation in (("is_11be", 7), ("is_11ax", 6), ("is_11ac", 5), ("is_11n", 4)):
         if row.get(field):
             return generation
+
+
+def apply_client_identities(out, data, normalize):
+    # Counters and model-edit requests still use the driver link address.
+    raw = {(v["name"], s["mac"]): s for v in data["vap_table"] for s in v.get("sta_table", [])}
+    normalize(data)
+    for client in out["clients"]:
+        row = raw.get((client["ifname"], client["mac"]))
+        if row is not None and row["mac"] != client["mac"]:
+            client["mld_mac"] = row["mac"]
+    out["total"] = data.get("num_sta")
+    counts = {r["radio"]: r.get("num_sta") for r in data["radio_table_stats"]}
+    for radio in out["radios"]:
+        radio["clients"] = counts.get(radio["band"])
 
 
 def status(radio_details=False, client_details=False):
@@ -173,6 +193,8 @@ def status(radio_details=False, client_details=False):
                 if radio_details or client_details:
                     out["clients"][-1]["tx_retries"] = retries.get((ap["name"], sta["mac"]))
         out["radios"].append(row)
+    if normalize_mlo is not None:
+        apply_client_identities(out, data, normalize_mlo)
     return out
 
 

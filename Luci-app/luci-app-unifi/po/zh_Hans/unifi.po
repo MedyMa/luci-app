@@ -650,11 +650,11 @@ msgstr "OFDMA 配置"
 msgid "MU-MIMO configuration"
 msgstr "MU-MIMO 配置"
 
-msgid "RX / TX drops"
-msgstr "接收 / 发送丢包数"
+msgid "Interface RX / TX drops"
+msgstr "接口累计丢包（接收 / 发送）"
 
-msgid "Downlink retry frames"
-msgstr "下行重发帧数"
+msgid "Downlink retries (current clients)"
+msgstr "当前关联终端下行重发数"
 
 msgid "Downlink retries"
 msgstr "下行重发"

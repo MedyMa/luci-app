@@ -497,8 +497,8 @@ function radiosPanel(d) {
 				E('dl', { 'class': 'uf-ap-details' }, [
 					metric(_('OFDMA configuration'), muDirections(ap.multi_user, 'ofdma')),
 					metric(_('MU-MIMO configuration'), muDirections(ap.multi_user, 'mumimo')),
-					metric(_('RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
-					metric(_('Downlink retry frames'), ap.clients === 0 ? '-' : retryCount(ap.sta_tx_retries))
+					metric(_('Interface RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
+					metric(_('Downlink retries (current clients)'), ap.clients === 0 ? '-' : retryCount(ap.sta_tx_retries))
 				])
 			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
@@ -737,7 +737,9 @@ function clientsPanel(d, band, reload) {
 	const clients = d.clients.filter(c => !band || c.band === band);
 	const rows = clients.map(c => [
 		[div('uf-client', [clientMark(c), div('', [
-			E('strong', {}, t(c.name || c.mac)), E('small', {}, t(c.name ? c.mac : c.ip))])])],
+			E('strong', {}, t(c.name || (c.mld_mac ? 'MLD ' + c.mld_mac : c.mac))),
+			...(c.mld_mac ? [E('small', {}, t((c.name ? 'MLD ' + c.mld_mac + ' · ' : '') + c.ifname + ' ' + c.mac))] :
+				[E('small', {}, t(c.name ? c.mac : c.ip))])])])],
 		modelCell(c, reload),
 		t(c.ip || c.ipv6?.[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
 		[t(c.wifi ? 'Wi-Fi ' + c.wifi : unknown), signalReading(c.signal)],
