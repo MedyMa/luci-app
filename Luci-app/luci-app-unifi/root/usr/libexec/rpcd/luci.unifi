@@ -16,7 +16,7 @@ from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL,
 import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
 from station_hints import current as station_hints
-from luci_retries import station_retries
+from luci_retries import confirm_mlo_samples, station_retries
 from radio_stats import retry_associations
 from telemetry import wireless_report
 from luci_identity_endpoints import load_ports, save_ports
@@ -177,17 +177,20 @@ def status(radio_details=False, client_details=False):
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
     # These are raw radio observations on either ABI; only requested detail
     # views collect them. This does not probe the legacy driver for identities.
-    retries = {}
+    retries, pending = {}, {}
     if radio_details or client_details:
         stamps = retry_associations(data["vap_table"], before if identity is not None else {}, snap["aps"])
         retries = station_retries(data["vap_table"], not_before=retry_after, associations=stamps,
-                                  before=before if identity is not None else None)
+                                  before=before if identity is not None else None, pending=pending)
     raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
     if identity is not None:
         # Hold references to RAW link rows: finish() may canonicalize station MACs
         # or remove a whole uncertain VAP. Never use a canonical MAC for model edits.
         networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
         identity.finish(data, before, networks)
+        if pending and data.get("num_sta") is not None:
+            confirmed = {(v["name"], raw_rows[id(s)]) for v in data["vap_table"] for s in v.get("sta_table", ())}
+            confirm_mlo_samples(pending, confirmed)
     else:
         # An old or absent driver is not evidence of a legacy station identity.
         # Keep the legacy clients-array RPC contract for raw radio telemetry.
@@ -229,7 +232,8 @@ def status(radio_details=False, client_details=False):
                     model_source=sta.get("model_source") if reported.get("device_name") == sta.get("device_name") else None,
                     manual_model=sta.get("device_name") if sta.get("model_source") == "manual" else "",
                     ip=reported.get("ip"),
-                    ipv6=reported.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
+                    ipv6=reported.get("ipv6") or [], wifi=station_mode(sta),
+                    rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
                     rx=sta.get("rx_bytes"), tx=sta.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
                 if identity is None:

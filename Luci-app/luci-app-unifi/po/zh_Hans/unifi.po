@@ -685,3 +685,6 @@ msgstr "已观测到的射频链路（未按终端去重）"
 
 msgid "Link MAC"
 msgstr "链路 MAC"
+
+msgid "Observed PHY / signal"
+msgstr "实测速率制式 / 信号"

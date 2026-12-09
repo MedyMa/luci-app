@@ -731,6 +731,14 @@ function signalReading(dbm) {
 	return E('small', { 'class': 'uf-signal' }, [bars, t(dbm + ' dBm')]);
 }
 
+function sampledPhy(rx, tx) {
+	const mode = n => Number.isInteger(n) && n >= 4 && n <= 7 ? 'Wi-Fi ' + n : null;
+	const r = mode(rx), t = mode(tx);
+	if (!r && !t) return unknown;
+	if (r && r === t) return r;
+	return 'RX ' + (r || unknown) + ' / TX ' + (t || unknown);
+}
+
 function clientsPanel(d, band, reload) {
 	const clients = d.clients.filter(c => !c.raw_link && (!band || c.band === band));
 	const rows = clients.map(c => [
@@ -740,13 +748,13 @@ function clientsPanel(d, band, reload) {
 				[E('small', {}, t(c.name ? c.mac : c.ip))])])])],
 		modelCell(c, reload),
 		t(c.ip || c.ipv6?.[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
-		[t(c.wifi ? 'Wi-Fi ' + c.wifi : unknown), signalReading(c.signal)],
+		[t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)],
 		[t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))],
 		[E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx))),
 			E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))]
 	]);
 	const incomplete = d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null);
-	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Link / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
+	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Observed PHY / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
 		incomplete ? _('Association data is unavailable.') : _('No associated clients.'));
 	const links = d.clients.filter(c => c.raw_link && (!band || c.band === band));
 	return div('', [d.identity_mode === 'driver_unavailable' ? div('', [

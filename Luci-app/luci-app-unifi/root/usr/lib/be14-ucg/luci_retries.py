@@ -83,7 +83,7 @@ def driver_table(ifname, expected):
         os.close(fd)
 
 
-def sample_fallback(groups, counts, not_before=None, associations=None, ordinary=None):
+def sample_fallback(groups, counts, not_before=None, associations=None, ordinary=None, pending=None):
     # rpcd starts a process per call. Share each band dump across browsers and
     # polls, and only reuse values from the same live association.
     associations = associations or {}
@@ -106,7 +106,7 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
         now = time.monotonic()
         changed = False
         if direct and not_before is not None:
-            for row in cache.values():
+            for band, row in cache.items():
                 if not isinstance(row, dict) or type(row.get("time")) not in (int, float):
                     continue
                 when = row["time"]
@@ -122,6 +122,13 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
                     if (isinstance(old, list) and len(old) == 2 and type(old[0]) in (float, int)
                             and not_before <= old[0] <= now):
                         continue
+                    stamp = marks[mac]
+                    if stamp.startswith("mlo:"):
+                        verified = row.get("mlo_verified")
+                        if isinstance(verified, dict):
+                            verified.pop(mac, None)
+                        if pending is not None:
+                            pending[name, mac] = (band, when, stamp, [not_before, value])
                     extra[mac] = [not_before, value]
                     row["oid"], changed = extra, True
         for band, stations in groups.items():
@@ -140,7 +147,7 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
                 # cohort merely because a different subset needs the table.
                 stamps = previous.get("associations")
                 refresh = not (previous.get("members") == expected and isinstance(stamps, dict) and all(
-                    (key := associations.get((name, mac))) and stamps.get(mac) == key and
+                    (key := associations.get((name, mac))) and not key.startswith("mlo:") and stamps.get(mac) == key and
                     retry_sample(previous, name, mac, stations[mac][1] if mac in stations else None,
                                  now, not_before, key) is not None
                     for mac, name in expected.items()))
@@ -153,6 +160,10 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
                                "probe": getattr(saved, "reason", "unknown"),
                                "associations": {mac: associations[name, mac] for mac, name in expected.items()
                                                 if (name, mac) in associations and mac in saved}}
+                if pending is not None:
+                    for mac, stamp in cache[band]["associations"].items():
+                        if stamp.startswith("mlo:"):
+                            pending[members[mac], mac] = (band, now, stamp, None)
                 previous, age, changed = cache[band], 0, True
             for mac, (name, uptime) in stations.items():
                 value = retry_sample(previous, name, mac, uptime, now, not_before, associations.get((name, mac)),
@@ -165,7 +176,43 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
             stream.truncate()
 
 
-def station_retries(vaps, not_before=None, associations=None, before=None):
+def confirm_mlo_samples(pending, confirmed):
+    """Seal only this call's original samples. Never extend the table TTL or wait."""
+    wanted = [(name, mac, *spec) for (name, mac), spec in pending.items() if (name, mac) in confirmed]
+    if not wanted:
+        return
+    try:
+        fd = os.open(CACHE, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r+") as stream:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raw = stream.read(_CACHE_LIMIT + 1)
+            cache = json.loads(raw) if len(raw) <= _CACHE_LIMIT else None
+            if not isinstance(cache, dict):
+                return
+            dirty = False
+            now = time.monotonic()
+            for name, mac, band, when, stamp, override in wanted:
+                row = cache.get(band)
+                if (not isinstance(row, dict) or row.get("time") != when or not now - INTERVAL < when <= now or
+                        not isinstance(row.get("members"), dict) or row["members"].get(mac) != name or
+                        not isinstance(row.get("associations"), dict) or row["associations"].get(mac) != stamp or
+                        not isinstance(row.get("oid", {}), dict) or row.get("oid", {}).get(mac) != override):
+                    continue
+                marks = row.setdefault("mlo_verified", {})
+                if isinstance(marks, dict) and marks.get(mac) is not True:
+                    marks[mac], dirty = True, True
+            if dirty:
+                stream.seek(0)
+                json.dump(cache, stream, separators=(",", ":"))
+                stream.truncate()
+    except (OSError, ValueError, RecursionError, UnicodeError):
+        pass
+
+
+def station_retries(vaps, not_before=None, associations=None, before=None, pending=None):
     counts = {}
     sightings = station_sightings(vaps)
     if not sightings:
@@ -188,7 +235,8 @@ def station_retries(vaps, not_before=None, associations=None, before=None):
                     # Do not publish one ambiguous sample on several radios.
                     if by_mac[mac] != 1:
                         continue
-                    if (name, mac) in (associations or {}):
+                    stamp = (associations or {}).get((name, mac))
+                    if stamp and not stamp.startswith("mlo:"):
                         ordinary[band][mac] = name
                     value = station_counters(sock, name, mac).get("tx_retries")
                     if value is not None:
@@ -201,8 +249,8 @@ def station_retries(vaps, not_before=None, associations=None, before=None):
         # Do not spend the entire shared table interval on an unbound sample.
         # Mixed/warm bands retain the same rate limit and original membership.
         groups = {band: rows for band, rows in groups.items() if band in ready_bands}
-        if groups or (counts and ordinary):
-            sample_fallback(groups, counts, not_before, associations, ordinary)
+        if groups or (counts and associations):
+            sample_fallback(groups, counts, not_before, associations, ordinary, pending)
     except OSError:
         pass
     return counts
