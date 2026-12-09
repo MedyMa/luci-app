@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: 3cdc5cce496218af9ba51274b2ae3ef4c37d3c1d
+            revision: ffbc6acde79d2ceae58d77a21d1e9e336d3af35f
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: cea069b89d68a540a144baa656b1ea88a030c731
+            revision: 453afef37f101bfdd3dcfe590b948e6e1a23fec7
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139

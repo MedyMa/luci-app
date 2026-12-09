@@ -698,7 +698,7 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 }
 
 function editModel(client, reload) {
-	const manual = client.model_source === 'manual' ? client.model : '';
+	const manual = client.manual_model || '';
 	const input = E('input', { type: 'text', value: manual, maxlength: 96, placeholder: client.model || '' });
 	const err = E('p', { 'class': 'uf-error', role: 'alert' });
 	const form = E('fieldset', { 'class': 'uf-settings' }, [

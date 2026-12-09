@@ -204,7 +204,8 @@ def status(radio_details=False, client_details=False):
                 sta = live_stations[link]
                 identity_key = reported["mac"]
                 out["clients"].append(dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
-                    model_source=sta.get("model_source"),
+                    model_source=sta.get("model_source") if reported.get("device_name") == sta.get("device_name") else None,
+                    manual_model=sta.get("device_name") if sta.get("model_source") == "manual" else "",
                     ip=reported.get("ip"),
                     ipv6=reported.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
