@@ -163,7 +163,8 @@ def status(radio_details=False, client_details=False):
     retries = {}
     if radio_details or client_details:
         stamps = retry_associations(data["vap_table"], before if identity is not None else {}, snap["aps"])
-        retries = station_retries(data["vap_table"], not_before=retry_after, associations=stamps)
+        retries = station_retries(data["vap_table"], not_before=retry_after, associations=stamps,
+                                  before=before if identity is not None else None)
     raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
     if identity is not None:
         # Hold references to RAW link rows: finish() may canonicalize station MACs

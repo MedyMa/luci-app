@@ -16,6 +16,13 @@ INTERVAL = 60
 HEADER = ["MAC", "AID", "TxPackets", "RxPackets", "TXFail", "TXMpduRetry", "TXMsduRetry", "TxMsduDrop"]
 
 
+class TableSample(dict):
+    """Counts plus a small local diagnosis; never store driver log contents."""
+    def __init__(self, reason, values=None):
+        super().__init__(values or {})
+        self.reason = reason
+
+
 def table_counts(records, expected):
     counts = {}
     columns = 0
@@ -25,7 +32,7 @@ def table_counts(records, expected):
             fields = line.split()
             if fields[:len(HEADER)] == HEADER:
                 if columns:
-                    return {}  # Two overlapping dumps cannot be attributed reliably.
+                    return TableSample("overlapping_headers")
                 columns = len(fields)
             elif columns and fields and fields[0].lower() in expected:
                 mac = fields[0].lower()
@@ -39,7 +46,10 @@ def table_counts(records, expected):
                     counts[mac] = None
                 else:
                     counts[mac] = int(fields[5])
-    return {mac: value for mac, value in counts.items() if value is not None}
+    valid = {mac: value for mac, value in counts.items() if value is not None}
+    reason = ("no_header" if not columns else "no_matching_rows" if not counts else "malformed_rows" if not valid
+              else "partial" if len(valid) != len(expected) else "complete")
+    return TableSample(reason, valid)
 
 
 def driver_table(ifname, expected):
@@ -52,10 +62,10 @@ def driver_table(ifname, expected):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
             try:
                 if proc.wait(timeout=2):
-                    return {}
+                    return TableSample("command_failed")
             except subprocess.TimeoutExpired:
                 proc.kill()
-                return {}
+                return TableSample("command_timeout")
 
         def messages():
             for _ in range(1024):
@@ -138,8 +148,9 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
                 try:
                     saved = driver_table(next(iter(members.values())), expected)
                 except OSError:
-                    saved = {}
+                    saved = TableSample("read_error")
                 cache[band] = {"time": now, "stations": saved, "members": expected, "requested": members,
+                               "probe": getattr(saved, "reason", "unknown"),
                                "associations": {mac: associations[name, mac] for mac, name in expected.items()
                                                 if (name, mac) in associations and mac in saved}}
                 previous, age, changed = cache[band], 0, True
@@ -154,7 +165,7 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
             stream.truncate()
 
 
-def station_retries(vaps, not_before=None, associations=None):
+def station_retries(vaps, not_before=None, associations=None, before=None):
     counts = {}
     sightings = station_sightings(vaps)
     if not sightings:
@@ -164,10 +175,13 @@ def station_retries(vaps, not_before=None, associations=None):
         by_mac[mac] += n
     groups = defaultdict(dict)
     ordinary = defaultdict(dict)
+    ready_bands = set()
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             for vap in vaps:
                 band, name = vap["radio"], vap["name"]
+                port = (name, vap.get("bssid"), vap.get("essid"), band)
+                prior = before.get(port) if before is not None else None
                 for sta in vap.get("sta_table", ()):
                     mac = sta["mac"]
                     # The ioctl response confirms the station MAC, not a link ID.
@@ -181,6 +195,12 @@ def station_retries(vaps, not_before=None, associations=None):
                         counts[name, mac] = value
                     elif re.fullmatch(r"ra[ixe]?[0-9]{1,3}", name):
                         groups[band][mac] = (name, sta.get("uptime"))
+                        if before is None or (prior and prior[1][3].get(mac, (0,))[0] in (1, 2)):
+                            ready_bands.add(band)
+        # In strict mode a cold pre-census cannot publish these station rows.
+        # Do not spend the entire shared table interval on an unbound sample.
+        # Mixed/warm bands retain the same rate limit and original membership.
+        groups = {band: rows for band, rows in groups.items() if band in ready_bands}
         if groups or (counts and ordinary):
             sample_fallback(groups, counts, not_before, associations, ordinary)
     except OSError:

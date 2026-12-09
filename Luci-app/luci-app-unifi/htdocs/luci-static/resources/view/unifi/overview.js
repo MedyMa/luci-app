@@ -464,21 +464,7 @@ function packetCount(value) {
 }
 
 function retryCount(value) {
-	if (value === undefined) return _('Loading…');
-	const count = packetCount(value);
-	return count === unknown ? _('Unavailable') : count;
-}
-
-function apRetryCount(ap, clients) {
-	if (ap.clients === 0) return '-';
-	if (ap.sta_tx_retries !== null || !Number.isSafeInteger(ap.clients) || ap.clients <= 0)
-		return retryCount(ap.sta_tx_retries);
-	// Both the rows and the total must come from this same radio-detail RPC.
-	const rows = clients.filter(c => c.ifname === ap.ifname && c.ssid === ap.ssid);
-	if (rows.length !== ap.clients) return retryCount(null);
-	const valid = rows.filter(c => Number.isSafeInteger(c.tx_retries) && c.tx_retries >= 0).length;
-	if (valid === rows.length) return retryCount(null);
-	return _('Sample incomplete (%d/%d clients)').format(valid, rows.length);
+	return Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : '-';
 }
 
 function radiosPanel(d) {
@@ -510,7 +496,7 @@ function radiosPanel(d) {
 					metric(_('OFDMA configuration'), muDirections(ap.multi_user, 'ofdma')),
 					metric(_('MU-MIMO configuration'), muDirections(ap.multi_user, 'mumimo')),
 					metric(_('Interface RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
-					metric(_('Downlink retries (current clients)'), apRetryCount(ap, d.clients))
+					metric(_('Downlink retries (current clients)'), ap.clients === 0 ? '-' : retryCount(ap.sta_tx_retries))
 				])
 			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
