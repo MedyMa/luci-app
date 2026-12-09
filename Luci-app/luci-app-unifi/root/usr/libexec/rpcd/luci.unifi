@@ -97,6 +97,24 @@ def status(radio_details=False, client_details=False):
         addresses = iface.get("ipv4-address") or []
         snap = dict(url=cfg["inform_url"], management_device=dev, ip=addresses[0].get("address") if addresses else None,
                     mac=read(NET / dev / "address").lower() if interface(dev) else None)
+    if identity is not None and not out.get("radio_error"):
+        # An expired/empty port hint cannot bracket stations just discovered
+        # by this RPC. Use the first snapshot only to discover those endpoints,
+        # then take one fresh snapshot inside the normal verification window.
+        hinted = identity.ports
+        identity.remember(snap.get("aps", ()))
+        new_ports = {p for p, net in identity.ports.items() if p not in hinted or hinted[p] != net}
+        if new_ports:
+            current = identity.before()
+            if any(row[0] in (1, 2) for p in new_ports if p in current for row in current[p][1][3].values()):
+                start = time.monotonic()
+                try:
+                    fresh = local("overview", provision_network=provision, radio_details=radio_details)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    pass  # Keep only what the original snapshot can verify.
+                else:
+                    snap, before, retry_after = fresh, current, start
+                    identity.remember(snap.get("aps", ()))
     out.update(uplink=wired_uplink(snap, route), management_device=snap.get("management_device"), ip=snap.get("ip"), mac=snap.get("mac"))
     if out["paired"]:
         receipt = inform_receipt(cfg["inform_url"])
@@ -117,7 +135,6 @@ def status(radio_details=False, client_details=False):
     if out.get("radio_error"):
         return out
     if identity is not None:
-        identity.remember(snap.get("aps", ()))
         save_ports(identity.ports)
     try:
         data = wireless_report(snap, state.get("report_wlans", {}))
