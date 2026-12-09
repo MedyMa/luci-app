@@ -122,11 +122,19 @@ def sample_fallback(groups, counts, not_before=None, associations=None, ordinary
             age = now - when if now - INTERVAL < when <= now else INTERVAL
             members = {mac: name for mac, (name, _) in stations.items()}
             requested = previous.get("requested", previous.get("members"))
-            if not 0 <= age < INTERVAL or (age >= 5 and members != requested):
-                # Same dump and refresh predicate as before. If another ordinary
-                # peer has a valid OID this poll the table still contains it.
-                # Keep its row rather than creating a hole if OID later fails.
-                expected = {**members, **(ordinary or {}).get(band, {})}
+            expected = {**members, **(ordinary or {}).get(band, {})}
+            refresh = age >= INTERVAL
+            if 5 <= age < INTERVAL and members != requested:
+                # OID availability can change without a station joining or
+                # leaving. Do not discard a complete, still-valid ordinary
+                # cohort merely because a different subset needs the table.
+                stamps = previous.get("associations")
+                refresh = not (previous.get("members") == expected and isinstance(stamps, dict) and all(
+                    (key := associations.get((name, mac))) and stamps.get(mac) == key and
+                    retry_sample(previous, name, mac, stations[mac][1] if mac in stations else None,
+                                 now, not_before, key) is not None
+                    for mac, name in expected.items()))
+            if refresh:
                 try:
                     saved = driver_table(next(iter(members.values())), expected)
                 except OSError:

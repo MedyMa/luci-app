@@ -653,6 +653,9 @@ msgstr "MU-MIMO 配置"
 msgid "Interface RX / TX drops"
 msgstr "接口累计丢包（接收 / 发送）"
 
+msgid "Sample incomplete (%d/%d clients)"
+msgstr "采样不完整（已采到 %d/%d 台）"
+
 msgid "Downlink retries (current clients)"
 msgstr "当前关联终端下行重发数"
 
