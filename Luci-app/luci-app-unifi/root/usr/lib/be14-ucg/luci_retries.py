@@ -5,10 +5,11 @@ import json
 import os
 import re
 import socket
+import stat
 import subprocess
 import time
 
-from radio_stats import station_counters, station_sightings
+from radio_stats import _CACHE_LIMIT, retry_sample, station_counters, station_sightings
 
 CACHE = "/var/run/luci-unifi-retries.json"
 INTERVAL = 60
@@ -72,45 +73,80 @@ def driver_table(ifname, expected):
         os.close(fd)
 
 
-def sample_fallback(groups, counts, not_before=None):
+def sample_fallback(groups, counts, not_before=None, associations=None, ordinary=None):
     # rpcd starts a process per call. Share each band dump across browsers and
     # polls, and only reuse values from the same live association.
-    fd = os.open(CACHE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    associations = associations or {}
+    # Direct readings occur after not_before. Use that conservative lower
+    # bound; a delayed RPC must not replace a newer table or direct reading.
+    direct = {key: value for key, value in counts.items() if key in associations}
+    fd = os.open(CACHE, (os.O_CREAT if groups else 0) | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, "r+") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            return
         fcntl.flock(stream, fcntl.LOCK_EX)
         try:
-            cache = json.load(stream)
-        except ValueError:
+            raw = stream.read(_CACHE_LIMIT + 1)
+            cache = json.loads(raw) if len(raw) <= _CACHE_LIMIT else {}
+        except (ValueError, RecursionError):
+            cache = {}
+        if not isinstance(cache, dict):
             cache = {}
         now = time.monotonic()
         changed = False
+        if direct and not_before is not None:
+            for row in cache.values():
+                if not isinstance(row, dict) or type(row.get("time")) not in (int, float):
+                    continue
+                when = row["time"]
+                if not now - INTERVAL < when <= not_before <= now:
+                    continue
+                marks, members, extra = row.get("associations"), row.get("members"), row.get("oid", {})
+                if not all(isinstance(x, dict) for x in (marks, members, extra)):
+                    continue
+                for (name, mac), value in direct.items():
+                    if members.get(mac) != name or marks.get(mac) != associations[name, mac]:
+                        continue
+                    old = extra.get(mac)
+                    if (isinstance(old, list) and len(old) == 2 and type(old[0]) in (float, int)
+                            and not_before <= old[0] <= now):
+                        continue
+                    extra[mac] = [not_before, value]
+                    row["oid"], changed = extra, True
         for band, stations in groups.items():
             previous = cache.get(band, {})
-            age = now - previous.get("time", -INTERVAL)
-            saved = previous.get("stations", {})
+            if not isinstance(previous, dict) or type(previous.get("time")) not in (int, float):
+                previous = {}
+            when = previous.get("time", -INTERVAL)
+            age = now - when if now - INTERVAL < when <= now else INTERVAL
             members = {mac: name for mac, (name, _) in stations.items()}
-            if not 0 <= age < INTERVAL or (age >= 5 and members != previous.get("members")):
+            requested = previous.get("requested", previous.get("members"))
+            if not 0 <= age < INTERVAL or (age >= 5 and members != requested):
+                # Same dump and refresh predicate as before. If another ordinary
+                # peer has a valid OID this poll the table still contains it.
+                # Keep its row rather than creating a hole if OID later fails.
+                expected = {**members, **(ordinary or {}).get(band, {})}
                 try:
-                    saved = driver_table(next(iter(members.values())), members)
+                    saved = driver_table(next(iter(members.values())), expected)
                 except OSError:
                     saved = {}
-                cache[band] = {"time": now, "stations": saved, "members": members}
+                cache[band] = {"time": now, "stations": saved, "members": expected, "requested": members,
+                               "associations": {mac: associations[name, mac] for mac, name in expected.items()
+                                                if (name, mac) in associations and mac in saved}}
                 previous, age, changed = cache[band], 0, True
-            # A previous RPC's sample may predate this association ticket.
-            # Do not force a new driver dump merely to fill missing values.
-            if not_before is not None and previous.get("time", 0) < not_before:
-                continue
             for mac, (name, uptime) in stations.items():
-                if mac in saved and previous.get("members", {}).get(mac) == name and (
-                        age == 0 or isinstance(uptime, int) and uptime > age):
-                    counts[name, mac] = saved[mac]
+                value = retry_sample(previous, name, mac, uptime, now, not_before, associations.get((name, mac)),
+                                     fresh=age == 0)
+                if value is not None:
+                    counts[name, mac] = value
         if changed:
             stream.seek(0)
             json.dump(cache, stream, separators=(",", ":"))
             stream.truncate()
 
 
-def station_retries(vaps, not_before=None):
+def station_retries(vaps, not_before=None, associations=None):
     counts = {}
     sightings = station_sightings(vaps)
     if not sightings:
@@ -119,6 +155,7 @@ def station_retries(vaps, not_before=None):
     for (_, mac), n in sightings.items():
         by_mac[mac] += n
     groups = defaultdict(dict)
+    ordinary = defaultdict(dict)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             for vap in vaps:
@@ -129,13 +166,15 @@ def station_retries(vaps, not_before=None):
                     # Do not publish one ambiguous sample on several radios.
                     if by_mac[mac] != 1:
                         continue
+                    if (name, mac) in (associations or {}):
+                        ordinary[band][mac] = name
                     value = station_counters(sock, name, mac).get("tx_retries")
                     if value is not None:
                         counts[name, mac] = value
                     elif re.fullmatch(r"ra[ixe]?[0-9]{1,3}", name):
                         groups[band][mac] = (name, sta.get("uptime"))
-        if groups:
-            sample_fallback(groups, counts, not_before)
+        if groups or (counts and ordinary):
+            sample_fallback(groups, counts, not_before, associations, ordinary)
     except OSError:
         pass
     return counts

@@ -17,6 +17,7 @@ import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
 from station_hints import current as station_hints
 from luci_retries import station_retries
+from radio_stats import retry_associations
 from telemetry import wireless_report
 from luci_identity_endpoints import load_ports, save_ports
 try:
@@ -159,7 +160,10 @@ def status(radio_details=False, client_details=False):
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
     # These are raw radio observations on either ABI; only requested detail
     # views collect them. This does not probe the legacy driver for identities.
-    retries = station_retries(data["vap_table"], not_before=retry_after) if radio_details or client_details else {}
+    retries = {}
+    if radio_details or client_details:
+        stamps = retry_associations(data["vap_table"], before if identity is not None else {}, snap["aps"])
+        retries = station_retries(data["vap_table"], not_before=retry_after, associations=stamps)
     raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
     if identity is not None:
         # Hold references to RAW link rows: finish() may canonicalize station MACs
