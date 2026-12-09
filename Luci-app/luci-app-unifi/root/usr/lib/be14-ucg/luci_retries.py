@@ -72,7 +72,7 @@ def driver_table(ifname, expected):
         os.close(fd)
 
 
-def sample_fallback(groups, counts):
+def sample_fallback(groups, counts, not_before=None):
     # rpcd starts a process per call. Share each band dump across browsers and
     # polls, and only reuse values from the same live association.
     fd = os.open(CACHE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -96,6 +96,10 @@ def sample_fallback(groups, counts):
                     saved = {}
                 cache[band] = {"time": now, "stations": saved, "members": members}
                 previous, age, changed = cache[band], 0, True
+            # A previous RPC's sample may predate this association ticket.
+            # Do not force a new driver dump merely to fill missing values.
+            if not_before is not None and previous.get("time", 0) < not_before:
+                continue
             for mac, (name, uptime) in stations.items():
                 if mac in saved and previous.get("members", {}).get(mac) == name and (
                         age == 0 or isinstance(uptime, int) and uptime > age):
@@ -106,7 +110,7 @@ def sample_fallback(groups, counts):
             stream.truncate()
 
 
-def station_retries(vaps):
+def station_retries(vaps, not_before=None):
     counts = {}
     sightings = station_sightings(vaps)
     if not sightings:
@@ -131,7 +135,7 @@ def station_retries(vaps):
                     elif re.fullmatch(r"ra[ixe]?[0-9]{1,3}", name):
                         groups[band][mac] = (name, sta.get("uptime"))
         if groups:
-            sample_fallback(groups, counts)
+            sample_fallback(groups, counts, not_before)
     except OSError:
         pass
     return counts

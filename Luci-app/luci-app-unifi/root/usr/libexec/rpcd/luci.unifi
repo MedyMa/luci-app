@@ -18,12 +18,14 @@ from direct_wifi import network_interfaces, provision_uplinks, ubus
 from station_hints import current as station_hints
 from luci_retries import station_retries
 from telemetry import wireless_report
+from luci_identity_endpoints import load_ports, save_ports
 try:
-    from mlo_identity import normalize as normalize_mlo
+    import mlo_identity
+    StrictIdentity = getattr(mlo_identity, "InformIdentity", None)
 except ModuleNotFoundError as exc:
     if exc.name != "mlo_identity":
         raise
-    normalize_mlo = None  # older be14-ucg (including 24.10)
+    StrictIdentity = None
 from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
@@ -49,20 +51,6 @@ def station_mode(row):
     for field, generation in (("is_11be", 7), ("is_11ax", 6), ("is_11ac", 5), ("is_11n", 4)):
         if row.get(field):
             return generation
-
-
-def apply_client_identities(out, data, normalize):
-    # Counters and model-edit requests still use the driver link address.
-    raw = {(v["name"], s["mac"]): s for v in data["vap_table"] for s in v.get("sta_table", [])}
-    normalize(data)
-    for client in out["clients"]:
-        row = raw.get((client["ifname"], client["mac"]))
-        if row is not None and row["mac"] != client["mac"]:
-            client["mld_mac"] = row["mac"]
-    out["total"] = data.get("num_sta")
-    counts = {r["radio"]: r.get("num_sta") for r in data["radio_table_stats"]}
-    for radio in out["radios"]:
-        radio["clients"] = counts.get(radio["band"])
 
 
 def status(radio_details=False, client_details=False):
@@ -92,6 +80,13 @@ def status(radio_details=False, client_details=False):
     out["settings_received"] = state.get("wlan_model") == MODEL
     if out["paired"] and out["settings_received"]:
         out["controller_wlans"] = state.get("automatic_wlans", [])
+    supported = StrictIdentity is not None and getattr(mlo_identity, "runtime_abi", lambda: None)() == 2
+    identity = StrictIdentity() if supported else None
+    if identity is not None:
+        identity.ports = load_ports()
+        before = identity.before()
+    retry_after = time.monotonic()
+    out["identity_mode"] = "strict" if supported else "driver_unavailable"
     try:
         snap = local("overview", provision_network=provision, radio_details=radio_details)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -120,6 +115,9 @@ def status(radio_details=False, client_details=False):
                 out["inform_error"] = failure[1]
     if out.get("radio_error"):
         return out
+    if identity is not None:
+        identity.remember(snap.get("aps", ()))
+        save_ports(identity.ports)
     try:
         data = wireless_report(snap, state.get("report_wlans", {}))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -159,8 +157,25 @@ def status(radio_details=False, client_details=False):
     out["withdrawn"] = (out["provisioned"] and not out["restricted_bands"] and not out["scheduled_bands"]
                         and set(inactive) == set(snap["bindings"]))
     configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
-    retries = station_retries(data["vap_table"]) if radio_details or client_details else {}
-    hints = station_hints()
+    # These are raw radio observations on either ABI; only requested detail
+    # views collect them. This does not probe the legacy driver for identities.
+    retries = station_retries(data["vap_table"], not_before=retry_after) if radio_details or client_details else {}
+    raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
+    if identity is not None:
+        # Hold references to RAW link rows: finish() may canonicalize station MACs
+        # or remove a whole uncertain VAP. Never use a canonical MAC for model edits.
+        networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
+        identity.finish(data, before, networks)
+    else:
+        # An old or absent driver is not evidence of a legacy station identity.
+        # Keep the legacy clients-array RPC contract for raw radio telemetry.
+        # Every row is explicitly unverified, never given a canonical identity.
+        for vap in data["vap_table"]:
+            vap.pop("num_sta", None)
+        for radio in data["radio_table_stats"]:
+            radio.pop("num_sta", None)
+        data.pop("num_sta", None)
+    out["total"] = data.get("num_sta")
     local_aps = {bss["name"]: bss for bss in snap["aps"]}
     for radio in data["radio_table_stats"]:
         band = radio["radio"]
@@ -177,24 +192,30 @@ def status(radio_details=False, client_details=False):
             if radio_details:
                 stations = ap.get("sta_table")
                 total = None
-                if stations is not None and all((ap["name"], s["mac"]) in retries for s in stations):
-                    total = sum(retries[ap["name"], s["mac"]] for s in stations)
+                if stations is not None and all((ap["name"], raw_rows[id(s)]) in retries for s in stations):
+                    total = sum(retries[ap["name"], raw_rows[id(s)]] for s in stations)
                 item.update(mlo_enabled=local_ap.get("mlo_enabled") is True,
                             multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
                             rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
             row["aps"].append(item)
-            for sta in local_ap.get("sta_table", []):
-                out["clients"].append(dict(mac=sta["mac"], name=sta.get("hostname"), model=sta.get("device_name"),
+            live_stations = {s["mac"]: s for s in local_ap.get("sta_table", [])}
+            for reported in ap.get("sta_table", []):
+                link = raw_rows[id(reported)]
+                sta = live_stations[link]
+                identity_key = reported["mac"]
+                out["clients"].append(dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
                     model_source=sta.get("model_source"),
-                    ip=sta.get("ip") or next(iter(hints.get(sta["mac"].upper(), {}).get("ipaddrs", [])), None),
-                    ipv6=sta.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
+                    ip=reported.get("ip"),
+                    ipv6=reported.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
                     rx=sta.get("rx_bytes"), tx=sta.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
+                if identity is None:
+                    out["clients"][-1]["raw_link"] = True
+                elif identity_key != link:
+                    out["clients"][-1]["mld_mac"] = identity_key
                 if radio_details or client_details:
                     out["clients"][-1]["tx_retries"] = retries.get((ap["name"], sta["mac"]))
         out["radios"].append(row)
-    if normalize_mlo is not None:
-        apply_client_identities(out, data, normalize_mlo)
     return out
 
 

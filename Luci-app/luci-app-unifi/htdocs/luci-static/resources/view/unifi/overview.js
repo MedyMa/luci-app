@@ -734,7 +734,7 @@ function signalReading(dbm) {
 }
 
 function clientsPanel(d, band, reload) {
-	const clients = d.clients.filter(c => !band || c.band === band);
+	const clients = d.clients.filter(c => !c.raw_link && (!band || c.band === band));
 	const rows = clients.map(c => [
 		[div('uf-client', [clientMark(c), div('', [
 			E('strong', {}, t(c.name || (c.mld_mac ? 'MLD ' + c.mld_mac : c.mac))),
@@ -747,9 +747,16 @@ function clientsPanel(d, band, reload) {
 		[E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx))),
 			E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))]
 	]);
-	return dataTable([_('Client'), _('Device model'), _('IP address'), _('Band / SSID'), _('Link / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
-		d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null)
-			? _('Association data is unavailable.') : _('No associated clients.'));
+	const incomplete = d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null);
+	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Link / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
+		incomplete ? _('Association data is unavailable.') : _('No associated clients.'));
+	const links = d.clients.filter(c => c.raw_link && (!band || c.band === band));
+	return div('', [d.identity_mode === 'driver_unavailable' ? div('', [
+		E('small', {}, t(_('The running driver or reporting package does not support verified client identities.'))),
+		links.length ? E('details', {}, [E('summary', {}, t(_('Observed radio links (not deduplicated)'))),
+			dataTable([_('Link MAC'), _('Band / SSID')], links.map(c => [t(c.mac),
+				t([bands[c.band], c.ssid, c.ifname].filter(Boolean).join(' · '))]), '')]) : null].filter(Boolean)) : null,
+		incomplete && rows.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table].filter(Boolean));
 }
 
 function detailPanel(change, clear, reload) {
