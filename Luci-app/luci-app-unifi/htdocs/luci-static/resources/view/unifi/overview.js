@@ -249,7 +249,7 @@ function summaryCard(reload, openSettings) {
 		metrics.removeAttribute('aria-busy');
 		if (!d) return;
 		if (settings) settings.disabled = false;
-		const aps = d.radio_error ? [] : d.radios.flatMap(r => r.aps);
+		const aps = d.radio_error || d.radios.some(r => r.incomplete_associations || r.up == null) ? [] : d.radios.flatMap(r => r.aps);
 		setMetric(total, d.total);
 		setMetric(speed, rate(d.uplink));
 		setMetric(rx, traffic(aps, 'rx'));
@@ -362,7 +362,7 @@ function distribution(d, active, select, current) {
 	const legend = Object.entries(bands).map(([key, title]) => {
 		const r = radio.get(key);
 		const aps = r?.aps || [];
-		const channel = !r ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
+		const channel = r?.up == null ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
 		const width = r?.up && (r.width ? r.width + ' MHz' : r.configured && _('Configured %s').format(r.configured));
 		const share = count ? r.links / count : 0;
 		if (share > 0) {
@@ -394,8 +394,7 @@ function distribution(d, active, select, current) {
 		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Radio links')))])
 	]);
 	const apCount = d.radios.reduce((n, r) => n + r.aps.length, 0);
-	const caption = d.radio_error && d.radios.length ? _('Radio refresh failed · last sample') :
-		Object.keys(bands).every(k => typeof radio.get(k)?.up === 'boolean')
+	const caption = !d.radio_error && keys.every(k => typeof radio.get(k)?.up === 'boolean' && !radio.get(k).incomplete_associations)
 		? _('%s / 3 radios up').format(d.radios.filter(r => r.up).length) + ' · ' +
 			N_(apCount, '%d AP interface', '%d AP interfaces').format(apCount)
 		: _('Unavailable');
@@ -472,7 +471,7 @@ function radiosPanel(d) {
 		return E('p', { 'class': 'uf-empty' }, t(d.radio_error ? _('Radio data could not be read.') : _('No radios reported.')));
 	const groups = div('uf-record-grid', d.radios.map(r => E('section', { 'class': 'uf-detail-record uf-radio-group', 'data-band': r.band }, [
 		div('uf-radio-head', [E('h4', {}, t(bands[r.band])),
-			chip(r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
+			chip(r.up == null ? _('Unavailable') : r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
 		E('dl', { 'class': 'uf-radio-facts' }, [
 			metric(_('Channel'), r.channel), metric(_('Configured mode'), r.configured),
 			metric(r.up && r.width ? _('Operating width') : _('Channel width'), radioWidth(r))
@@ -498,14 +497,13 @@ function radiosPanel(d) {
 					metric(_('Interface RX / TX drops'), packetCount(ap.rx_dropped) + ' / ' + packetCount(ap.tx_dropped)),
 					metric(_('Downlink retries (current clients)'), ap.clients === 0 ? '-' : retryCount(ap.sta_tx_retries))
 				])
-			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
+			]))) : E('small', { 'class': 'uf-ap-empty' }, t([r.ifname, r.up == null || r.incomplete_associations ? _('Unavailable') : _('No wireless interfaces reported.')].filter(Boolean).join(' · ')))
 	])));
-	return d.radio_error ? E('div', {}, [
-		E('p', { 'class': 'uf-empty', role: 'status' }, t(_('Refresh failed · showing last data'))), groups
-	]) : groups;
+	return groups;
 }
 
 function radioWidth(r) {
+	if (r.up == null) return unknown;
 	if (!r.up) return _('Radio down');
 	if (r.width) return r.width + ' MHz';
 	return r.configured_width ? _('%s MHz (configured)').format(r.configured_width) : unknown;
@@ -1293,12 +1291,7 @@ return view.extend({
 			if (latest && failed) {
 				if (stale) return;
 				stale = true;
-			} else if (latest && data.radio_error &&
-				latest.settings.management_network === data.settings.management_network &&
-				latest.settings.inform_url === data.settings.inform_url && latest.settings.enabled === data.settings.enabled) {
-				// Only the radio sample failed. Pairing, Inform replies and Ethernet are live.
-				latest = Object.assign({}, data, { radios: latest.radios, clients: latest.clients, total: latest.total });
-				stale = false;
+				latest = Object.assign({}, latest, { radio_error: true, radios: [], clients: [], total: null });
 			} else if (failed) {
 				summary.update(null);
 				return;

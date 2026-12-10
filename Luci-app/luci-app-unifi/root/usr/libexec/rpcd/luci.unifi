@@ -224,9 +224,11 @@ def status(radio_details=False, client_details=False):
     for radio in data["radio_table_stats"]:
         band = radio["radio"]
         live = snap["radios"][band]
-        row = dict(band=band, up=radio["up"], ifname=live.get("ifname"), channel=radio.get("channel"),
+        row = dict(band=band, up=radio.get("up"), ifname=live.get("ifname"), channel=radio.get("channel"),
                    configured=live.get("applied_htmode"), configured_width=configured_widths.get(band),
                    width=radio.get("bw"), clients=radio.get("num_sta"), aps=[])
+        if live.get("incomplete_associations"):
+            row["incomplete_associations"] = True
         for ap in data["vap_table"]:
             if ap["radio"] != band:
                 continue
