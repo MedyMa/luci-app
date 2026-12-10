@@ -15,7 +15,6 @@ from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL,
                    recover_pairing, recovery_requested, rejected_pairing, run, state_for)
 import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
-from station_hints import current as station_hints
 from luci_retries import confirm_mlo_samples, station_retries
 from radio_stats import retry_associations
 from telemetry import wireless_report
@@ -196,7 +195,7 @@ def status(radio_details=False, client_details=False):
     # These are raw radio observations on either ABI; only requested detail
     # views collect them. This does not probe the legacy driver for identities.
     retries, pending = {}, {}
-    if radio_details or client_details:
+    if (radio_details or client_details) and not (identity and mlo_identity.has_link_stats()):
         stamps = retry_associations(data["vap_table"], before if identity is not None else {}, snap["aps"])
         retries = station_retries(data["vap_table"], not_before=retry_after, associations=stamps,
                                   before=before if identity is not None else None, pending=pending)
@@ -207,7 +206,7 @@ def status(radio_details=False, client_details=False):
         networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
         identity.track_vap_links = True
         identity.finish(data, before, networks)
-        if pending and data.get("num_sta") is not None:
+        if pending:
             confirmed = {(v["name"], raw_rows[id(s)]) for v in data["vap_table"] for s in v.get("sta_table", ())}
             confirm_mlo_samples(pending, confirmed)
     else:
@@ -234,15 +233,18 @@ def status(radio_details=False, client_details=False):
                 continue
             local_ap = local_aps[ap["name"]]
             item = dict(ifname=ap["name"], ssid=ap["essid"], bssid=ap.get("bssid"),
-                        matched=bool(ap.get("id")), clients=ap.get("num_sta"), rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
+                        matched=bool(ap.get("id")), clients=len(ap["sta_table"]) if identity and "sta_table" in ap and
+                        ap["name"] not in identity.incomplete_vaps else None, rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
             counts = getattr(identity, "vap_link_counts", None)
             if isinstance(counts, dict):
                 item["links"] = counts.get(ap["name"])
             if radio_details:
                 stations = ap.get("sta_table")
                 total = None
-                if stations is not None and all((ap["name"], raw_rows[id(s)]) in retries for s in stations):
-                    total = sum(retries[ap["name"], raw_rows[id(s)]] for s in stations)
+                if stations is not None and (identity is None or item["clients"] is not None):
+                    values = [s.get("tx_retries", retries.get((ap["name"], raw_rows[id(s)]))) for s in stations]
+                    if all(value is not None for value in values):
+                        total = sum(values)
                 item.update(mlo_enabled=local_ap.get("mlo_enabled") is True,
                             multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
                             rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
@@ -268,19 +270,38 @@ def status(radio_details=False, client_details=False):
                     ipv6=reported.get("ipv6") or [], wifi=station_mode(sta),
                     rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
-                    rx=sta.get("rx_bytes"), tx=sta.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
+                    rx=reported.get("rx_bytes"), tx=reported.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
                 if identity is None:
                     out["clients"][-1]["raw_link"] = True
-                elif identity_key != link:
+                elif identity_key != link or (ap["name"], link) in identity.mld_links:
                     out["clients"][-1]["mld_mac"] = identity_key
                 if radio_details or client_details:
-                    out["clients"][-1]["tx_retries"] = retries.get((ap["name"], sta["mac"]))
+                    out["clients"][-1]["tx_retries"] = reported.get("tx_retries", retries.get((ap["name"], sta["mac"])))
         if (identity is not None and not live.get("incomplete_associations")
                 and (row["aps"] or row["clients"] == 0)
                 and all(a.get("links") is not None for a in row["aps"])):
             row["links"] = sum(a["links"] for a in row["aps"])
         out["radios"].append(row)
     return out
+
+
+def station_hints():
+    # The LuCI overview and the UniFi tab resolve an MLD in the same live
+    # association window. Link MACs and historical DHCP hints are not owners.
+    hints = {}
+    for sta in status().get("clients", ()):
+        owner = sta.get("mld_mac")
+        if not owner or sta.get("raw_link"):
+            continue
+        hint = {"source_mac": owner.upper()}
+        if sta.get("model"):
+            hint["name"] = sta["model"]
+        if sta.get("ip"):
+            hint["ipaddrs"] = [sta["ip"]]
+        if sta.get("ipv6"):
+            hint["ip6addrs"] = sta["ipv6"]
+        hints[sta["mac"].upper()] = hint
+    return hints
 
 
 def check(cfg, before):

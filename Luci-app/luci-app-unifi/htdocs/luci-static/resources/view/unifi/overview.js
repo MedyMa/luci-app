@@ -778,15 +778,13 @@ function clientsPanel(d, band, reload) {
 		]);
 	}
 	const incomplete = d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null);
-	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Observed PHY / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
-		incomplete ? _('Association data is unavailable.') : _('No associated clients.'));
-	const links = d.clients.filter(c => c.raw_link && (!band || c.band === band));
+	const seen = d.radios.some(r => (!band || r.band === band) && r.links > 0) ||
+		d.clients.some(c => c.raw_link && (!band || c.band === band));
+	const empty = seen ? _('Wireless connections were detected, but their client identities are unverified.') :
+		incomplete ? _('Association data is unavailable.') : _('No associated clients.');
+	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Observed PHY / signal'), _('AP PHY rate'), _('Traffic / retries')], rows, empty);
 	return div('', [d.identity_mode === 'driver_unavailable' ?
 		E('small', {}, t(_('The running driver or reporting package does not support verified client identities.'))) : null,
-		links.length ? E('details', {}, [E('summary', {}, t(_('Observed radio links (not deduplicated)'))),
-			dataTable([_('Link MAC'), _('Band / SSID'), _('Observed PHY / signal')], links.map(c => [t(c.mac),
-				t([bands[c.band], c.ssid, c.ifname].filter(Boolean).join(' · ')),
-				[t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]]), '')]) : null,
 		incomplete && rows.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table].filter(Boolean));
 }
 

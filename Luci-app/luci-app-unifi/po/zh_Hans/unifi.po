@@ -680,11 +680,8 @@ msgstr "部分关联终端暂时无法核实。"
 msgid "The running driver or reporting package does not support verified client identities."
 msgstr "运行中的驱动或上报组件不支持核实终端身份。"
 
-msgid "Observed radio links (not deduplicated)"
-msgstr "已观测到的射频链路（未按终端去重）"
-
-msgid "Link MAC"
-msgstr "链路 MAC"
+msgid "Wireless connections were detected, but their client identities are unverified."
+msgstr "已检测到无线连接，暂时无法核实终端身份。"
 
 msgid "Observed PHY / signal"
 msgstr "实测速率制式 / 信号"
