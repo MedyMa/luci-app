@@ -355,8 +355,8 @@ function topology(d, stale, reload) {
 function distribution(d, active, select, current) {
 	const radio = new Map(d.radios.map(r => [r.band, r]));
 	const keys = Object.keys(bands);
-	const complete = keys.every(k => Number.isInteger(radio.get(k)?.clients) && radio.get(k).clients >= 0);
-	const count = complete ? keys.reduce((sum, k) => sum + radio.get(k).clients, 0) : null;
+	const complete = keys.every(k => Number.isInteger(radio.get(k)?.links) && radio.get(k).links >= 0);
+	const count = complete ? keys.reduce((sum, k) => sum + radio.get(k).links, 0) : null;
 	const arcs = [];
 	let used = 0;
 	const legend = Object.entries(bands).map(([key, title]) => {
@@ -364,10 +364,10 @@ function distribution(d, active, select, current) {
 		const aps = r?.aps || [];
 		const channel = !r ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
 		const width = r?.up && (r.width ? r.width + ' MHz' : r.configured && _('Configured %s').format(r.configured));
-		const share = count ? r.clients / count : 0;
+		const share = count ? r.links / count : 0;
 		if (share > 0) {
 			const start = used;
-			used += r.clients;
+			used += r.links;
 			arcs.push('var(--uf-band-' + key + ') ' + (100 * start / count) + '% ' + (100 * used / count) + '%');
 		}
 		return E('button', { type: 'button', 'class': 'uf-legend-row', 'data-band': key,
@@ -383,15 +383,15 @@ function distribution(d, active, select, current) {
 				...(r?.up ? [E('span', { 'class': 'uf-compact-label' }, t(_('Channel') + ' '))] : []),
 				t(channel), ...(width ? [E('small', {}, t(width))] : [])
 			]),
-			E('span', { 'class': 'uf-band-count', title: _('Associated clients') }, [
+			E('span', { 'class': 'uf-band-count', title: _('Associated radio links') }, [
 				E('span', { 'class': 'uf-band-meter', 'aria-hidden': 'true' }, [
-					E('i', { style: 'width:' + (100 * share) + '%' })]), t(r?.clients)])
+					E('i', { style: 'width:' + (100 * share) + '%' })]), t(r?.links)])
 		]);
 	});
 	const ring = div('uf-ring', [
 		E('i', { 'class': 'uf-ring-fill', 'aria-hidden': 'true',
 			style: arcs.length ? 'background-image:conic-gradient(' + arcs.join(',') + ')' : '' }),
-		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Associations')))])
+		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Radio links')))])
 	]);
 	const apCount = d.radios.reduce((n, r) => n + r.aps.length, 0);
 	const caption = d.radio_error && d.radios.length ? _('Radio refresh failed · last sample') :
@@ -414,7 +414,7 @@ function distribution(d, active, select, current) {
 			E('small', { 'class': 'uf-caption' }, t(caption))]),
 		div('uf-composition-body', [ring, div('uf-legend', [
 			E('div', { 'class': 'uf-band-columns', 'aria-hidden': 'true' }, [
-				_('Band / SSID'), _('Channel / width'), _('Associations')
+				_('Band / SSID'), _('Channel / width'), _('Radio links')
 			].map(label => E('span', {}, t(label)))), ...legend
 		])])]);
 }
@@ -489,7 +489,7 @@ function radiosPanel(d) {
 				]),
 				chip(ap.matched ? _('Matched') : _('Unmatched'), ap.matched ? 'ok' : ''),
 				div('uf-ap-stats', [
-					E('small', {}, t(_('Associated clients') + ' ' + (ap.clients ?? unknown))),
+					E('small', {}, t(_('Associated radio links') + ' ' + (ap.links ?? unknown))),
 					trafficPair([ap])
 				]),
 				E('dl', { 'class': 'uf-ap-details' }, [

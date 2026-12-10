@@ -688,3 +688,9 @@ msgstr "链路 MAC"
 
 msgid "Observed PHY / signal"
 msgstr "实测速率制式 / 信号"
+
+msgid "Associated radio links"
+msgstr "已关联无线链路"
+
+msgid "Radio links"
+msgstr "无线链路数"

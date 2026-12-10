@@ -54,6 +54,24 @@ def station_mode(row):
             return generation
 
 
+def can_bracket_new(aps, new_ports, current):
+    # Role 0 is an associated physical link of unknown ownership, not a
+    # verified client. Only exact discovery/census membership justifies the
+    # bounded re-read; neither observation is used as an identity claim.
+    for ap in aps:
+        p = tuple(ap.get(k) for k in ("name", "bssid", "essid", "radio"))
+        stations = ap.get("sta_table")
+        if p not in new_ports or p not in current or not isinstance(stations, list) or not stations:
+            continue
+        records = current[p][1][3]
+        if (len(stations) == len(records) and all(isinstance(s, dict) and isinstance(s.get("mac"), str)
+                and s["mac"] in records for s in stations)
+                and len({s["mac"] for s in stations}) == len(records)
+                and all(r[0] in (0, 1, 2) for r in records.values())):
+            return True
+    return False
+
+
 def status(radio_details=False, client_details=False):
     cfg = settings()
     board = ubus("system", "board")
@@ -106,7 +124,7 @@ def status(radio_details=False, client_details=False):
         new_ports = {p for p, net in identity.ports.items() if p not in hinted or hinted[p] != net}
         if new_ports:
             current = identity.before()
-            if any(row[0] in (1, 2) for p in new_ports if p in current for row in current[p][1][3].values()):
+            if can_bracket_new(snap.get("aps", ()), new_ports, current):
                 start = time.monotonic()
                 try:
                     fresh = local("overview", provision_network=provision, radio_details=radio_details)
@@ -187,6 +205,7 @@ def status(radio_details=False, client_details=False):
         # Hold references to RAW link rows: finish() may canonicalize station MACs
         # or remove a whole uncertain VAP. Never use a canonical MAC for model edits.
         networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
+        identity.track_vap_links = True
         identity.finish(data, before, networks)
         if pending and data.get("num_sta") is not None:
             confirmed = {(v["name"], raw_rows[id(s)]) for v in data["vap_table"] for s in v.get("sta_table", ())}
@@ -214,6 +233,10 @@ def status(radio_details=False, client_details=False):
             local_ap = local_aps[ap["name"]]
             item = dict(ifname=ap["name"], ssid=ap["essid"], bssid=ap.get("bssid"),
                         matched=bool(ap.get("id")), clients=ap.get("num_sta"), rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
+            if identity is not None:
+                counts = getattr(identity, "vap_link_counts", None)
+                if isinstance(counts, dict):
+                    item["links"] = counts.get(ap["name"])
             if radio_details:
                 stations = ap.get("sta_table")
                 total = None
@@ -242,6 +265,10 @@ def status(radio_details=False, client_details=False):
                     out["clients"][-1]["mld_mac"] = identity_key
                 if radio_details or client_details:
                     out["clients"][-1]["tx_retries"] = retries.get((ap["name"], sta["mac"]))
+        if (identity is not None and not live.get("incomplete_associations")
+                and (row["aps"] or row["clients"] == 0)
+                and all(a.get("links") is not None for a in row["aps"])):
+            row["links"] = sum(a["links"] for a in row["aps"])
         out["radios"].append(row)
     return out
 
