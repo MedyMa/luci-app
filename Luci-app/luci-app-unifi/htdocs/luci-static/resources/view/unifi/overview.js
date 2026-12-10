@@ -97,12 +97,13 @@ const macMiniModels = new Map([
 ]);
 
 const clientShapes = [
-	['tablet', /ipad|tablet|galaxy[ -]?tab|平板/i],
-	['laptop', /macbook|thinkpad|laptop|notebook|笔记本/i],
-	['speaker', /homepod|audioaccessory|speaker|sonos|音箱/i],
-	['television', /apple[ -]?tv|smart[ -]?tv|chromecast|电视/i],
-	['phone', /iphone|smartphone|pixel[ -]?\d{1,2}(?:a|pro|fold|\b)|(?:galaxy|samsung)[ -]?(?:z[ -]?)?(?:flip|fold)[ -]?\d|手机/i],
-	['desktop', /imac|mac[ -]?(?:mini|studio|pro)|desktop|workstation|台式/i]
+	['watch', /\b(?:apple[ -]?watch|galaxy[ -]?watch|huawei[ -]?watch|honor[ -]?watch|(?:mi|redmi|xiaomi)[ -]?(?:watch|band)|fitbit|garmin[ -]?(?:venu|forerunner|fenix)|watch[ -]?gt\d*)\b|手表|手环/i],
+	['tablet', /\b(?:ipad|tablet|galaxy[ -]?tab|(?:huawei[ -]?)?matepad|(?:honor|xiaomi|redmi|lenovo|mi)[ -]?pad|xiaoxin[ -]?pad|(?:thinkpad[ -]?)?x12[ -]?detachable)\b|平板|小新[ -]?pad/i],
+	['laptop', /\b(?:macbook|thinkpad|thinkbook|ideapad|yoga|legion[ -]?(?:5|7|pro|slim)|matebook|magicbook|redmi[ -]?book|mi[ -]?notebook|xiaomi[ -]?book|laptop|notebook)\b|笔记本|拯救者|小新[ -]?(?:pro|air)/i],
+	['speaker', /\b(?:homepod|audioaccessory|speaker|sonos|sound[ -]?box)\b|音箱/i],
+	['television', /\b(?:apple[ -]?tv|smart[ -]?tv|chromecast|(?:xiaomi|redmi|mi|huawei|honor)[ -]?(?:tv|vision))\b|电视|智慧屏/i],
+	['phone', /\b(?:iphone|smartphone|pixel[ -]?\d{1,2}(?:a|pro|fold|\b)|(?:(?:galaxy|samsung)[ -]?)?z[ -]?(?:flip|fold)(?:[ -]?\d{1,2})?|(?:galaxy|samsung)[ -]?(?:flip|fold|[sa][ -]?\d{1,2}|note[ -]?\d{1,2})|sm[ -]?[fsan]\d{3,4}[a-z0-9]*|(?:huawei[ -]?)?(?:mate[ -]?(?:x[ -]?)?\d{1,2}|p(?:ura)?[ -]?\d{1,2}|nova[ -]?\d{1,2})|(?:xiaomi|mi|redmi|poco|honor)[ -]?(?:note[ -]?\d{1,2}|[kxmfc][ -]?\d{1,2}|\d{1,2})(?:[ -]?(?:pro|ultra|lite|plus|t|s))?|redmi[ -]?(?:turbo|note)[ -]?\d{1,2}|(?:xiaomi|mi)[ -]?mix(?:[ -]?(?:fold|flip|\d{1,2}))?|oneplus[ -]?\d{1,2})\b|手机|华为[ -]?(?:mate|pura|nova|畅享)|荣耀[ -]?(?:magic|数字|畅玩)|小米[ -]?\d|红米[ -]?(?:note|k|turbo)/i],
+	['desktop', /\b(?:imac|mac[ -]?(?:mini|studio|pro)|desktop|workstation|thinkcentre|thinkstation|ideacentre|optiplex)\b|台式|工作站/i]
 ];
 
 // Keep the glyphs in the view so they are ready for the first styled frame.
@@ -162,6 +163,10 @@ const iconSymbols = new DOMParser().parseFromString(`<svg xmlns="http://www.w3.o
   <symbol id="television" viewBox="0 0 24 24">
     <rect x="1.8" y="4.2" width="20.4" height="13.5" rx="1.65" fill="currentColor" fill-opacity=".12"/>
     <path d="m6.5 17.9-1.6 2.2m12.6-2.2 1.6 2.2"/>
+  </symbol>
+  <symbol id="watch" viewBox="0 0 24 24">
+    <rect x="6" y="6" width="12" height="12" rx="3" fill="currentColor" fill-opacity=".12"/>
+    <path d="M9 6V2.5h6V6M9 18v3.5h6V18M12 9.5v3l2 1.5M18 10h1.5"/>
   </symbol>
   <symbol id="endpoint" viewBox="0 0 24 24">
     <rect x="5" y="5" width="14" height="14" rx="3.4" fill="currentColor" fill-opacity=".12"/>
