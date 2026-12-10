@@ -691,3 +691,15 @@ msgstr "已关联无线链路"
 
 msgid "Radio links"
 msgstr "无线链路数"
+
+msgid "MLO client"
+msgstr "MLO 终端"
+
+msgid "Radio link"
+msgstr "射频链路"
+
+msgid "Conflicting models"
+msgstr "型号有冲突"
+
+msgid "AP traffic / retries"
+msgstr "AP 流量 / 重发"

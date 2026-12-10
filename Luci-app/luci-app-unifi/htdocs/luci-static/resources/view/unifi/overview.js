@@ -17,7 +17,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r16' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r38' });
 		stylesheetReady = new Promise(resolve => {
 			link.onload = () => resolve();
 			link.onerror = () => {
@@ -439,14 +439,6 @@ function devices(d) {
 	]);
 }
 
-function dataTable(columns, rows, empty) {
-	if (!rows.length) return E('p', { 'class': 'uf-empty' }, t(empty));
-	const body = rows.map(cells => E('tr', {}, cells.map((contents, i) =>
-		E(i === 0 ? 'th' : 'td', i === 0 ? { scope: 'row' } : { 'data-label': columns[i] }, contents))));
-	return E('table', { 'class': 'uf-table' }, [E('thead', {}, [E('tr', {}, columns.map(col =>
-		E('th', { scope: 'col' }, t(col))))]), E('tbody', {}, body)]);
-}
-
 function muDirections(config, key) {
 	const dl = config?.[key + '_dl'], ul = config?.[key + '_ul'];
 	if (typeof dl !== 'boolean' && typeof ul !== 'boolean') return unknown;
@@ -693,28 +685,43 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 	return openForm;
 }
 
-function editModel(client, reload) {
-	const manual = client.manual_model || '';
-	const input = E('input', { type: 'text', value: manual, maxlength: 96, placeholder: client.model || '' });
+function editModel(links, reload) {
+	let client = links.find(c => c.manual_model) || links[0];
+	const input = E('input', { type: 'text', maxlength: 96 });
 	const err = E('p', { 'class': 'uf-error', role: 'alert' });
-	const form = E('fieldset', { 'class': 'uf-settings' }, [
-		E('label', { 'class': 'uf-field' }, [E('span', {}, t(client.mac)), input,
+	const fields = [];
+	function selectLink(link) {
+		client = link;
+		input.value = link.manual_model || '';
+		input.placeholder = link.model || '';
+		err.textContent = '';
+	}
+	selectLink(client);
+	if (links.length > 1) {
+		const select = E('select', {}, links.map(link => E('option', { value: link.mac },
+			t([bands[link.band], link.ifname, link.mac].join(' · ')))));
+		select.value = client.mac;
+		select.addEventListener('change', () => selectLink(links[select.selectedIndex]));
+		fields.push(E('label', { 'class': 'uf-field' }, [E('span', {}, t(_('Radio link'))), select]));
+	}
+	const form = E('fieldset', { 'class': 'uf-settings' }, [...fields,
+		E('label', { 'class': 'uf-field' }, [E('span', {}, t(links.length > 1 ? _('Device model') : client.mac)), input,
 			E('small', {}, t(_('Enter the model of this device, or leave empty to use discovery.')))]), err]);
 	showSaveDialog(_('Client model'), false, form, err, async send => {
-		const res = await send(() => setModel(client.mac, manual, input.value.trim()));
+		const res = await send(() => setModel(client.mac, client.manual_model || '', input.value.trim()));
 		if (!res.saved) throw new Error(res.error === 'model' ? _('Enter a printable model name of up to 96 bytes.') :
 			_('Client or settings changed. Close and refresh before retrying.'));
 		return true;
 	}, reload);
 }
 
-function modelCell(client, reload) {
+function modelCell(client, links, reload) {
 	const discovered = client.model_source === 'mdns';
 	const product = discovered && macMiniModels.get(client.model);
-	const name = product || client.model || _('Not identified');
+	const name = client.conflicting ? _('Conflicting models') : product || client.model || _('Not identified');
 	let primary = t(name);
 	if (L.hasViewPermission() !== false) {
-		primary = btn(name, 'uf-link', () => editModel(client, reload));
+		primary = btn(name, 'uf-link', () => editModel(links, reload));
 		primary.title = _('Edit device model');
 	}
 	const source = discovered ? (product ? client.model + ' · mDNS' : 'mDNS') :
@@ -737,55 +744,76 @@ function sampledPhy(rx, tx) {
 	return 'RX ' + (r || unknown) + ' / TX ' + (t || unknown);
 }
 
-// The RPC emits mld_mac only after the driver and network scope checks.
+// Only rows with their own verified MLD and SSID can share a device.
 function clientGroups(clients) {
-	// A setup link may itself use the owner MAC. Group it only if this
-	// snapshot includes a verified alias for the same SSID and owner.
-	const ownerKey = c => JSON.stringify([c.ssid, c.mld_mac || c.mac]);
-	const owners = new Set(clients.filter(c => c.mld_mac).map(ownerKey));
 	const groups = new Map();
 	for (const c of clients) {
-		const owner = ownerKey(c);
-		const key = owners.has(owner) ? owner : c;
+		if (c.raw_link) continue;
+		const key = c.mld_mac && c.ssid ? JSON.stringify([c.ssid, c.mld_mac]) : c;
 		if (!groups.has(key)) groups.set(key, []);
 		groups.get(key).push(c);
 	}
 	return groups.values();
 }
 
+function clientBody(group, links, columns, reload) {
+	const first = group[0];
+	const names = new Set(group.map(c => c.name).filter(Boolean));
+	// Per-link overrides can reveal a conflict. Display only the model accepted by the RPC.
+	const models = new Set(group.flatMap(c => [c.model, c.manual_model]).filter(Boolean));
+	const model = models.size === 1 ? group.find(c => c.model) : null;
+	const client = { name: names.size === 1 ? [...names][0] : null, model: model?.model,
+		model_source: model?.model_source, conflicting: models.size > 1 };
+	const owner = first.mld_mac || first.mac;
+	const label = client.name || (first.mld_mac ? _('MLO client') : owner);
+	const identity = div('uf-client', [clientMark(client), div('', [
+		div('uf-client-title', [E('strong', {}, t(label)), ...(first.mld_mac && client.name ?
+			[E('span', { 'class': 'uf-mlo' }, t('MLO'))] : [])]),
+		...(first.mld_mac || client.name ? [E('small', { dir: 'ltr' }, t(first.mld_mac ? 'MLD ' + owner : owner))] : []),
+		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : [])
+	])]);
+	const v4 = group.map(c => c.ip).filter(Boolean);
+	const addresses = [...new Set(v4.length ? v4 : group.flatMap(c => c.ipv6 || []))];
+	const shared = links.length > 1 ? { rowspan: links.length } : {};
+	const deviceCells = [
+		E('th', { scope: links.length > 1 ? 'rowgroup' : 'row', ...shared }, [identity]),
+		E('td', { 'data-label': columns[1], ...shared }, modelCell(client, group, reload)),
+		E('td', { 'data-label': columns[2], ...shared }, addresses.length ?
+			addresses.map(ip => E('div', { dir: 'ltr' }, t(ip))) : t(unknown))
+	];
+	return E('tbody', {}, links.map((c, i) => E('tr', { 'data-band': c.band }, [
+		...(i === 0 ? deviceCells : []),
+		E('td', { 'data-label': columns[3] }, [
+			E('span', { 'class': 'uf-link-band' }, [E('i', { 'aria-hidden': 'true' }), t(bands[c.band])]),
+			E('small', { dir: 'ltr' }, t([c.ifname, c.mld_mac && c.mac !== c.mld_mac ? c.mac : null].filter(Boolean).join(' · ')))
+		]),
+		E('td', { 'data-label': columns[4] }, [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]),
+		E('td', { 'data-label': columns[5] }, [t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))]),
+		E('td', { 'data-label': columns[6] }, [E('span', { 'class': 'uf-received' }, t('RX ' + bytes(c.rx))),
+			E('small', { 'class': 'uf-sent' }, t('TX ' + bytes(c.tx))),
+			E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))])
+	])));
+}
+
 function clientsPanel(d, band, reload) {
-	const clients = d.clients.filter(c => !c.raw_link && (!band || c.band === band));
-	const rows = [];
-	for (const group of clientGroups(clients)) {
-		const first = group[0];
-		const multiple = group.length > 1;
-		const owner = first.mld_mac || first.mac;
-		const label = first.name || (multiple || first.mld_mac ? 'MLD ' + owner : first.mac);
-		const perLink = render => multiple ? group.map(c => div('', [E('small', {}, t(c.ifname)), ...render(c)])) : render(first);
-		rows.push([
-			[div('uf-client', [clientMark(first), div('', [
-				E('strong', {}, t(label)),
-				...(multiple ? (first.name ? [E('small', {}, t(owner))] : []) :
-					first.mld_mac ? [E('small', {}, t(first.ifname + ' ' + first.mac))] :
-					[E('small', {}, t(first.name ? first.mac : first.ip))])])])],
-			perLink(c => modelCell(c, reload)),
-			perLink(c => [t(c.ip || c.ipv6?.[0])]),
-			perLink(c => [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname, multiple ? c.mac : null].filter(Boolean).join(' · ')))]),
-			perLink(c => [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]),
-			perLink(c => [t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))]),
-			perLink(c => [E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx))),
-				E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))])
-		]);
+	const columns = [_('Client'), _('Device model'), _('IP address (hint)'), _('Radio link'),
+		_('Observed PHY / signal'), _('AP PHY rate'), _('AP traffic / retries')];
+	const bodies = [];
+	for (const group of clientGroups(d.clients)) {
+		const links = band ? group.filter(c => c.band === band) : group;
+		if (links.length) bodies.push(clientBody(group, links, columns, reload));
 	}
 	const incomplete = d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null);
 	const seen = d.radios.some(r => (!band || r.band === band) && r.links > 0) ||
 		d.clients.some(c => c.raw_link && (!band || c.band === band));
 	const empty = seen ? _('Wireless connections were detected, but their client identities are unverified.') :
 		incomplete ? _('Association data is unavailable.') : _('No associated clients.');
-	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Observed PHY / signal'), _('AP PHY rate'), _('Traffic / retries')], rows, empty);
+	const table = bodies.length ? E('table', { 'class': 'uf-table' }, [
+		E('thead', {}, [E('tr', {}, columns.map(col => E('th', { scope: 'col' }, t(col))))]), ...bodies
+	]) : E('p', { 'class': 'uf-empty' }, t(empty));
 	return div('', [d.identity_mode === 'driver_unavailable' ?
 		E('small', {}, t(_('The running driver or reporting package does not support verified client identities.'))) : null,
-		incomplete && rows.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table].filter(Boolean));
+		incomplete && bodies.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table].filter(Boolean));
 }
 
 function detailPanel(change, clear, reload) {
