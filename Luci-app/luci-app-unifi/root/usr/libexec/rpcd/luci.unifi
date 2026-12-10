@@ -235,10 +235,9 @@ def status(radio_details=False, client_details=False):
             local_ap = local_aps[ap["name"]]
             item = dict(ifname=ap["name"], ssid=ap["essid"], bssid=ap.get("bssid"),
                         matched=bool(ap.get("id")), clients=ap.get("num_sta"), rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
-            if identity is not None:
-                counts = getattr(identity, "vap_link_counts", None)
-                if isinstance(counts, dict):
-                    item["links"] = counts.get(ap["name"])
+            counts = getattr(identity, "vap_link_counts", None)
+            if isinstance(counts, dict):
+                item["links"] = counts.get(ap["name"])
             if radio_details:
                 stations = ap.get("sta_table")
                 total = None
@@ -249,6 +248,15 @@ def status(radio_details=False, client_details=False):
                             rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
             row["aps"].append(item)
             live_stations = {s["mac"]: s for s in local_ap.get("sta_table", [])}
+            # A stable driver census may confirm every link on this BSS even
+            # when finish() withheld the station list for lack of owner proof.
+            # Expose only radio measurements from those rows, locally.
+            if ("sta_table" not in ap and item.get("links") == len(live_stations)
+                    and live_stations):
+                for link, sta in live_stations.items():
+                    out["clients"].append(dict(raw_link=True, mac=link, band=band, ssid=ap["essid"],
+                        ifname=ap["name"], rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"),
+                        signal=sta.get("signal")))
             for reported in ap.get("sta_table", []):
                 link = raw_rows[id(reported)]
                 sta = live_stations[link]

@@ -737,29 +737,56 @@ function sampledPhy(rx, tx) {
 	return 'RX ' + (r || unknown) + ' / TX ' + (t || unknown);
 }
 
+// The RPC emits mld_mac only after the driver and network scope checks.
+function clientGroups(clients) {
+	// A setup link may itself use the owner MAC. Group it only if this
+	// snapshot includes a verified alias for the same SSID and owner.
+	const ownerKey = c => JSON.stringify([c.ssid, c.mld_mac || c.mac]);
+	const owners = new Set(clients.filter(c => c.mld_mac).map(ownerKey));
+	const groups = new Map();
+	for (const c of clients) {
+		const owner = ownerKey(c);
+		const key = owners.has(owner) ? owner : c;
+		if (!groups.has(key)) groups.set(key, []);
+		groups.get(key).push(c);
+	}
+	return groups.values();
+}
+
 function clientsPanel(d, band, reload) {
 	const clients = d.clients.filter(c => !c.raw_link && (!band || c.band === band));
-	const rows = clients.map(c => [
-		[div('uf-client', [clientMark(c), div('', [
-			E('strong', {}, t(c.name || (c.mld_mac ? 'MLD ' + c.mld_mac : c.mac))),
-			...(c.mld_mac ? [E('small', {}, t((c.name ? 'MLD ' + c.mld_mac + ' · ' : '') + c.ifname + ' ' + c.mac))] :
-				[E('small', {}, t(c.name ? c.mac : c.ip))])])])],
-		modelCell(c, reload),
-		t(c.ip || c.ipv6?.[0]), [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname].filter(Boolean).join(' · ')))],
-		[t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)],
-		[t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))],
-		[E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx))),
-			E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))]
-	]);
+	const rows = [];
+	for (const group of clientGroups(clients)) {
+		const first = group[0];
+		const multiple = group.length > 1;
+		const owner = first.mld_mac || first.mac;
+		const label = first.name || (multiple || first.mld_mac ? 'MLD ' + owner : first.mac);
+		const perLink = render => multiple ? group.map(c => div('', [E('small', {}, t(c.ifname)), ...render(c)])) : render(first);
+		rows.push([
+			[div('uf-client', [clientMark(first), div('', [
+				E('strong', {}, t(label)),
+				...(multiple ? (first.name ? [E('small', {}, t(owner))] : []) :
+					first.mld_mac ? [E('small', {}, t(first.ifname + ' ' + first.mac))] :
+					[E('small', {}, t(first.name ? first.mac : first.ip))])])])],
+			perLink(c => modelCell(c, reload)),
+			perLink(c => [t(c.ip || c.ipv6?.[0])]),
+			perLink(c => [t(bands[c.band]), E('small', {}, t([c.ssid, c.ifname, multiple ? c.mac : null].filter(Boolean).join(' · ')))]),
+			perLink(c => [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]),
+			perLink(c => [t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))]),
+			perLink(c => [E('span', { 'class': 'uf-received' }, t('↓ ' + bytes(c.rx))), E('small', { 'class': 'uf-sent' }, t('↑ ' + bytes(c.tx))),
+				E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))])
+		]);
+	}
 	const incomplete = d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null);
 	const table = dataTable([_('Client'), _('Device model'), _('IP address (hint)'), _('Band / SSID'), _('Observed PHY / signal'), _('AP PHY rate'), _('Traffic / retries')], rows,
 		incomplete ? _('Association data is unavailable.') : _('No associated clients.'));
 	const links = d.clients.filter(c => c.raw_link && (!band || c.band === band));
-	return div('', [d.identity_mode === 'driver_unavailable' ? div('', [
-		E('small', {}, t(_('The running driver or reporting package does not support verified client identities.'))),
+	return div('', [d.identity_mode === 'driver_unavailable' ?
+		E('small', {}, t(_('The running driver or reporting package does not support verified client identities.'))) : null,
 		links.length ? E('details', {}, [E('summary', {}, t(_('Observed radio links (not deduplicated)'))),
-			dataTable([_('Link MAC'), _('Band / SSID')], links.map(c => [t(c.mac),
-				t([bands[c.band], c.ssid, c.ifname].filter(Boolean).join(' · '))]), '')]) : null].filter(Boolean)) : null,
+			dataTable([_('Link MAC'), _('Band / SSID'), _('Observed PHY / signal')], links.map(c => [t(c.mac),
+				t([bands[c.band], c.ssid, c.ifname].filter(Boolean).join(' · ')),
+				[t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]]), '')]) : null,
 		incomplete && rows.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table].filter(Boolean));
 }
 
