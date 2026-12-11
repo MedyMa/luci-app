@@ -20,6 +20,15 @@ msgstr "暂无已上报的无线接口。"
 msgid "AP PHY rate"
 msgstr "AP 收发链路速率"
 
+msgid "Invalid CCK sample"
+msgstr "CCK 样本无效"
+
+msgid "%s · RU unknown"
+msgstr "%s · RU 未知"
+
+msgid "Neighbor cache"
+msgstr "邻居缓存"
+
 msgid "Access point management"
 msgstr "接入点管理"
 

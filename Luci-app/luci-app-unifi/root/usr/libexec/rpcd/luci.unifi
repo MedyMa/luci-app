@@ -53,6 +53,20 @@ def station_mode(row):
             return generation
 
 
+def sampled_rate_issues(station):
+    # Expose only same-direction context for a rate the backend withheld.
+    out = {}
+    for d in ("rx_", "tx_"):
+        issue = station.get(d + "rate_issue")
+        if issue in ("mu_no_ru", "tb_no_ru", "invalid_cck") and not station.get(d + "rate"):
+            out[d + "rate_issue"] = issue
+            if issue != "invalid_cck":
+                for field in ("mcs", "nss"):
+                    if type(station.get(d + field)) is int:
+                        out[d + field] = station[d + field]
+    return out
+
+
 def sampled_widths(station):
     # These fields describe the observed link in one direction, not its owner or the AP.
     return {k: station[k] for k in ("rx_width_mhz", "rx_width_layout", "tx_width_mhz", "tx_width_layout")
@@ -273,10 +287,11 @@ def status(radio_details=False, client_details=False):
                 out["clients"].append(dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
                     model_source=reported.get("model_source"),
                     manual_model=sta.get("device_name") if sta.get("model_source") == "manual" else "",
-                    ip=reported.get("ip"),
+                    ip=reported.get("ip"), ip_hint=reported.get("ip_hint"),
                     ipv6=reported.get("ipv6") or [], wifi=station_mode(sta),
                     rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
-                    rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
+                    rx_rate=reported.get("rx_rate"), tx_rate=reported.get("tx_rate"),
+                    **sampled_rate_issues(sta),
                     rx=reported.get("rx_bytes"), tx=reported.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"],
                     **sampled_widths(sta)))
                 if identity is None:

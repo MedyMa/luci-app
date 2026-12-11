@@ -63,6 +63,28 @@ function phyRate(kbps) {
 		? (kbps / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' Mbps' : unknown;
 }
 
+function linkRates(c) {
+	const lines = [];
+	for (const dir of ['rx', 'tx']) {
+		const value = phyRate(c[dir + '_rate']);
+		lines.push(E(dir === 'rx' ? 'div' : 'small', {}, t(dir.toUpperCase() + ' ' + value)));
+		if (value !== unknown) continue;
+
+		const issue = c[dir + '_rate_issue'];
+		if (issue === 'invalid_cck') {
+			lines.push(E('small', {}, t(_('Invalid CCK sample'))));
+			continue;
+		}
+		if (issue !== 'mu_no_ru' && issue !== 'tb_no_ru') continue;
+		const mcs = c[dir + '_mcs'], nss = c[dir + '_nss'], width = c[dir + '_width_mhz'];
+		const type = issue === 'mu_no_ru' ? 'MU' : 'TB';
+		lines.push(E('small', {}, t(_('%s · RU unknown').format(type))));
+		if (Number.isInteger(mcs) && mcs >= 0 && Number.isInteger(nss) && nss > 0 && width > 0)
+			lines.push(E('small', {}, t('MCS ' + mcs + ' · ' + nss + 'SS · ' + width + ' MHz')));
+	}
+	return lines;
+}
+
 function traffic(aps, key) {
 	return aps.length && aps.every(a => Number.isFinite(a[key]))
 		? bytes(aps.reduce((total, ap) => total + ap[key], 0)) : unknown;
@@ -816,13 +838,17 @@ function clientBody(group, links, columns, reload) {
 		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : [])
 	])]);
 	const v4 = group.map(c => c.ip).filter(Boolean);
+	const hints = new Set(group.map(c => c.ip_hint).filter(Boolean));
+	const cached = !v4.length && hints.size === 1;
 	const addresses = [...new Set(v4.length ? v4 : group.flatMap(c => c.ipv6 || []))];
 	const shared = links.length > 1 ? { rowspan: links.length } : {};
 	const deviceCells = [
 		E('th', { scope: links.length > 1 ? 'rowgroup' : 'row', ...shared }, [identity]),
 		E('td', { 'data-label': columns[1], ...shared }, modelCell(client, group, reload)),
-		E('td', { 'data-label': columns[2], ...shared }, addresses.length ?
-			addresses.map(ip => E('div', { dir: 'ltr' }, t(ip))) : t(unknown))
+		E('td', { 'data-label': columns[2], ...shared }, (cached || addresses.length) ? [
+			...(cached ? [E('div', { dir: 'ltr' }, t([...hints][0])), E('small', {}, t(_('Neighbor cache')))] : []),
+			...addresses.map(ip => E('div', { dir: 'ltr' }, t(ip)))
+		] : t(unknown))
 	];
 	return E('tbody', {}, links.map((c, i) => E('tr', { 'data-band': c.band }, [
 		...(i === 0 ? deviceCells : []),
@@ -831,7 +857,7 @@ function clientBody(group, links, columns, reload) {
 			E('small', { dir: 'ltr' }, t([c.ifname, c.mld_mac && c.mac !== c.mld_mac ? c.mac : null].filter(Boolean).join(' · ')))
 		]),
 		E('td', { 'data-label': columns[4] }, [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]),
-		E('td', { 'data-label': columns[5] }, [t('RX ' + phyRate(c.rx_rate)), E('small', {}, t('TX ' + phyRate(c.tx_rate)))]),
+		E('td', { 'data-label': columns[5] }, linkRates(c)),
 		E('td', { 'data-label': columns[6] }, [E('span', { 'class': 'uf-received' }, t('RX ' + bytes(c.rx))),
 			E('small', { 'class': 'uf-sent' }, t('TX ' + bytes(c.tx))),
 			E('small', {}, t(_('Downlink retries') + ' ' + retryCount(c.tx_retries)))])
