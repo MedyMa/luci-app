@@ -53,6 +53,12 @@ def station_mode(row):
             return generation
 
 
+def sampled_widths(station):
+    # These fields describe the observed link in one direction, not its owner or the AP.
+    return {k: station[k] for k in ("rx_width_mhz", "rx_width_layout", "tx_width_mhz", "tx_width_layout")
+            if station.get(k) is not None}
+
+
 def can_bracket_new(aps, new_ports, current):
     # Role 0 is an associated physical link of unknown ownership, not a
     # verified client. Only exact discovery/census membership justifies the
@@ -225,7 +231,8 @@ def status(radio_details=False, client_details=False):
         live = snap["radios"][band]
         row = dict(band=band, up=radio.get("up"), ifname=live.get("ifname"), channel=radio.get("channel"),
                    configured=live.get("applied_htmode"), configured_width=configured_widths.get(band),
-                   width=radio.get("bw"), clients=radio.get("num_sta"), aps=[])
+                   width=radio.get("bw"), width_layout=getattr(data, "radio_width_layouts", {}).get(band),
+                   clients=radio.get("num_sta"), aps=[])
         if live.get("incomplete_associations"):
             row["incomplete_associations"] = True
         for ap in data["vap_table"]:
@@ -258,7 +265,7 @@ def status(radio_details=False, client_details=False):
                 for link, sta in live_stations.items():
                     out["clients"].append(dict(raw_link=True, mac=link, band=band, ssid=ap["essid"],
                         ifname=ap["name"], rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"),
-                        signal=sta.get("signal")))
+                        signal=sta.get("signal"), **sampled_widths(sta)))
             for reported in ap.get("sta_table", []):
                 link = raw_rows[id(reported)]
                 sta = live_stations[link]
@@ -270,7 +277,8 @@ def status(radio_details=False, client_details=False):
                     ipv6=reported.get("ipv6") or [], wifi=station_mode(sta),
                     rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
                     rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
-                    rx=reported.get("rx_bytes"), tx=reported.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
+                    rx=reported.get("rx_bytes"), tx=reported.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"],
+                    **sampled_widths(sta)))
                 if identity is None:
                     out["clients"][-1]["raw_link"] = True
                 elif identity_key != link or (ap["name"], link) in identity.mld_links:

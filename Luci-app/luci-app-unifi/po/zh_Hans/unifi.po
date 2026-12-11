@@ -65,6 +65,9 @@ msgstr "信道"
 msgid "Channel / width"
 msgstr "信道 / 带宽"
 
+msgid "%s MHz total (layout unknown)"
+msgstr "合计 %s MHz（布局未知）"
+
 msgid "Channel width"
 msgstr "信道带宽"
 

@@ -397,7 +397,7 @@ function distribution(d, active, select, current) {
 		const r = radio.get(key);
 		const aps = r?.aps || [];
 		const channel = r?.up == null ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
-		const width = r?.up && (r.width ? r.width + ' MHz' : r.configured && _('Configured %s').format(r.configured));
+		const width = r?.up && (operatingWidth(r) || (r.configured && _('Configured %s').format(r.configured)));
 		const share = count ? r.links / count : 0;
 		if (share > 0) {
 			const start = used;
@@ -500,7 +500,7 @@ function radiosPanel(d) {
 			chip(r.up == null ? _('Unavailable') : r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
 		E('dl', { 'class': 'uf-radio-facts' }, [
 			metric(_('Channel'), r.channel), metric(_('Configured mode'), r.configured),
-			metric(r.up && r.width ? _('Operating width') : _('Channel width'), radioWidth(r))
+			metric(r.up && operatingWidth(r) ? _('Operating width') : _('Channel width'), radioWidth(r))
 		]),
 		r.aps.length ? E('ul', { 'class': 'uf-aps', 'aria-label': _('Controller WLAN') }, r.aps.map(ap =>
 			E('li', { 'class': 'uf-ap' }, [
@@ -528,11 +528,20 @@ function radiosPanel(d) {
 	return groups;
 }
 
+function operatingWidth(r) {
+	// The inform reports total MHz; 160 alone does not distinguish contiguous 160 from 80+80.
+	if (r.width === 160) {
+		if (r.width_layout === '80+80') return '80+80 MHz';
+		if (r.width_layout === '160') return '160 MHz';
+		return _('%s MHz total (layout unknown)').format(160);
+	}
+	return [5, 10, 20, 40, 80, 320].includes(r.width) ? r.width + ' MHz' : null;
+}
+
 function radioWidth(r) {
 	if (r.up == null) return unknown;
 	if (!r.up) return _('Radio down');
-	if (r.width) return r.width + ' MHz';
-	return r.configured_width ? _('%s MHz (configured)').format(r.configured_width) : unknown;
+	return operatingWidth(r) || (r.configured && _('Configured %s').format(r.configured)) || unknown;
 }
 
 function settingsTitle(title, device) {
