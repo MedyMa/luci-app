@@ -97,6 +97,12 @@ const macMiniModels = new Map([
 ]);
 
 const clientShapes = [
+	// A product family may include several form factors. Resolve known models first.
+	['tablet', /\b(?:(?:yoga|legion)[ -]?tab|magic[ -]?pad)(?:[ -]?\d{1,2})?\b/i],
+	['watch', /\bmagic[ -]?watch(?:[ -]?\d{1,2})?\b/i],
+	['desktop', /\b(?:yoga[ -]?aio(?:[ -]?\d{1,2}i?)?|matestation)\b/i],
+	['endpoint', /\bmateview\b/i],
+	['phone', /\bhonor[ -]?magic[ -]?(?:v[ -]?)?\d{1,2}\b/i],
 	['watch', /\b(?:apple[ -]?watch|galaxy[ -]?watch|huawei[ -]?watch|honor[ -]?watch|(?:mi|redmi|xiaomi)[ -]?(?:watch|band)|fitbit|garmin[ -]?(?:venu|forerunner|fenix)|watch[ -]?gt\d*)\b|手表|手环/i],
 	['tablet', /\b(?:ipad(?:[ -]?(?:air|mini|pro))?(?:[ -]?\d{1,2})?|tablet|galaxy[ -]?tab|(?:huawei[ -]?)?matepad|(?:honor|xiaomi|redmi|lenovo|mi)[ -]?pad|xiaoxin[ -]?pad|(?:thinkpad[ -]?)?x12[ -]?detachable)\b|平板|小新[ -]?pad/i],
 	['laptop', /\b(?:macbook(?:[ -]?(?:air|pro))?|thinkpad|thinkbook|ideapad|yoga|legion[ -]?(?:5|7|pro|slim)|matebook|magicbook|redmi[ -]?book|mi[ -]?notebook|xiaomi[ -]?book|laptop|notebook)\b|笔记本|拯救者|小新[ -]?(?:pro|air)/i],
