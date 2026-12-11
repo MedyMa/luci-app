@@ -1345,6 +1345,7 @@ return view.extend({
 	render() {
 		const styles = loadStylesheet();
 		let band = null, tab = 'clients', latest = null, stale = false, inFlight = null;
+		let latestMode = null, detailQueued = false;
 		const summary = summaryCard(reload, () => showSettings(latest, reload));
 		const root = div('uf-page', [summary.node]);
 		const visuals = div('uf-visuals');
@@ -1353,13 +1354,18 @@ return view.extend({
 			if (tab === key) return;
 			tab = key;
 			keepReadingPosition(detail, visuals, () => detail.update(latest, tab, band), true);
-			if (key === 'radios' || (key === 'clients' && latest.clients.some(c => c.tx_retries === undefined))) reload(true);
 			if (key === 'device') reload();
+			else refreshDetails();
 		}
 		function choose(key) {
 			band = band === key ? null : key;
 			tab = 'clients';
 			keepReadingPosition(detail, visuals, draw);
+			refreshDetails();
+		}
+		function refreshDetails() {
+			if (inFlight) detailQueued = true;
+			else if (latestMode !== tab) reload();
 		}
 		function draw() {
 			summary.update(latest);
@@ -1392,8 +1398,17 @@ return view.extend({
 			if (inFlight) return fresh === true ? inFlight.then(() => reload(true)) : inFlight;
 			loadStylesheet();
 			if (!latest) summary.loading();
-			inFlight = getStatus(tab === 'radios', tab === 'clients').catch(() => ({})).then(accept)
-				.finally(() => { inFlight = null; });
+			const requested = tab;
+			inFlight = getStatus(requested === 'radios', requested === 'clients').catch(() => ({})).then(data => {
+				if (tab !== 'device' && tab !== requested) return;
+				latestMode = data?.settings && !data.error ? requested : null;
+				accept(data);
+			}).finally(() => {
+				inFlight = null;
+				const follow = detailQueued && tab !== 'device' && tab !== requested;
+				detailQueued = false;
+				if (follow) reload();
+			});
 			return inFlight;
 		}
 		reload();
