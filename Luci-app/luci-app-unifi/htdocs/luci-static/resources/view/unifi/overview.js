@@ -98,11 +98,11 @@ const macMiniModels = new Map([
 
 const clientShapes = [
 	['watch', /\b(?:apple[ -]?watch|galaxy[ -]?watch|huawei[ -]?watch|honor[ -]?watch|(?:mi|redmi|xiaomi)[ -]?(?:watch|band)|fitbit|garmin[ -]?(?:venu|forerunner|fenix)|watch[ -]?gt\d*)\b|手表|手环/i],
-	['tablet', /\b(?:ipad|tablet|galaxy[ -]?tab|(?:huawei[ -]?)?matepad|(?:honor|xiaomi|redmi|lenovo|mi)[ -]?pad|xiaoxin[ -]?pad|(?:thinkpad[ -]?)?x12[ -]?detachable)\b|平板|小新[ -]?pad/i],
-	['laptop', /\b(?:macbook|thinkpad|thinkbook|ideapad|yoga|legion[ -]?(?:5|7|pro|slim)|matebook|magicbook|redmi[ -]?book|mi[ -]?notebook|xiaomi[ -]?book|laptop|notebook)\b|笔记本|拯救者|小新[ -]?(?:pro|air)/i],
+	['tablet', /\b(?:ipad(?:[ -]?(?:air|mini|pro))?(?:[ -]?\d{1,2})?|tablet|galaxy[ -]?tab|(?:huawei[ -]?)?matepad|(?:honor|xiaomi|redmi|lenovo|mi)[ -]?pad|xiaoxin[ -]?pad|(?:thinkpad[ -]?)?x12[ -]?detachable)\b|平板|小新[ -]?pad/i],
+	['laptop', /\b(?:macbook(?:[ -]?(?:air|pro))?|thinkpad|thinkbook|ideapad|yoga|legion[ -]?(?:5|7|pro|slim)|matebook|magicbook|redmi[ -]?book|mi[ -]?notebook|xiaomi[ -]?book|laptop|notebook)\b|笔记本|拯救者|小新[ -]?(?:pro|air)/i],
 	['speaker', /\b(?:homepod|audioaccessory|speaker|sonos|sound[ -]?box)\b|音箱/i],
 	['television', /\b(?:apple[ -]?tv|smart[ -]?tv|chromecast|(?:xiaomi|redmi|mi|huawei|honor)[ -]?(?:tv|vision))\b|电视|智慧屏/i],
-	['phone', /\b(?:iphone|smartphone|pixel[ -]?\d{1,2}(?:a|pro|fold|\b)|(?:(?:galaxy|samsung)[ -]?)?z[ -]?(?:flip|fold)(?:[ -]?\d{1,2})?|(?:galaxy|samsung)[ -]?(?:flip|fold|[sa][ -]?\d{1,2}|note[ -]?\d{1,2})|sm[ -]?[fsan]\d{3,4}[a-z0-9]*|(?:huawei[ -]?)?(?:mate[ -]?(?:x[ -]?)?\d{1,2}|p(?:ura)?[ -]?\d{1,2}|nova[ -]?\d{1,2})|(?:xiaomi|mi|redmi|poco|honor)[ -]?(?:note[ -]?\d{1,2}|[kxmfc][ -]?\d{1,2}|\d{1,2})(?:[ -]?(?:pro|ultra|lite|plus|t|s))?|redmi[ -]?(?:turbo|note)[ -]?\d{1,2}|(?:xiaomi|mi)[ -]?mix(?:[ -]?(?:fold|flip|\d{1,2}))?|oneplus[ -]?\d{1,2})\b|手机|华为[ -]?(?:mate|pura|nova|畅享)|荣耀[ -]?(?:magic|数字|畅玩)|小米[ -]?\d|红米[ -]?(?:note|k|turbo)/i],
+	['phone', /\b(?:iphone(?:[ -]?\d{1,2}(?:[ -]?(?:pro(?:[ -]?max)?|mini|max|plus|e))?)?|smartphone|pixel[ -]?\d{1,2}(?:a|pro|fold|\b)|(?:(?:galaxy|samsung)[ -]?)?z[ -]?(?:flip|fold)(?:[ -]?\d{1,2})?|(?:galaxy|samsung)[ -]?(?:flip|fold|[sa][ -]?\d{1,2}|note[ -]?\d{1,2})|sm[ -]?[fsan]\d{3,4}[a-z0-9]*|(?:huawei[ -]?)?(?:mate[ -]?(?:x[ -]?)?\d{1,2}|pura[ -]?\d{1,2}|nova[ -]?\d{1,2})|huawei[ -]?p[ -]?\d{1,2}|(?:xiaomi|mi|redmi|poco|honor)[ -]?(?:note[ -]?\d{1,2}|[kxmfc][ -]?\d{1,2}|\d{1,2})(?:[ -]?(?:pro|ultra|lite|plus|t|s))?|redmi[ -]?(?:turbo|note)[ -]?\d{1,2}|(?:xiaomi|mi)[ -]?mix(?:[ -]?(?:fold|flip|\d{1,2}))?|oneplus[ -]?\d{1,2})\b|手机|华为[ -]?(?:mate|pura|p[ -]?\d{1,2}\b|nova|畅享)|荣耀[ -]?(?:magic|数字|畅玩)|小米[ -]?\d|红米[ -]?(?:note|k|turbo)/i],
 	['desktop', /\b(?:imac|mac[ -]?(?:mini|studio|pro)|desktop|workstation|thinkcentre|thinkstation|ideacentre|optiplex)\b|台式|工作站/i]
 ];
 
@@ -191,15 +191,38 @@ function icon(name) {
 	return svg;
 }
 
+// DNS-SD can return an Apple hardware identifier rather than a product name.
+// A generic Mac identifier only establishes a form factor when the exact model is known.
+const appleIdentifierKinds = new Map([
+	['iphone', 'phone'], ['ipad', 'tablet'], ['watch', 'watch'],
+	['appletv', 'television'], ['applewatch', 'watch'],
+	['macbook', 'laptop'], ['macbookair', 'laptop'], ['macbookpro', 'laptop'],
+	['imac', 'desktop'], ['imacpro', 'desktop'], ['macmini', 'desktop'],
+	['macpro', 'desktop'], ['macstudio', 'desktop'],
+	['audioaccessory', 'speaker'], ['homepod', 'speaker']
+]);
+
+function clientKind(value, hostname = false) {
+	if (typeof value !== 'string') return;
+	const hint = value.trim();
+	// Ignore DNS suffixes but keep display text such as "Mac.lan (Mac mini)".
+	const subject = hostname ? hint.replace(/\.[^\s()]*/g, '') : hint;
+	const id = /^([a-z]+)(\d{1,3},\d{1,3})$/i.exec(subject);
+	if (id) {
+		const family = id[1].toLowerCase();
+		if (family === 'mac' && macMiniModels.has('Mac' + id[2])) return 'desktop';
+		return appleIdentifierKinds.get(family);
+	}
+	if (hostname) {
+		const personal = /^[a-z0-9_-]*?(iphone|ipad)\d{0,2}$/i.exec(subject);
+		if (personal) return personal[1].toLowerCase() === 'iphone' ? 'phone' : 'tablet';
+	}
+	return clientShapes.find(([, pattern]) => pattern.test(subject))?.[0];
+}
+
 function clientMark(client) {
 	// The reported model takes precedence over the local hostname. This is a display hint only.
-	let shape;
-	const product = client.model_source === 'mdns' && macMiniModels.get(client.model);
-	for (const hint of [product || client.model, client.name]) {
-		shape = hint && clientShapes.find(([, pattern]) => pattern.test(hint));
-		if (shape) break;
-	}
-	const kind = shape ? shape[0] : 'endpoint';
+	const kind = clientKind(client.model) || clientKind(client.name, true) || 'endpoint';
 	return E('span', { 'class': 'uf-client-mark', 'data-kind': kind }, [icon(kind)]);
 }
 
