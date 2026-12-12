@@ -10,7 +10,7 @@ const recoverAdoption = rpc.declare({ object: 'luci.unifi', method: 'recover_ado
 const getDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_info', expect: { '': {} } });
 const applyDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_apply', nobatch: true, params: ['change'], expect: { '': {} } });
 const directProgress = rpc.declare({ object: 'luci.unifi', method: 'direct_progress', params: ['request'], expect: { '': {} } });
-const setModel = rpc.declare({ object: 'luci.unifi', method: 'set_model', nobatch: true, params: ['mac', 'previous', 'model'], expect: { '': {} } });
+const setModel = rpc.declare({ object: 'luci.unifi', method: 'set_model', nobatch: true, params: ['mac', 'previous', 'model', 'revision'], expect: { '': {} } });
 const bands = { ng: '2.4 GHz', na: '5 GHz', '6e': '6 GHz' };
 const unknown = '—';
 
@@ -751,29 +751,17 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 }
 
 function editModel(links, reload) {
-	let client = links.find(c => c.manual_model) || links[0];
+	const client = links[0];
+	const owner = client.mld_mac || client.mac;
 	const input = E('input', { type: 'text', maxlength: 96 });
+	input.value = client.manual_model || '';
+	input.placeholder = client.model || '';
 	const err = E('p', { 'class': 'uf-error', role: 'alert' });
-	const fields = [];
-	function selectLink(link) {
-		client = link;
-		input.value = link.manual_model || '';
-		input.placeholder = link.model || '';
-		err.textContent = '';
-	}
-	selectLink(client);
-	if (links.length > 1) {
-		const select = E('select', {}, links.map(link => E('option', { value: link.mac },
-			t([bands[link.band], link.ifname, link.mac].join(' · ')))));
-		select.value = client.mac;
-		select.addEventListener('change', () => selectLink(links[select.selectedIndex]));
-		fields.push(E('label', { 'class': 'uf-field' }, [E('span', {}, t(_('Radio link'))), select]));
-	}
-	const form = E('fieldset', { 'class': 'uf-settings' }, [...fields,
-		E('label', { 'class': 'uf-field' }, [E('span', {}, t(links.length > 1 ? _('Device model') : client.mac)), input,
+	const form = E('fieldset', { 'class': 'uf-settings' }, [
+		E('label', { 'class': 'uf-field' }, [E('span', { dir: 'ltr' }, t(client.mld_mac ? 'MLD ' + owner : owner)), input,
 			E('small', {}, t(_('Enter the model of this device, or leave empty to use discovery.')))]), err]);
 	showSaveDialog(_('Client model'), false, form, err, async send => {
-		const res = await send(() => setModel(client.mac, client.manual_model || '', input.value.trim()));
+		const res = await send(() => setModel(owner, client.manual_model || '', input.value.trim(), client.model_revision));
 		if (!res.saved) throw new Error(res.error === 'model' ? _('Enter a printable model name of up to 96 bytes.') :
 			_('Client or settings changed. Close and refresh before retrying.'));
 		return true;
@@ -785,7 +773,8 @@ function modelCell(client, links, reload) {
 	const product = discovered && macMiniModels.get(client.model);
 	const name = client.conflicting ? _('Conflicting models') : product || client.model || _('Not identified');
 	let primary = t(name);
-	if (L.hasViewPermission() !== false) {
+	if (L.hasViewPermission() !== false && links[0].model_revision &&
+	    links.every(c => c.model_revision === links[0].model_revision)) {
 		primary = btn(name, 'uf-link', () => editModel(links, reload));
 		primary.title = _('Edit device model');
 	}
@@ -828,7 +817,7 @@ function clientBody(group, links, columns, reload) {
 	const models = new Set(group.flatMap(c => [c.model, c.manual_model]).filter(Boolean));
 	const model = models.size === 1 ? group.find(c => c.model) : null;
 	const client = { name: names.size === 1 ? [...names][0] : null, model: model?.model,
-		model_source: model?.model_source, conflicting: models.size > 1 };
+		model_source: model?.model_source, conflicting: models.size > 1 || group.some(c => c.model_conflict) };
 	const owner = first.mld_mac || first.mac;
 	const label = client.name || (first.mld_mac ? _('MLO client') : owner);
 	const identity = div('uf-client', [clientMark(client), div('', [

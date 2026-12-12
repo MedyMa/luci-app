@@ -32,7 +32,7 @@ from wlan import valid_wlan_id
 
 METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
            "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
-           "set_model": {"mac": "", "previous": "", "model": ""}, "recover_adoption": {"url": "", "mac": ""}}
+           "set_model": {"mac": "", "previous": "", "model": "", "revision": ""}, "recover_adoption": {"url": "", "mac": ""}}
 FLAGS = ("enabled", "wired_host", "auto_provision")
 OPTIONS = ("inform_url", "management_network", "provision_network", "firmware_version", "wlan_id")
 INIT = "/etc/init.d/be14-ucg"
@@ -91,7 +91,7 @@ def can_bracket_new(aps, new_ports, current):
     return False
 
 
-def status(radio_details=False, client_details=False):
+def status(radio_details=False, client_details=False, *, model_edits=None):
     cfg = settings()
     board = ubus("system", "board")
     svc = ubus("service", "list", {"name": "be14-ucg"}).get("be14-ucg", {})
@@ -222,10 +222,12 @@ def status(radio_details=False, client_details=False):
     raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
     if identity is not None:
         # Hold references to RAW link rows: finish() may canonicalize station MACs
-        # or remove a whole uncertain VAP. Never use a canonical MAC for model edits.
+        # or remove a whole uncertain VAP. Keep radio metrics indexed by link.
         networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
         identity.track_vap_links = True
         identity.finish(data, before, networks)
+        if model_edits is not None:
+            model_edits.update(getattr(identity, "model_edits", {}))
         if pending:
             confirmed = {(v["name"], raw_rows[id(s)]) for v in data["vap_table"] for s in v.get("sta_table", ())}
             confirm_mlo_samples(pending, confirmed)
@@ -284,9 +286,11 @@ def status(radio_details=False, client_details=False):
                 link = raw_rows[id(reported)]
                 sta = live_stations[link]
                 identity_key = reported["mac"]
+                edit = getattr(identity, "model_edits", {}).get(identity_key)
                 out["clients"].append(dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
                     model_source=reported.get("model_source"),
-                    manual_model=sta.get("device_name") if sta.get("model_source") == "manual" else "",
+                    model_revision=edit[1] if edit else None, manual_model=edit[2] if edit else "",
+                    model_conflict=bool(edit and edit[3]),
                     ip=reported.get("ip"), ip_hint=reported.get("ip_hint"), uplink_ip=reported.get("uplink_ip"),
                     ipv6=reported.get("ipv6") or [], wifi=station_mode(sta),
                     rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
@@ -312,15 +316,23 @@ def station_hints():
     # The LuCI overview and the UniFi tab resolve an MLD in the same live
     # association window. Link MACs and historical DHCP hints are not owners.
     hints = {}
-    for sta in status().get("clients", ()):
+    clients = status().get("clients", ())
+    observed = {}
+    for sta in clients:
+        if sta.get("mld_mac") and not sta.get("raw_link"):
+            values = observed.setdefault((sta["mld_mac"], sta.get("ssid")), set())
+            values.update(v for v in (sta.get("ip"), sta.get("ip_hint"), sta.get("uplink_ip")) if v)
+    for sta in clients:
         owner = sta.get("mld_mac")
         if not owner or sta.get("raw_link"):
             continue
-        hint = {"source_mac": owner.upper()}
+        hint = {"source_mac": owner.upper(), "ifname": sta.get("ifname"), "ssid": sta.get("ssid")}
         if sta.get("model"):
             hint["name"] = sta["model"]
         if sta.get("ip"):
             hint["ipaddrs"] = [sta["ip"]]
+        elif len(values := observed[owner, sta.get("ssid")]) == 1:
+            hint["ip_hint"] = next(iter(values))
         if sta.get("ipv6"):
             hint["ip6addrs"] = sta["ipv6"]
         hints[sta["mac"].upper()] = hint
@@ -475,20 +487,26 @@ def set_model(args):
             or int(mac[:2], 16) & 1 or len(value.encode()) > 96 or
             any(not c.isprintable() or c in "<>" for c in value)):
         return {"error": "model"}
-    name = "be14_ucg.client_" + mac.replace(":", "")
     with locked(blocking=False), tempfile.TemporaryDirectory(prefix="unifi-model-") as delta:
         if run(["/sbin/uci", "-q", "changes", "be14_ucg"]).strip():
             return {"error": "conflict"}
-        rows = (s for ap in local("overview")["aps"] for s in ap.get("sta_table", []))
-        station = next((s for s in rows if s["mac"] == mac), None)
-        if not station:
+        edits = {}
+        status(model_edits=edits)
+        if mac not in edits:
             return {"error": "disconnected"}
-        previous = station["device_name"] if station.get("model_source") == "manual" else ""
-        if previous != args["previous"] and previous != value:
+        section, revision, previous, _ = edits[mac]
+        if revision != args.get("revision") or previous != args["previous"]:
             return {"error": "conflict"}
-        if previous != value:
+        name = "be14_ucg." + section
+        mlo = section.startswith("mld_")
+        if mlo or previous != value:
             cmd = ["/sbin/uci", "-t", delta]
-            if value:
+            if mlo:
+                run(cmd + ["set", name + "=mld"])
+                run(cmd + ["set", name + ".discover=" + ("0" if value else "1")])
+                if value:
+                    run(cmd + ["set", name + ".model=" + value])
+            elif value:
                 run(cmd + ["set", name + "=client"])
                 run(cmd + ["set", name + ".model=" + value])
             else:
