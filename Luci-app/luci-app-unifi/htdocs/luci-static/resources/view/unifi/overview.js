@@ -838,15 +838,17 @@ function clientBody(group, links, columns, reload) {
 		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : [])
 	])]);
 	const v4 = group.map(c => c.ip).filter(Boolean);
-	const hints = new Set(group.map(c => c.ip_hint).filter(Boolean));
-	const cached = !v4.length && hints.size === 1;
+	const observed = group.map(c => c.uplink_ip).filter(Boolean);
+	const hints = new Set([...observed, ...group.map(c => c.ip_hint).filter(Boolean)]);
+	const showHint = !v4.length && hints.size === 1;
 	const addresses = [...new Set(v4.length ? v4 : group.flatMap(c => c.ipv6 || []))];
 	const shared = links.length > 1 ? { rowspan: links.length } : {};
 	const deviceCells = [
 		E('th', { scope: links.length > 1 ? 'rowgroup' : 'row', ...shared }, [identity]),
 		E('td', { 'data-label': columns[1], ...shared }, modelCell(client, group, reload)),
-		E('td', { 'data-label': columns[2], ...shared }, (cached || addresses.length) ? [
-			...(cached ? [E('div', { dir: 'ltr' }, t([...hints][0])), E('small', {}, t(_('Neighbor cache')))] : []),
+		E('td', { 'data-label': columns[2], ...shared }, (showHint || addresses.length) ? [
+			...(showHint ? [E('div', { dir: 'ltr' }, t([...hints][0])),
+				E('small', {}, t(observed.length ? _('Recent uplink source') : _('Neighbor cache')))] : []),
 			...addresses.map(ip => E('div', { dir: 'ltr' }, t(ip)))
 		] : t(unknown))
 	];

@@ -26,6 +26,9 @@ msgstr "CCK 样本无效"
 msgid "%s · RU unknown"
 msgstr "%s · RU 未知"
 
+msgid "Recent uplink source"
+msgstr "近期上行源地址"
+
 msgid "Neighbor cache"
 msgstr "邻居缓存"
 

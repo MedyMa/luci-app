@@ -287,7 +287,7 @@ def status(radio_details=False, client_details=False):
                 out["clients"].append(dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
                     model_source=reported.get("model_source"),
                     manual_model=sta.get("device_name") if sta.get("model_source") == "manual" else "",
-                    ip=reported.get("ip"), ip_hint=reported.get("ip_hint"),
+                    ip=reported.get("ip"), ip_hint=reported.get("ip_hint"), uplink_ip=reported.get("uplink_ip"),
                     ipv6=reported.get("ipv6") or [], wifi=station_mode(sta),
                     rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
                     rx_rate=reported.get("rx_rate"), tx_rate=reported.get("tx_rate"),
