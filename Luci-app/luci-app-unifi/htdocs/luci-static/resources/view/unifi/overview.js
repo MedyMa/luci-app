@@ -82,6 +82,8 @@ function linkRates(c) {
 		if (Number.isInteger(mcs) && mcs >= 0 && Number.isInteger(nss) && nss > 0 && width > 0)
 			lines.push(E('small', {}, t('MCS ' + mcs + ' · ' + nss + 'SS · ' + width + ' MHz')));
 	}
+	if (c.mld_mac && c.rx === 0 && c.tx === 0)
+		lines.push(E('small', {}, t(_('No data bytes recorded'))));
 	return lines;
 }
 
@@ -827,8 +829,7 @@ function clientBody(group, links, columns, reload) {
 		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : [])
 	])]);
 	const v4 = group.map(c => c.ip).filter(Boolean);
-	const observed = group.map(c => c.uplink_ip).filter(Boolean);
-	const hints = new Set([...observed, ...group.map(c => c.ip_hint).filter(Boolean)]);
+	const hints = new Set(group.flatMap(c => [c.uplink_ip, c.ip_hint]).filter(Boolean));
 	const showHint = !v4.length && hints.size === 1;
 	const addresses = [...new Set(v4.length ? v4 : group.flatMap(c => c.ipv6 || []))];
 	const shared = links.length > 1 ? { rowspan: links.length } : {};
@@ -836,8 +837,7 @@ function clientBody(group, links, columns, reload) {
 		E('th', { scope: links.length > 1 ? 'rowgroup' : 'row', ...shared }, [identity]),
 		E('td', { 'data-label': columns[1], ...shared }, modelCell(client, group, reload)),
 		E('td', { 'data-label': columns[2], ...shared }, (showHint || addresses.length) ? [
-			...(showHint ? [E('div', { dir: 'ltr' }, t([...hints][0])),
-				E('small', {}, t(observed.length ? _('Recent uplink source') : _('Neighbor cache')))] : []),
+			...(showHint ? [E('div', { dir: 'ltr' }, t([...hints][0]))] : []),
 			...addresses.map(ip => E('div', { dir: 'ltr' }, t(ip)))
 		] : t(unknown))
 	];
@@ -856,7 +856,7 @@ function clientBody(group, links, columns, reload) {
 }
 
 function clientsPanel(d, band, reload) {
-	const columns = [_('Client'), _('Device model'), _('IP address (hint)'), _('Radio link'),
+	const columns = [_('Client'), _('Device model'), _('IP address'), _('Radio link'),
 		_('Observed PHY / signal'), _('AP PHY rate'), _('AP traffic / retries')];
 	const bodies = [];
 	for (const group of clientGroups(d.clients)) {

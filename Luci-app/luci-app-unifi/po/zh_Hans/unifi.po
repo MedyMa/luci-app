@@ -26,11 +26,8 @@ msgstr "CCK 样本无效"
 msgid "%s · RU unknown"
 msgstr "%s · RU 未知"
 
-msgid "Recent uplink source"
-msgstr "近期上行源地址"
-
-msgid "Neighbor cache"
-msgstr "邻居缓存"
+msgid "No data bytes recorded"
+msgstr "尚未记录到数据流量"
 
 msgid "Access point management"
 msgstr "接入点管理"
@@ -685,9 +682,6 @@ msgstr "MLO 已回滚。请在 UniFi Network 更新该 Wi-Fi 的配置后重试�
 
 msgid "MAC filter could not be verified on %s. Update the Wi-Fi settings in UniFi Network to retry."
 msgstr "%s 的 MAC 过滤未能验证，请在 UniFi Network 更新 Wi-Fi 配置后重试。"
-
-msgid "IP address (hint)"
-msgstr "IP 地址（提示）"
 
 msgid "Some associations could not be verified."
 msgstr "部分关联终端暂时无法核实。"

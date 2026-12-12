@@ -18,7 +18,7 @@ from direct_wifi import network_interfaces, provision_uplinks, ubus
 from luci_retries import confirm_mlo_samples, station_retries
 from radio_stats import retry_associations
 from telemetry import wireless_report
-from luci_identity_endpoints import load_ports, save_ports
+from luci_identity_endpoints import load_ports, load_sources, save_ports, save_sources
 try:
     import mlo_identity
     StrictIdentity = getattr(mlo_identity, "InformIdentity", None)
@@ -225,7 +225,11 @@ def status(radio_details=False, client_details=False, *, model_edits=None):
         # or remove a whole uncertain VAP. Keep radio metrics indexed by link.
         networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
         identity.track_vap_links = True
+        if hasattr(identity, "display_sources"):
+            identity.display_sources = load_sources()
         identity.finish(data, before, networks)
+        if getattr(identity, "display_sources", None) is not None:
+            save_sources(identity.display_sources)
         if model_edits is not None:
             model_edits.update(getattr(identity, "model_edits", {}))
         if pending:
