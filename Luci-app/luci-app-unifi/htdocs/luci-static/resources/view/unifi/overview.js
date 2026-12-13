@@ -887,7 +887,7 @@ function clientBody(group, links, columns, reload) {
 	const v4 = group.map(c => c.ip).filter(Boolean);
 	const hints = new Set(group.flatMap(c => [c.uplink_ip, c.ip_hint]).filter(Boolean));
 	const showHint = !v4.length && hints.size === 1;
-	const addresses = [...new Set([...v4, ...group.flatMap(c => c.ipv6 || [])])];
+	const addresses = [...new Set(v4.length ? v4 : group.flatMap(c => c.ipv6 || []))];
 	const shared = links.length > 1 ? { rowspan: links.length } : {};
 	const deviceCells = [
 		E('th', { scope: links.length > 1 ? 'rowgroup' : 'row', ...shared }, [identity]),

@@ -92,7 +92,7 @@ def can_bracket_new(aps, new_ports, current):
     return False
 
 
-def status(radio_details=False, client_details=False, *, model_edits=None):
+def status(radio_details=False, client_details=False, *, model_edits=None, station_view=False):
     cfg = settings()
     board = ubus("system", "board")
     svc = ubus("service", "list", {"name": "be14-ucg"}).get("be14-ucg", {})
@@ -122,6 +122,7 @@ def status(radio_details=False, client_details=False, *, model_edits=None):
     supported = StrictIdentity is not None and getattr(mlo_identity, "runtime_abi", lambda: None)() == 2
     identity = StrictIdentity() if supported else None
     if identity is not None:
+        identity.station_view = station_view
         identity.ports = load_ports()
         before = identity.before()
     retry_after = time.monotonic()
@@ -326,7 +327,7 @@ def station_hints():
     # cannot identify an MLD, and a raw census is not proof of ownership.
     groups = {}
     seen, ambiguous = set(), set()
-    for sta in status().get("clients", ()):
+    for sta in status(station_view=True).get("clients", ()):
         link = sta["mac"].upper()
         if link in seen:
             ambiguous.add(link)
