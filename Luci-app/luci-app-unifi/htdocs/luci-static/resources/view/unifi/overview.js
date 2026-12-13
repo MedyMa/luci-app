@@ -848,9 +848,21 @@ function signalReading(c) {
 		[bars, t(label)]);
 }
 
-function sampledPhy(rx, tx) {
-	const mode = n => Number.isInteger(n) && n >= 4 && n <= 7 ? 'Wi-Fi ' + n : null;
-	const r = mode(rx), t = mode(tx);
+function sampledPhy(c) {
+	const mode = dir => {
+		const n = c[dir + '_wifi'];
+		if (Number.isInteger(n) && n >= 4 && n <= 7) return 'Wi-Fi ' + n;
+		// Legacy frames have no HT/VHT/HE/EHT flag. Match only iwinfo's
+		// 20 MHz legacy table for this direction of a verified MLO link.
+		if (!c.mld_mac || n != null || c[dir + '_rate_issue'] || c[dir + '_width_mhz'] !== 20)
+			return null;
+		const kbps = c[dir + '_rate'];
+		if ([6000, 9000, 12000, 18000, 24000, 36000, 48000, 54000].includes(kbps))
+			return 'OFDM';
+		if (c.band === 'ng' && [2000, 5500, 11000].includes(kbps)) return 'CCK';
+		return null;
+	};
+	const r = mode('rx'), t = mode('tx');
 	if (!r && !t) return unknown;
 	if (r && r === t) return r;
 	return 'RX ' + (r || unknown) + ' / TX ' + (t || unknown);
@@ -903,7 +915,7 @@ function clientBody(group, links, columns, reload) {
 			E('span', { 'class': 'uf-link-band' }, [E('i', { 'aria-hidden': 'true' }), t(bands[c.band])]),
 			E('small', { dir: 'ltr' }, t([c.ifname, c.mld_mac && c.mac !== c.mld_mac ? c.mac : null].filter(Boolean).join(' · ')))
 		]),
-		E('td', { 'data-label': columns[4] }, [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c)]),
+		E('td', { 'data-label': columns[4] }, [t(sampledPhy(c)), signalReading(c)]),
 		E('td', { 'data-label': columns[5] }, linkRates(c)),
 		E('td', { 'data-label': columns[6] }, [E('span', { 'class': 'uf-received' }, t('RX ' + bytes(c.rx))),
 			E('small', { 'class': 'uf-sent' }, t('TX ' + bytes(c.tx))),
