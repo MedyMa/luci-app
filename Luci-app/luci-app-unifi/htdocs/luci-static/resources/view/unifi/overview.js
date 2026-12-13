@@ -785,11 +785,57 @@ function modelCell(client, links, reload) {
 	return source ? [primary, E('small', {}, t(source))] : [primary];
 }
 
-function signalReading(dbm) {
-	if (!Number.isFinite(dbm)) return E('small', {}, t(unknown));
+const signalLifetime = 30000;
+
+function validSignal(dbm) {
+	return Number.isInteger(dbm) && dbm < 0 && dbm > -127;
+}
+
+// Keep only the immediately preceding verified associations in this view.
+// model_revision covers the driver cookie, association generation, BSSID,
+// network and MLO membership. Never extend the deadline on a missing poll.
+function signalHistory(expire) {
+	let samples = new Map(), timer;
+	return function(clients) {
+		const next = new Map(), now = Date.now();
+		const deadlines = new Set();
+		const rows = clients.map(c => {
+			if (c.raw_link || !c.model_revision || !c.mac || !c.ifname || !c.band || !c.ssid) return c;
+			const key = JSON.stringify([c.model_revision, c.mld_mac, c.mac, c.ifname, c.band, c.ssid]);
+			if (validSignal(c.signal)) {
+				next.set(key, { dbm: c.signal, until: now + signalLifetime });
+				return c;
+			}
+			const last = samples.get(key);
+			if (!last || last.until <= now || last.until > now + signalLifetime) return c;
+			next.set(key, last);
+			deadlines.add(last.until);
+			return { ...c, lastSignal: last };
+		});
+		samples = next;
+		clearTimeout(timer);
+		// Several links can lose their samples on different polls.
+		const pending = [...deadlines].sort((a, b) => a - b);
+		function schedule() {
+			if (pending.length) timer = setTimeout(() => {
+				expire();
+				schedule();
+			}, pending.shift() - Date.now());
+		}
+		schedule();
+		return rows;
+	};
+}
+
+function signalReading(c) {
+	if (!validSignal(c.signal)) {
+		const last = c.lastSignal;
+		return E('small', { 'class': 'uf-signal' }, t(last && last.until > Date.now()
+			? _('Last: %d dBm').format(last.dbm) : _('No sample')));
+	}
 	const bars = E('span', { 'class': 'uf-signal-bars', 'aria-hidden': 'true' },
-		[-Infinity, -75, -67, -55].map(min => E('i', { 'class': dbm >= min ? 'on' : '' })));
-	return E('small', { 'class': 'uf-signal' }, [bars, t(dbm + ' dBm')]);
+		[-Infinity, -75, -67, -55].map(min => E('i', { 'class': c.signal >= min ? 'on' : '' })));
+	return E('small', { 'class': 'uf-signal' }, [bars, t(c.signal + ' dBm')]);
 }
 
 function sampledPhy(rx, tx) {
@@ -847,7 +893,7 @@ function clientBody(group, links, columns, reload) {
 			E('span', { 'class': 'uf-link-band' }, [E('i', { 'aria-hidden': 'true' }), t(bands[c.band])]),
 			E('small', { dir: 'ltr' }, t([c.ifname, c.mld_mac && c.mac !== c.mld_mac ? c.mac : null].filter(Boolean).join(' · ')))
 		]),
-		E('td', { 'data-label': columns[4] }, [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c.signal)]),
+		E('td', { 'data-label': columns[4] }, [t(sampledPhy(c.rx_wifi, c.tx_wifi)), signalReading(c)]),
 		E('td', { 'data-label': columns[5] }, linkRates(c)),
 		E('td', { 'data-label': columns[6] }, [E('span', { 'class': 'uf-received' }, t('RX ' + bytes(c.rx))),
 			E('small', { 'class': 'uf-sent' }, t('TX ' + bytes(c.tx))),
@@ -1376,6 +1422,9 @@ return view.extend({
 		const root = div('uf-page', [summary.node]);
 		const visuals = div('uf-visuals');
 		const detail = detailPanel(show, () => choose(band), reload);
+		const rememberSignals = signalHistory(() => {
+			if (tab === 'clients' && root.isConnected) detail.update(latest, tab, band);
+		});
 		function show(key) {
 			if (tab === key) return;
 			tab = key;
@@ -1418,6 +1467,7 @@ return view.extend({
 				latest = data;
 				stale = false;
 			}
+			latest = { ...latest, clients: rememberSignals(latest.radio_error ? [] : latest.clients) };
 			keepReadingPosition(detail, visuals, draw);
 		}
 		function reload(fresh) {
