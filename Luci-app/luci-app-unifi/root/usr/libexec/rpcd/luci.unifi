@@ -354,12 +354,15 @@ def station_hints():
             hint["ipaddrs"] = list(addresses)
         elif not addresses and len(observed) == 1:
             hint["ip_hint"] = next(iter(observed))
+        # A neighbor may be confirmed on just one affiliated port. Only
+        # verified members of this owner and SSID share its addresses.
+        ipv6 = sorted({ip for sta in group for ip in sta.get("ipv6") or ()})
+        if ipv6:
+            hint["ip6addrs"] = ipv6
         for sta in group:
             row = dict(hint, ifname=sta["ifname"])
             if sta.get("mld_mac"):
                 row["mlo"] = True
-            if sta.get("ipv6"):
-                row["ip6addrs"] = sta["ipv6"]
             hints[sta["mac"].upper()] = row
     return hints
 
