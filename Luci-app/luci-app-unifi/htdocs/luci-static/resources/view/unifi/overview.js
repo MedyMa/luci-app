@@ -828,14 +828,24 @@ function signalHistory(expire) {
 }
 
 function signalReading(c) {
-	if (!validSignal(c.signal)) {
-		const last = c.lastSignal;
-		return E('small', { 'class': 'uf-signal' }, t(last && last.until > Date.now()
-			? _('Last: %d dBm').format(last.dbm) : _('No sample')));
+	const last = c.lastSignal;
+	let dbm = c.signal, source;
+	if (!validSignal(dbm)) {
+		if (last && last.until > Date.now()) {
+			dbm = last.dbm;
+			source = _('Last signal on this link (within 30 seconds)');
+		} else if (validSignal(c.radio_signal)) {
+			dbm = c.radio_signal;
+			source = _('Radio signal on this link');
+		} else {
+			return E('small', { 'class': 'uf-signal' }, t(unknown));
+		}
 	}
 	const bars = E('span', { 'class': 'uf-signal-bars', 'aria-hidden': 'true' },
-		[-Infinity, -75, -67, -55].map(min => E('i', { 'class': c.signal >= min ? 'on' : '' })));
-	return E('small', { 'class': 'uf-signal' }, [bars, t(c.signal + ' dBm')]);
+		[-Infinity, -75, -67, -55].map(min => E('i', { 'class': dbm >= min ? 'on' : '' })));
+	const label = dbm + ' dBm';
+	return E('small', { 'class': 'uf-signal', ...(source ? { title: source, 'aria-label': source + ' ' + label } : {}) },
+		[bars, t(label)]);
 }
 
 function sampledPhy(rx, tx) {

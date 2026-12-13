@@ -713,8 +713,8 @@ msgstr "型号有冲突"
 msgid "AP traffic / retries"
 msgstr "AP 流量 / 重发"
 
-msgid "Last: %d dBm"
-msgstr "上次 %d dBm"
+msgid "Last signal on this link (within 30 seconds)"
+msgstr "本链路 30 秒内的最近信号"
 
-msgid "No sample"
-msgstr "暂无采样"
+msgid "Radio signal on this link"
+msgstr "本链路射频信号"
