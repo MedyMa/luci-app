@@ -68,7 +68,11 @@ function linkRates(c) {
 	for (const dir of ['rx', 'tx']) {
 		const value = phyRate(c[dir + '_rate']);
 		lines.push(E(dir === 'rx' ? 'div' : 'small', {}, t(dir.toUpperCase() + ' ' + value)));
-		if (value !== unknown) continue;
+		if (value !== unknown) {
+			if (dir === 'rx' && c.rx_width_mhz === 320 && c.rx_allocation_mhz === 240)
+				lines.push(E('small', {}, t('240 MHz · 3×996 RU')));
+			continue;
+		}
 
 		const issue = c[dir + '_rate_issue'];
 		if (issue === 'invalid_cck') {
@@ -559,7 +563,7 @@ function operatingWidth(r) {
 		if (r.width_layout === '160') return '160 MHz';
 		return _('%s MHz total (layout unknown)').format(160);
 	}
-	return [5, 10, 20, 40, 80, 320].includes(r.width) ? r.width + ' MHz' : null;
+	return [5, 10, 20, 40, 80, 240, 320].includes(r.width) ? r.width + ' MHz' : null;
 }
 
 function radioWidth(r) {

@@ -70,7 +70,8 @@ def sampled_rate_issues(station):
 
 def sampled_widths(station):
     # These fields describe the observed link in one direction, not its owner or the AP.
-    return {k: station[k] for k in ("rx_width_mhz", "rx_width_layout", "tx_width_mhz", "tx_width_layout")
+    return {k: station[k] for k in ("rx_width_mhz", "rx_width_layout", "tx_width_mhz", "tx_width_layout",
+                                      "rx_allocation_mhz")
             if station.get(k) is not None}
 
 
