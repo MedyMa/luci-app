@@ -322,29 +322,45 @@ def status(radio_details=False, client_details=False, *, model_edits=None):
 
 
 def station_hints():
-    # The LuCI overview and the UniFi tab resolve an MLD in the same live
-    # association window. Link MACs and historical DHCP hints are not owners.
-    hints = {}
-    clients = status().get("clients", ())
-    observed = {}
-    for sta in clients:
-        if sta.get("mld_mac") and not sta.get("raw_link"):
-            values = observed.setdefault((sta["mld_mac"], sta.get("ssid")), set())
-            values.update(v for v in (sta.get("ip"), sta.get("ip_hint"), sta.get("uplink_ip")) if v)
-    for sta in clients:
-        owner = sta.get("mld_mac")
-        if not owner or sta.get("raw_link"):
+    # Project the same live identity as the UniFi tab. A link address alone
+    # cannot identify an MLD, and a raw census is not proof of ownership.
+    groups = {}
+    seen, ambiguous = set(), set()
+    for sta in status().get("clients", ()):
+        link = sta["mac"].upper()
+        if link in seen:
+            ambiguous.add(link)
+        seen.add(link)
+        if sta.get("raw_link") or not sta.get("ifname") or not sta.get("ssid"):
             continue
-        hint = {"source_mac": owner.upper(), "ifname": sta.get("ifname"), "ssid": sta.get("ssid")}
-        if sta.get("model"):
-            hint["name"] = sta["model"]
-        if sta.get("ip"):
-            hint["ipaddrs"] = [sta["ip"]]
-        elif len(values := observed[owner, sta.get("ssid")]) == 1:
-            hint["ip_hint"] = next(iter(values))
-        if sta.get("ipv6"):
-            hint["ip6addrs"] = sta["ipv6"]
-        hints[sta["mac"].upper()] = hint
+        owner = (sta.get("mld_mac") or link).upper()
+        groups.setdefault((owner, sta["ssid"]), []).append(sta)
+
+    hints = {}
+    for (owner, ssid), group in groups.items():
+        if any(sta["mac"].upper() in ambiguous for sta in group):
+            continue
+        hint = {"source_mac": owner, "ssid": ssid}
+        models = {sta["model"] for sta in group if sta.get("model")}
+        names = {sta["name"] for sta in group if sta.get("name")}
+        if len(models) == 1 and not any(sta.get("model_conflict") for sta in group):
+            hint["name"] = next(iter(models))
+        elif len(names) == 1:
+            hint["name"] = next(iter(names))
+
+        addresses = {sta["ip"] for sta in group if sta.get("ip")}
+        observed = {ip for sta in group for ip in (sta.get("uplink_ip"), sta.get("ip_hint")) if ip}
+        if len(addresses) == 1:
+            hint["ipaddrs"] = list(addresses)
+        elif not addresses and len(observed) == 1:
+            hint["ip_hint"] = next(iter(observed))
+        for sta in group:
+            row = dict(hint, ifname=sta["ifname"])
+            if sta.get("mld_mac"):
+                row["mlo"] = True
+            if sta.get("ipv6"):
+                row["ip6addrs"] = sta["ipv6"]
+            hints[sta["mac"].upper()] = row
     return hints
 
 
