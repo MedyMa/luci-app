@@ -237,9 +237,12 @@ return view.extend({
 				history=history.filter(h=>h.t>=c.sampled-300000).slice(-301);
 			}
 			state=c;
+			if (monitoring && c.monitor && notice.dataset.pending==='sample') {
+				notice.textContent=''; delete notice.dataset.pending;
+			}
 			if (headline.textContent!==current) headline.textContent=current;
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
-			badge.textContent=!known?'':online?(active?'转发中':'转发异常'):monitoring?(c.monitor?'采样中':'等待采样'):'';
+			badge.textContent=!known?'':online?(active?'转发进程运行中':'转发异常'):monitoring?(c.monitor?'采样中':'等待采样'):'';
 			if (known && (!dirty || select.value===c.mode)) {
 				select.value=c.mode;
 				dirty=false;
@@ -313,7 +316,12 @@ return view.extend({
 					case 'lookup': target.textContent=args[0]+' · '+r.result;break;
 					case 'add': case 'del':
 						target.textContent=(key==='add'?'已添加':'已删除')+'并回读驱动表 · '+args[0]+' · 位 '+args[1];break;
-					default: dirty=false;target.textContent='';
+					default:
+						dirty=false;
+						if (r.ready==='pending') target.dataset.pending='sample';
+						else delete target.dataset.pending;
+						target.textContent=r.ready==='pending'?'尚未收到有效采样，请查看当前状态或系统日志。':
+							r.ready==='unverified'?'转发进程已启动，尚未验证双口实际收发。':'';
 					}
 				} catch(e) {
 					target.textContent=e.message==='busy'?'已有操作正在执行，请稍后再试。':e.message==='timeout'?'请求超时，请刷新核对状态。':

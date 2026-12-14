@@ -137,6 +137,7 @@ def sample(pid):
 
 def usage(value):
     if (not isinstance(value, dict) or value.get('available') is not True or
+            type(value.get('schema')) is not int or value['schema'] != 1 or
             value.get('coverage') != 'complete' or value.get('unit') != 'mean_core_busy_percent' or
             value.get('core_count') != 5 or type(value.get('percent_milli')) is not int or
             not 0 <= value['percent_milli'] <= 100000):
@@ -150,7 +151,9 @@ def npu_load():
         with open('/tmp/traffic/npu.json') as f:
             cache = json.loads(f.read(131073))
         if 0 <= time.time() - cache['sampled_at'] <= 15:
-            return usage(cache['npu']['utilization'])
+            cached = usage(cache['npu']['utilization'])
+            if cached is not None:
+                return cached
     except (OSError, ValueError, KeyError, TypeError):
         pass
     try:
@@ -260,13 +263,28 @@ def monitor_loop(key):
             pass
 
 
+def current_sample(pid, sources=None):
+    record = sample(pid)
+    if not record:
+        return None
+    if sources is None:
+        try:
+            current = get_source(record['source'])
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    else:
+        current = sources.get(record['source'], {})
+    if (current.get('sample') and current.get('index') == record['index'] and
+            current.get('name') == record['name']):
+        return record
+    return None
+
+
 def snapshot():
     mode, pid = service()
-    record = sample(pid) if mode == 'monitor' else None
+    record = current_sample(pid) if mode == 'monitor' else None
     if record:
-        current = get_source(record['source'])
-        if current['index'] == record['index'] and current['name'] == record['name']:
-            return {k: record[k] for k in ('name', 'source', 'stats', 'age_ms')}
+        return {k: record[k] for k in ('name', 'source', 'stats', 'age_ms')}
     return {}
 
 
@@ -306,11 +324,7 @@ def status():
     if {'mt7988-dma-v1', 'r4-mt7988-dma-v1'} & uio:
         blocks.append('DMA')
     mode, pid = service()
-    record = sample(pid) if mode == 'monitor' else None
-    if record:
-        current = (devices or {}).get(record['source'], {})
-        if not current.get('sample') or current['index'] != record['index'] or current['name'] != record['name']:
-            record = None
+    record = current_sample(pid, devices or {}) if mode == 'monitor' else None
     return dict(mode=mode, monitor=record,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
                 sampled=int(time.monotonic() * 1000),
@@ -327,7 +341,6 @@ def call(action, data):
     if action == 'snapshot':
         return snapshot()
     if action in ('start', 'stop', 'monitor'):
-        expected = {'start': 'isolated', 'stop': 'normal', 'monitor': 'monitor'}[action]
         if action == 'monitor':
             s = status()
             if s['mode'] != 'normal' or not s['engine'] or 'DMA' in s['conflicts']:
@@ -353,11 +366,13 @@ def call(action, data):
             run(INIT, 'start', 'isolated')
         else:
             run(INIT, 'stop')
-        # procd replies before the forwarding process finishes EAL setup.
-        time.sleep(0.1 if action == 'stop' else 0.6)
-        for _ in range(22):
-            actual, pid = service()
-            if actual == expected:
+        # A successful start request does not prove a runnable data path.
+        # Poll status/snapshot from the UI rather than waiting inside rpcd.
+        if action != 'stop':
+            return {'ready': 'pending' if action == 'monitor' else 'unverified'}
+        time.sleep(0.1)
+        for _ in range(8):
+            if service()[0] == 'normal':
                 return {}
             time.sleep(0.15)
         raise ValueError
