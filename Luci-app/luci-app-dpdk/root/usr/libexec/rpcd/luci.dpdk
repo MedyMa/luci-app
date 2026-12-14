@@ -230,7 +230,33 @@ def monitor_loop(key):
             if stopping:
                 break
             before = returns()
-            stats = json.loads(run(*prefix, BIN, 'mirror', row['name']))
+            # A sample can outlast the stop RPC. Reap only our own child,
+            # including when procd signals us during process creation.
+            cmd = [*prefix, BIN, 'mirror', row['name']]
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as child:
+                deadline = time.monotonic() + 5
+                try:
+                    while not stopping:
+                        try:
+                            output, _ = child.communicate(timeout=0.1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if time.monotonic() >= deadline:
+                                raise
+                    if stopping:
+                        child.terminate()
+                        child.communicate(timeout=0.5)
+                        break
+                    if child.returncode:
+                        raise subprocess.CalledProcessError(child.returncode, cmd)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    if stopping:
+                        break
+                    raise
+            stats = json.loads(output)
             delta = returned(before, returns())
             if stopping:
                 break
