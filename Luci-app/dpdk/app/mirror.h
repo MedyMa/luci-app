@@ -17,4 +17,6 @@ struct dpdk_batch {
 	struct dpdk_header frame[DPDK_BATCH];
 };
 #define DPDK_CLASSIFY _IOWR('R', 0x71, struct dpdk_batch)
+/* Same layout, require an acknowledgement bound to this batch. */
+#define DPDK_CLASSIFY_VERIFIED _IOWR('R', 0x72, struct dpdk_batch)
 #endif

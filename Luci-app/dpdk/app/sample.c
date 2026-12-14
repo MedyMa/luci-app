@@ -31,8 +31,9 @@ static void classify_cpu(const struct dpdk_header *h, struct counters *s)
     s->arp += type == 0x0806;
 }
 
-/* Older kernels accept a plausible reply even when CX0 read stale SRAM.
- * Probe twice before capture. Never include probes in traffic counters.
+/* Require per-batch SRAM verification. An older driver rejects this
+ * ioctl, so use CPU classification for the entire sample in that case.
+ * Neither of the two known-answer probes contributes to traffic counters.
  */
 static int open_classifier(void)
 {
@@ -45,7 +46,7 @@ static int open_classifier(void)
             probe.frame[i].data[12] = pass ? 0x86 : 0x08;
             probe.frame[i].data[13] = pass ? 0xdd : 0x00;
         }
-        if (ioctl(fd, DPDK_CLASSIFY, &probe) || probe.count != 8 ||
+        if (ioctl(fd, DPDK_CLASSIFY_VERIFIED, &probe) || probe.count != 8 ||
             probe.ipv4 != (pass ? 0 : 8) || probe.ipv6 != (pass ? 8 : 0) ||
             probe.arp || probe.tagged) {
             close(fd);
@@ -63,7 +64,7 @@ static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
     unsigned n = b->count;
     if (!n) return;
     if (*fd >= 0) {
-        int rc = ioctl(*fd, DPDK_CLASSIFY, b);
+        int rc = ioctl(*fd, DPDK_CLASSIFY_VERIFIED, b);
         if (!rc && b->count == n &&
             (unsigned)b->ipv4 + b->ipv6 + b->arp <= n && b->tagged <= n) {
             s->ipv4 += b->ipv4;

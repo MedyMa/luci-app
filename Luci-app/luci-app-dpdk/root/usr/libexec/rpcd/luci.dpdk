@@ -135,34 +135,42 @@ def sample(pid):
     return None
 
 
-def usage(value):
+def usage(value, *, nested=False):
     if (not isinstance(value, dict) or value.get('available') is not True or
-            type(value.get('schema')) is not int or value['schema'] != 1 or
+            ((not nested or 'schema' in value) and
+             (type(value.get('schema')) is not int or value['schema'] != 1)) or
             value.get('coverage') != 'complete' or value.get('unit') != 'mean_core_busy_percent' or
-            value.get('core_count') != 5 or type(value.get('percent_milli')) is not int or
+            type(value.get('core_count')) is not int or value['core_count'] != 5 or
+            type(value.get('percent_milli')) is not int or
             not 0 <= value['percent_milli'] <= 100000):
         return None
     return value['percent_milli']
 
 
 def npu_load():
-    # Reuse the collector's bounded mailbox read if Traffic is open.
+    # Traffic embeds the utilization fields under the status schema (4).
+    # Only the standalone helper returns a schema (1) of its own.
     try:
         with open('/tmp/traffic/npu.json') as f:
             cache = json.loads(f.read(131073))
-        if 0 <= time.time() - cache['sampled_at'] <= 15:
-            cached = usage(cache['npu']['utilization'])
+        npu = cache['npu']
+        age = time.time() - cache['sampled_at']
+        if (type(cache['schema']) is int and cache['schema'] == 4 and
+                type(cache['sampled_at']) is int and 0 <= age < 15 and
+                npu['coverage'] == 'complete' and npu['status_node_present'] is True and
+                npu['firmware_ready'] is True and npu['mcu_alive'] is True):
+            cached = usage(npu['utilization'], nested=True)
             if cached is not None:
-                return cached
-    except (OSError, ValueError, KeyError, TypeError):
+                return cached, 15 - age
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
     try:
         result = subprocess.run(['/usr/bin/mtk-npu-usage'], timeout=2,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True)
-        return usage(json.loads(result.stdout))
+        return usage(json.loads(result.stdout)), 15
     except (OSError, subprocess.SubprocessError, ValueError):
-        return None
+        return None, 15
 
 
 def returns():
@@ -225,8 +233,8 @@ def monitor_loop(key):
             if (current['name'], current['index']) != (row['name'], row['index']):
                 raise ValueError
             if time.monotonic() >= next_read:
-                load = npu_load()
-                next_read = time.monotonic() + 15
+                load, ttl = npu_load()
+                next_read = time.monotonic() + ttl
             if stopping:
                 break
             before = returns()
@@ -267,7 +275,9 @@ def monitor_loop(key):
             npu_frames = stats.setdefault('npu_frames', 0)
             if type(npu_frames) is not int or not 0 <= npu_frames <= stats['frames']:
                 raise ValueError
-            if stats['frames'] > 65536 or sum(stats[k] for k in ('ipv4','ipv6','arp')) > stats['frames']:
+            if (stats['frames'] > 65536 or stats['tagged'] > stats['frames'] or
+                    stats.get('limited') is not (stats['frames'] == 65536) or
+                    sum(stats[k] for k in ('ipv4','ipv6','arp')) > stats['frames']):
                 raise ValueError
             # Leave more headroom when TOPS is busy or a burst filled the ring budget.
             slow = load is not None and load >= 95000
