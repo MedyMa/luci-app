@@ -31,6 +31,32 @@ static void classify_cpu(const struct dpdk_header *h, struct counters *s)
     s->arp += type == 0x0806;
 }
 
+/* Older kernels accept a plausible reply even when CX0 read stale SRAM.
+ * Probe twice before capture. Never include probes in traffic counters.
+ */
+static int open_classifier(void)
+{
+    int fd = open("/proc/npu/mirror", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        struct dpdk_batch probe = { .count = 8 };
+        for (unsigned i = 0; i < probe.count; i++) {
+            probe.frame[i].len = 14;
+            probe.frame[i].data[12] = pass ? 0x86 : 0x08;
+            probe.frame[i].data[13] = pass ? 0xdd : 0x00;
+        }
+        if (ioctl(fd, DPDK_CLASSIFY, &probe) || probe.count != 8 ||
+            probe.ipv4 != (pass ? 0 : 8) || probe.ipv6 != (pass ? 8 : 0) ||
+            probe.arp || probe.tagged) {
+            close(fd);
+            return -1;
+        }
+        /* Keep probes and the first real batch outside the 4 ms limit. */
+        usleep(5000);
+    }
+    return fd;
+}
+
 /* A failed or throttled batch is counted locally exactly once. */
 static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
 {
@@ -64,7 +90,7 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     struct counters s = {0};
     unsigned count = 0;
     unsigned long long bytes = 0;
-    int fd = open("/proc/npu/mirror", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open_classifier();
     uint64_t start = rte_get_timer_cycles(), hz = rte_get_timer_hz();
     while (!*quit && count < 65536 && rte_get_timer_cycles() - start < 2*hz) {
         uint16_t n = rte_eth_rx_burst(port, 0, pkts, RTE_MIN(65536u-count, 32u));

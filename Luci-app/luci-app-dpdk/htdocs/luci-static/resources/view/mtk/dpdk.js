@@ -5,6 +5,13 @@
 
 const getUsage = rpc.declare({ object:'router.status', method:'getNpuUsage', reject:true, nobatch:true });
 const api = {};
+function npuPercent(milli) {
+	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
+	if (milli === 0) return '0%';
+	if (milli < 10) return '<0.01%';
+	return (Math.round(milli / 10) / 100).toFixed(2) + '%';
+}
+
 async function readStatus() {
 	const s=await api.status().catch(()=>null);
 	if (s?.ok && s.mode==='normal') {
@@ -299,7 +306,7 @@ return view.extend({
 			route.replaceChildren(...[['接收',p?.rx],['发送',p?.tx]].map(([k,v],i)=>
 				div('dp-c'+i,[label(k),E('strong',{},bytes(v))])));
 			scope.replaceChildren(...[['UIO',!c.ok?'—':c.uio?'已注册':'未就绪'],['HNAT',!c.ok?'—':c.hnat?'已加载':'未加载'],
-				['NPU 使用率',valid(c.npu_milli)&&c.npu_milli<=100000?num(c.npu_milli/1000)+'%':'—']].map(([k,v])=>div('',[label(k),E('b',{},v)])));
+				['NPU 使用率',npuPercent(c.npu_milli)]].map(([k,v])=>div('',[label(k),E('b',{},v)])));
 			// Keep existing rows on transient read failures, but clear stale metrics.
 			const devices=Object.values(all);
 			const count=c.ports?devices.length:rows.childElementCount;

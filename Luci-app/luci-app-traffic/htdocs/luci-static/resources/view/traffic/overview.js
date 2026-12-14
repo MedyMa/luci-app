@@ -12,6 +12,13 @@ var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', par
 var callResolveNow = rpc.declare({ object: 'luci.traffic', method: 'resolveNow' });
 var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive' });
 
+function npuPercent(milli) {
+	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
+	if (milli === 0) return '0%';
+	if (milli < 10) return '<0.01%';
+	return (Math.round(milli / 10) / 100).toFixed(2) + '%';
+}
+
 /* Reassemble the complete snapshot before exposing any totals to the view. */
 function callHourly(hours) {
 	var chunks = [], cursor = '', offset = 0, total = null;
@@ -1458,8 +1465,8 @@ return view.extend({
 		});
 		var content = [ header, el('div', { 'class': 'tf-tops-metrics' }, [
 			metric(_('Firmware'), firmware, versions.length ? versions.join(' · ') : m.platform),
-			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : m.utilization.toFixed(1) + '%',
-				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + c.percent.toFixed(0) + '%'; }).join(' · ') :
+			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : npuPercent(Math.round(m.utilization * 1000)),
+				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + npuPercent(Math.round(c.percent * 1000)); }).join(' · ') :
 				stale || m.utilization == null ? _('Utilization unavailable') : _('Average busy time of five NPU cores')),
 			metric(_('Synchronized tunnels'), m.complete ? String(m.synced) : '—',
 				_('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types)
