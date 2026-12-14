@@ -144,6 +144,14 @@ def usage(value, *, nested=False):
             type(value.get('percent_milli')) is not int or
             not 0 <= value['percent_milli'] <= 100000):
         return None
+    if 'cores' in value:
+        cores = value['cores']
+        if (not isinstance(cores, dict) or set(cores) != {'Core0', 'Core1', 'Core2', 'Core3', 'CoreM'} or
+                any(type(v) is not int or not 0 <= v <= 100000 for v in cores.values())):
+            return None
+        total = sum(cores.values())
+        if value['percent_milli'] != (max(1, total // 5) if total else 0):
+            return None
     return value['percent_milli']
 
 

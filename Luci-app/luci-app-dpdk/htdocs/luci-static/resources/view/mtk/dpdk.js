@@ -9,12 +9,16 @@ function npuPercent(milli) {
 	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
 	if (milli === 0) return '0%';
 	if (milli < 10) return '<0.01%';
-	return (Math.round(milli / 10) / 100).toFixed(2) + '%';
+	// Rounding must not imply that throttling or saturation was reached.
+	var hundredths = Math.round(milli / 10);
+	var below = (hundredths === 9500 || hundredths === 10000) && milli < hundredths * 10;
+	return (below ? '<' : '') + (hundredths / 100).toFixed(2) + '%';
 }
 
 async function readStatus() {
 	const s=await api.status().catch(()=>null);
 	if (s?.ok && s.mode==='normal') {
+		s.npu_milli=null;
 		const u=await getUsage().catch(()=>null);
 		if (u?.schema===1 && u.available===true && u.unit==='mean_core_busy_percent' &&
 		    u.coverage==='complete' && u.core_count===5 && Number.isInteger(u.percent_milli) &&
@@ -138,7 +142,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r13'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r14'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);

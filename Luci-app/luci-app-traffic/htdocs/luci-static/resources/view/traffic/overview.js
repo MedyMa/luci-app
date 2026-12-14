@@ -16,7 +16,10 @@ function npuPercent(milli) {
 	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
 	if (milli === 0) return '0%';
 	if (milli < 10) return '<0.01%';
-	return (Math.round(milli / 10) / 100).toFixed(2) + '%';
+	// Rounding must not imply that throttling or saturation was reached.
+	var hundredths = Math.round(milli / 10);
+	var below = (hundredths === 9500 || hundredths === 10000) && milli < hundredths * 10;
+	return (below ? '<' : '') + (hundredths / 100).toFixed(2) + '%';
 }
 
 /* Reassemble the complete snapshot before exposing any totals to the view. */
@@ -752,11 +755,15 @@ function topsStatusModel(r) {
 		usage.coverage === 'complete' && usage.unit === 'mean_core_busy_percent' &&
 		usage.core_count === 5 && uint(usage.percent_milli, 100000) ? usage.percent_milli / 1000 : null;
 	var cores = null;
-	if (utilization !== null && usage.cores && typeof usage.cores === 'object') {
+	if (utilization !== null && 'cores' in usage) {
 		var ids = ['Core0','Core1','Core2','Core3','CoreM'];
-		if (Object.keys(usage.cores).length === 5 && ids.every(function(id) { return uint(usage.cores[id], 100000); }) &&
-			Math.abs(ids.reduce(function(v, id) { return v + usage.cores[id]; }, 0) / 5 - usage.percent_milli) < 1)
-			cores = ids.map(function(id) { return { id: id, percent: usage.cores[id] / 1000 }; });
+		if (usage.cores && typeof usage.cores === 'object' && Object.keys(usage.cores).length === 5 &&
+			ids.every(function(id) { return uint(usage.cores[id], 100000); })) {
+			var sum = ids.reduce(function(v, id) { return v + usage.cores[id]; }, 0);
+			if ((sum ? Math.max(1, Math.floor(sum / 5)) : 0) === usage.percent_milli)
+				cores = ids.map(function(id) { return { id: id, percent: usage.cores[id] / 1000 }; });
+		}
+		if (!cores) utilization = null;
 	}
 	return {
 		diagnosis: topsDiagnosisModel(r, entries),
