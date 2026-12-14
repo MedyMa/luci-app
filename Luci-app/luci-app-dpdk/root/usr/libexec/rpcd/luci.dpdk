@@ -10,13 +10,13 @@ import subprocess
 import sys
 import time
 
-BIN = '/usr/sbin/dpdk-r4'
-INIT = '/etc/init.d/r4-dpdk'
-NS = '/var/run/netns/r4lab'
+BIN = '/usr/sbin/dpdk'
+INIT = '/etc/init.d/dpdk'
+NS = '/var/run/netns/dpdklab'
 IP = '/usr/libexec/ip-full'
-LAB = ('r4lab0', 'r4lab1')
-MIRROR = 'r4mirror0'
-SAMPLE = '/var/run/r4-dpdk-sample.json'
+LAB = ('dpdklab0', 'dpdklab1')
+MIRROR = 'dpdkmirror0'
+SAMPLE = '/var/run/dpdk-sample.json'
 METHODS = {key: {} for key in ('status', 'snapshot', 'start', 'stop')}
 METHODS['monitor'] = {'source': ''}
 METHODS['lookup'] = {'mac': ''}
@@ -31,10 +31,10 @@ def run(*args):
 
 
 def service():
-    services = json.loads(run('/bin/ubus', 'call', 'service', 'list', '{"name":"r4-dpdk"}'))
+    services = json.loads(run('/bin/ubus', 'call', 'service', 'list', '{"name":"dpdk"}'))
     if not isinstance(services, dict) or services.get('error'):
         raise ValueError
-    entry = services.get('r4-dpdk', {})
+    entry = services.get('dpdk', {})
     if not isinstance(entry, dict):
         raise ValueError
     instances = entry.get('instances', {})
@@ -58,7 +58,7 @@ def valid_device(name):
 
 
 def ports(isolated=False):
-    args = [IP, '-n', 'r4lab'] if isolated else [IP]
+    args = [IP, '-n', 'dpdklab'] if isolated else [IP]
     result = {}
     for row in json.loads(run(*args, '-j', '-s', 'link', 'show')):
         name = row.get('ifname')
@@ -215,7 +215,7 @@ def monitor_loop(key):
     row = get_source(key)
     load = None
     next_read = 0
-    prefix = [IP, 'netns', 'exec', 'r4lab'] if key == MIRROR else []
+    prefix = [IP, 'netns', 'exec', 'dpdklab'] if key == MIRROR else []
     try:
         while not stopping:
             current = get_source(key)
@@ -303,7 +303,7 @@ def status():
     except (OSError, subprocess.SubprocessError, ValueError):
         devices = None
     blocks = conflicts()
-    if 'r4-mt7988-dma-v1' in uio:
+    if {'mt7988-dma-v1', 'r4-mt7988-dma-v1'} & uio:
         blocks.append('DMA')
     mode, pid = service()
     record = sample(pid) if mode == 'monitor' else None
@@ -316,7 +316,7 @@ def status():
                 sampled=int(time.monotonic() * 1000),
                 npu_milli=record['stats'].get('npu_milli') if record else None,
                 hnat='HNAT' in blocks,
-                uio={'r4-lab0', 'r4-lab1'} <= uio, running=mode in ('isolated', 'conflict'), npu=npu)
+                uio={'dpdk-lab0', 'dpdk-lab1'} <= uio, running=mode in ('isolated', 'conflict'), npu=npu)
 
 
 def call(action, data):
@@ -345,7 +345,7 @@ def call(action, data):
                 raise ValueError
             if not s['ports'] or not all(s['ports'].get(k, {}).get('ready') for k in LAB):
                 raise ValueError
-            addresses = json.loads(run(IP, '-n', 'r4lab', '-j', 'addr', 'show'))
+            addresses = json.loads(run(IP, '-n', 'dpdklab', '-j', 'addr', 'show'))
             clean = {r['ifname'] for r in addresses if r.get('ifname') in LAB and
                      isinstance(r.get('addr_info'), list) and not r['addr_info']}
             if clean != set(LAB):
@@ -386,7 +386,7 @@ def main():
             data.pop("ubus_rpc_session", None)
         if sys.argv[2] in ('status', 'snapshot'):
             return dict(ok=True, **call(sys.argv[2], data))
-        with open('/var/lock/r4-dpdk.lock', 'a') as lock:
+        with open('/var/lock/dpdk.lock', 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return dict(ok=True, **call(sys.argv[2], data))
     except BlockingIOError:

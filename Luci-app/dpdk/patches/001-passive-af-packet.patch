@@ -100,7 +100,7 @@
 -	return eth_dev_change_flags(internals->if_name, 0, ~IFF_PROMISC);
 -}
 -
-+/* R4: a passive socket must not restore MAC, MTU or flags on the host. */
++/* A passive socket must not restore MAC, MTU or flags on the host. */
 @@ -674,4 +580,0 @@
 -	.mac_addr_set = eth_dev_macaddr_set,
 -	.mtu_set = eth_dev_mtu_set,

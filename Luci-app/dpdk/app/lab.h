@@ -2,6 +2,6 @@
 #include <signal.h>
 #include <stdint.h>
 int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomic_t *quit);
-struct r4_map *lab_map(unsigned id);
+struct dpdk_map *lab_map(unsigned id);
 int filter_cmd(int argc, char **argv);
 int lab_activate(void);

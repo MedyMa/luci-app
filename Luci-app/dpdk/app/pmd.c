@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* net_r4 uses copied queues. */
+/* net_dpdk_uio uses copied queues. */
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -8,22 +8,22 @@
 #include <ethdev_driver.h>
 #include <bus_vdev_driver.h>
 #include <ethdev_vdev.h>
-#include "r4.h"
+#include "dpdk_uio.h"
 #include "lab.h"
 
-struct r4_port {
+struct dpdk_port {
     int fd;
     uint16_t port_id;
-    struct r4_map *map;
+    struct dpdk_map *map;
     struct rte_mempool *pool;
     struct rte_ether_addr addr;
     struct rte_eth_stats stats;
 };
-static int map_port(struct r4_port *p, unsigned id)
+static int map_port(struct dpdk_port *p, unsigned id)
 {
     char path[96], name[32], want[32];
     unsigned idx;
-    snprintf(want, sizeof(want), "r4-lab%u\n", id);
+    snprintf(want, sizeof(want), "dpdk-lab%u\n", id);
     for (idx = 0; idx < 256; idx++) {
         snprintf(path, sizeof(path), "/sys/class/uio/uio%u/name", idx);
         FILE *fp = fopen(path, "r");
@@ -38,19 +38,19 @@ static int map_port(struct r4_port *p, unsigned id)
     if (p->fd < 0) return -errno;
     p->map = mmap(NULL, sizeof(*p->map), PROT_READ|PROT_WRITE, MAP_SHARED, p->fd, 0);
     if (p->map == MAP_FAILED) return -errno;
-    if (p->map->magic != R4_MAGIC || p->map->port != id) return -EPROTO;
+    if (p->map->magic != DPDK_UIO_MAGIC || p->map->port != id) return -EPROTO;
     memcpy(p->addr.addr_bytes, p->map->mac, 6);
     return 0;
 }
 static uint16_t receive(void *arg, struct rte_mbuf **pkts, uint16_t count)
 {
-    struct r4_port *p = arg;
-    struct r4_queue *q = &p->map->rx;
+    struct dpdk_port *p = arg;
+    struct dpdk_queue *q = &p->map->rx;
     uint32_t tail = q->tail, head = __atomic_load_n(&q->head, __ATOMIC_ACQUIRE);
     uint16_t n = 0;
     if (head - tail > SLOTS) return 0;
     while (tail != head && n < count) {
-        struct r4_slot *s = q->slot + tail % SLOTS;
+        struct dpdk_slot *s = q->slot + tail % SLOTS;
         unsigned len = s->len;
         if (len < 14 || len > FRAME) { p->stats.ierrors++; tail++; continue; }
         struct rte_mbuf *m = rte_pktmbuf_alloc(p->pool);
@@ -69,13 +69,13 @@ static uint16_t receive(void *arg, struct rte_mbuf **pkts, uint16_t count)
 }
 static uint16_t transmit(void *arg, struct rte_mbuf **pkts, uint16_t count)
 {
-    struct r4_port *p = arg;
-    struct r4_queue *q = &p->map->tx;
+    struct dpdk_port *p = arg;
+    struct dpdk_queue *q = &p->map->tx;
     uint32_t head = q->head, tail = __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE);
     uint16_t n = 0;
     while (head - tail < SLOTS && n < count) {
         struct rte_mbuf *m = pkts[n];
-        struct r4_slot *s = q->slot + head % SLOTS;
+        struct dpdk_slot *s = q->slot + head % SLOTS;
         uint32_t len = rte_pktmbuf_pkt_len(m);
         if (len < 14 || len > FRAME) break;
         const void *data = rte_pktmbuf_read(m, 0, len, s->data);
@@ -109,7 +109,7 @@ static int info(struct rte_eth_dev *dev, struct rte_eth_dev_info *i)
 static int setup_rx(struct rte_eth_dev *d, uint16_t i, uint16_t n, unsigned socket,
                     const struct rte_eth_rxconf *conf, struct rte_mempool *pool)
 {
-    struct r4_port *p = d->data->dev_private;
+    struct dpdk_port *p = d->data->dev_private;
     (void)n; (void)socket; (void)conf;
     if (i || !pool) return -EINVAL;
     p->pool = pool;
@@ -126,7 +126,7 @@ static int setup_tx(struct rte_eth_dev *d, uint16_t i, uint16_t n, unsigned sock
 }
 static int update(struct rte_eth_dev *d, int wait)
 {
-    struct r4_port *p = d->data->dev_private;
+    struct dpdk_port *p = d->data->dev_private;
     (void)wait;
     struct rte_eth_link link = { .link_speed = RTE_ETH_SPEED_NUM_UNKNOWN,
         .link_duplex = RTE_ETH_LINK_FULL_DUPLEX,
@@ -150,16 +150,16 @@ static int stop(struct rte_eth_dev *d)
 }
 static int stats(struct rte_eth_dev *d, struct rte_eth_stats *s)
 {
-    struct r4_port *p = d->data->dev_private;
+    struct dpdk_port *p = d->data->dev_private;
     *s = p->stats;
     s->imissed = __atomic_load_n(&p->map->drops, __ATOMIC_RELAXED);
     return 0;
 }
-static struct r4_map *maps[2];
+static struct dpdk_map *maps[2];
 static int activate_fd = -1;
 static int release(struct rte_eth_dev *d)
 {
-    struct r4_port *p = d->data->dev_private;
+    struct dpdk_port *p = d->data->dev_private;
     d->data->mac_addrs = NULL;
     for (unsigned i=0; i<2; i++)
         if (maps[i]==p->map) maps[i]=NULL;
@@ -180,15 +180,15 @@ int lab_activate(void)
     int32_t op = 2;
     return write(activate_fd, &op, sizeof(op)) == sizeof(op) ? 0 : -1;
 }
-struct r4_map *lab_map(unsigned id) { return id < 2 ? maps[id] : NULL; }
+struct dpdk_map *lab_map(unsigned id) { return id < 2 ? maps[id] : NULL; }
 static int probe(struct rte_vdev_device *v)
 {
     const char *name = rte_vdev_device_name(v);
-    int id = !strcmp(name,"net_r40") ? 0 : !strcmp(name,"net_r41") ? 1 : -1;
+    int id = !strcmp(name,"net_dpdk_uio0") ? 0 : !strcmp(name,"net_dpdk_uio1") ? 1 : -1;
     if (id < 0 || rte_eal_process_type() != RTE_PROC_PRIMARY) return -EINVAL;
-    struct rte_eth_dev *d = rte_eth_vdev_allocate(v,sizeof(struct r4_port));
+    struct rte_eth_dev *d = rte_eth_vdev_allocate(v,sizeof(struct dpdk_port));
     if (!d) return -ENOMEM;
-    struct r4_port *p = d->data->dev_private;
+    struct dpdk_port *p = d->data->dev_private;
     p->fd = -1;
     p->port_id = d->data->port_id;
     int rc = map_port(p,id);
@@ -212,4 +212,4 @@ static int remove_port(struct rte_vdev_device *v)
     return rte_eth_dev_release_port(d);
 }
 static struct rte_vdev_driver driver = { .probe=probe, .remove=remove_port };
-RTE_PMD_REGISTER_VDEV(net_r4, driver);
+RTE_PMD_REGISTER_VDEV(net_dpdk_uio, driver);

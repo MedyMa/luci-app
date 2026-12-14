@@ -16,7 +16,7 @@ struct counters {
     unsigned ipv4, ipv6, arp, tagged, tops;
 };
 
-static void classify_cpu(const struct r4_header *h, struct counters *s)
+static void classify_cpu(const struct dpdk_header *h, struct counters *s)
 {
     const unsigned char *p = h->data;
     if (h->len < 14) return;
@@ -32,12 +32,12 @@ static void classify_cpu(const struct r4_header *h, struct counters *s)
 }
 
 /* A failed or throttled batch is counted locally exactly once. */
-static void classify(int *fd, struct r4_batch *b, struct counters *s)
+static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
 {
     unsigned n = b->count;
     if (!n) return;
     if (*fd >= 0) {
-        int rc = ioctl(*fd, R4_CLASSIFY, b);
+        int rc = ioctl(*fd, DPDK_CLASSIFY, b);
         if (!rc && b->count == n &&
             (unsigned)b->ipv4 + b->ipv6 + b->arp <= n && b->tagged <= n) {
             s->ipv4 += b->ipv4;
@@ -60,7 +60,7 @@ static void classify(int *fd, struct r4_batch *b, struct counters *s)
 int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomic_t *quit)
 {
     struct rte_mbuf *pkts[32];
-    struct r4_batch batch = {0};
+    struct dpdk_batch batch = {0};
     struct counters s = {0};
     unsigned count = 0;
     unsigned long long bytes = 0;
@@ -70,7 +70,7 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
         uint16_t n = rte_eth_rx_burst(port, 0, pkts, RTE_MIN(65536u-count, 32u));
         for (unsigned i = 0; i < n; i++) {
             unsigned len = rte_pktmbuf_pkt_len(pkts[i]);
-            struct r4_header h = {0};
+            struct dpdk_header h = {0};
             h.len = RTE_MIN((unsigned)sizeof(h.data), len);
             const void *src = rte_pktmbuf_read(pkts[i], 0, h.len, h.data);
             if (!src) h.len = 0;
@@ -81,7 +81,7 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
             if (fd < 0) classify_cpu(&h, &s);
             else {
                 batch.frame[batch.count++] = h;
-                if (batch.count == R4_BATCH) classify(&fd, &batch, &s);
+                if (batch.count == DPDK_BATCH) classify(&fd, &batch, &s);
             }
         }
         if (!n) usleep(100);

@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-dpdk
 PKG_VERSION:=1.0
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root
 include $(INCLUDE_DIR)/package.mk
@@ -12,7 +12,7 @@ define Package/luci-app-dpdk
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI MTK DPDK
-  DEPENDS:=@TARGET_mediatek @aarch64 +luci-base +rpcd +python3-light +r4-dpdk +ip-full
+  DEPENDS:=@TARGET_mediatek @aarch64 +luci-base +rpcd +python3-light +dpdk +ip-full
   PKGARCH:=all
 endef
 
@@ -30,7 +30,7 @@ define Package/luci-app-dpdk/install
 	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/*.json $(1)/usr/share/luci/menu.d/
 	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/*.json $(1)/usr/share/rpcd/acl.d/
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/luci.dpdk $(1)/usr/libexec/rpcd/
-	$(INSTALL_BIN) ./root/etc/init.d/r4-dpdk $(1)/etc/init.d/
+	$(INSTALL_BIN) ./root/etc/init.d/dpdk $(1)/etc/init.d/
 endef
 
 $(eval $(call BuildPackage,luci-app-dpdk))

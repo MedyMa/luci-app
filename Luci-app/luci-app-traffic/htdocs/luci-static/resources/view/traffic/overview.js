@@ -1378,7 +1378,7 @@ return view.extend({
 		return callDpdkSnapshot().then(L.bind(function(r) {
 			if (this.mirrorSeq !== seq) return;
 			var s = r && r.stats;
-			if (!s || r.ok !== true || !['lan', 'wan', 'r4mirror0'].includes(r.source) ||
+			if (!s || r.ok !== true || !['lan', 'wan', 'dpdkmirror0'].includes(r.source) ||
 			    typeof r.name !== 'string' || !/^[\w.-]{1,15}$/.test(r.name) ||
 			    !Number.isInteger(r.age_ms) || r.age_ms < 0 || r.age_ms + Date.now() - started >= 8000 ||
 			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {

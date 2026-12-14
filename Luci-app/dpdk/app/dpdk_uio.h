@@ -1,22 +1,22 @@
 /* SPDX-License-Identifier: BSD-3-Clause OR GPL-2.0-only */
-#ifndef R4_LAB_H
-#define R4_LAB_H
+#ifndef DPDK_UIO_H
+#define DPDK_UIO_H
 #include <linux/types.h>
-#define R4_MAGIC 0x52345501U
+#define DPDK_UIO_MAGIC 0x52345501U
 #define SLOTS 128U
 #define FRAME 1522U
-struct r4_slot {
+struct dpdk_slot {
     __u16 len;
     __u8 data[FRAME];
 };
-struct r4_queue {
+struct dpdk_queue {
     __u32 head __attribute__((aligned(64)));
     __u32 tail __attribute__((aligned(64)));
-    struct r4_slot slot[SLOTS];
+    struct dpdk_slot slot[SLOTS];
 };
-struct r4_map {
+struct dpdk_map {
     __u32 magic, port, online, drops;
     __u8 mac[6];
-    struct r4_queue rx, tx;
+    struct dpdk_queue rx, tx;
 };
 #endif

@@ -50,7 +50,7 @@ function help(title, description) {
 	show(false);
 	return {host, set:msg=>{tip.textContent=msg;button.setAttribute('aria-label',title+'。'+msg);}};
 }
-const names = ['r4lab0', 'r4lab1'];
+const names = ['dpdklab0', 'dpdklab1'];
 const paths = {
 	refresh: 'M20 11a8 8 0 1 0-2 6M20 4v7h-7',
 	chip: 'M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3',
@@ -220,7 +220,7 @@ return view.extend({
 			const isolated=select.querySelector('[value="isolated"]');
 			isolated.disabled=isolated.hidden=!(online||(c.uio&&c.isolated&&ports.every(Boolean)));
 			if (isolated.hidden && select.value==='isolated') dirty=false;
-			const keys=['lan','wan','r4mirror0'].filter(k=>all[k]);
+			const keys=['lan','wan','dpdkmirror0'].filter(k=>all[k]);
 			if (online) keys.push(...names.filter(k=>all[k]));
 			const last=source.value;
 			const selected=monitoring?c.monitor?.source:last;

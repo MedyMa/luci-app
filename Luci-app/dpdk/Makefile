@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
-PKG_NAME:=r4-dpdk
+PKG_NAME:=dpdk
 PKG_VERSION:=24.11.8
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_SOURCE:=dpdk-$(PKG_VERSION).tar.xz
 PKG_SOURCE_URL:=https://fast.dpdk.org/rel/
 PKG_HASH:=f3dbfac841b2db8e53a97d68a5e14ebc943327a955f0afb97f8c14f544fbc4aa
@@ -13,23 +13,23 @@ PKG_FILE_DEPENDS:=$(CURDIR)/app
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/meson.mk
 
-define Package/r4-dpdk
+define Package/dpdk
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=BPI-R4 DPDK interface monitoring and isolated forwarding
+  TITLE:=MTK DPDK interface monitoring and isolated forwarding
   DEPENDS:=@aarch64 +libpthread +librt
 endef
 
 define Build/Prepare
 	$(call Build/Prepare/Default)
-	mkdir -p $(PKG_BUILD_DIR)/app/r4
-	$(CP) ./app/* $(PKG_BUILD_DIR)/app/r4/
-	sed -i "/^apps = \[/a\        'r4'," $(PKG_BUILD_DIR)/app/meson.build
+	mkdir -p $(PKG_BUILD_DIR)/app/monitor
+	$(CP) ./app/* $(PKG_BUILD_DIR)/app/monitor/
+	sed -i "/^apps = \[/a\        'monitor'," $(PKG_BUILD_DIR)/app/meson.build
 endef
 
 MESON_ARGS+= -Ddefault_library=static -Denable_libs=ethdev \
 	-Denable_drivers=bus/vdev,mempool/ring,net/af_packet \
-	-Denable_apps=r4 -Dtests=false -Dmax_numa_nodes=1 -Dmax_lcores=8
+	-Denable_apps=monitor -Dtests=false -Dmax_numa_nodes=1 -Dmax_lcores=8
 TARGET_CFLAGS += -D_GNU_SOURCE
 
 define Build/Configure
@@ -42,14 +42,14 @@ define Build/Configure
 endef
 
 define Build/Compile
-	$(call Build/Compile/Meson,app/dpdk-r4)
+	$(call Build/Compile/Meson,app/dpdk-monitor)
 endef
 
 define Build/Install
 endef
 
-define Package/r4-dpdk/install
+define Package/dpdk/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(INSTALL_BIN) $(MESON_BUILD_DIR)/app/dpdk-r4 $(1)/usr/sbin/
+	$(INSTALL_BIN) $(MESON_BUILD_DIR)/app/dpdk-monitor $(1)/usr/sbin/dpdk
 endef
-$(eval $(call BuildPackage,r4-dpdk))
+$(eval $(call BuildPackage,dpdk))

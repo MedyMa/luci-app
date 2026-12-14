@@ -11,7 +11,7 @@
 #include <rte_cycles.h>
 #include <rte_ethdev.h>
 #include <rte_pause.h>
-#include "r4.h"
+#include "dpdk_uio.h"
 #include "lab.h"
 #include <net/if.h>
 #include <sys/resource.h>
@@ -20,7 +20,7 @@
 
 static volatile sig_atomic_t quit;
 static void done(int sig) { (void)sig; quit = 1; }
-static const char *names[] = {"net_r40","net_r41"};
+static const char *names[] = {"net_dpdk_uio0","net_dpdk_uio1"};
 static uint16_t ports[2];
 static int transfer(unsigned dir)
 {
@@ -88,9 +88,9 @@ int main(int argc, char **argv)
     if (cpu<0 || cpu>=RTE_MAX_LCORE) return 1;
     char core[16];
     snprintf(core,sizeof(core),"%d",cpu);
-    const char *opts[] = {"dpdk-r4","-l",core,"--no-pci","--no-huge","--no-shconf",
+    const char *opts[] = {"dpdk","-l",core,"--no-pci","--no-huge","--no-shconf",
         "--no-telemetry","-m","32","--log-level=warning",
-        mirror?source:"--vdev=net_r40",mirror?NULL:"--vdev=net_r41",NULL};
+        mirror?source:"--vdev=net_dpdk_uio0",mirror?NULL:"--vdev=net_dpdk_uio1",NULL};
     char buf[RTE_DIM(opts)][64], *args[RTE_DIM(opts)]={0};
     for (unsigned i=0; opts[i]; i++) {
         snprintf(buf[i],sizeof(buf[i]),"%s",opts[i]);
@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     if (rte_eal_init(RTE_DIM(args)-1-mirror,args)<0) return 1;
     int result=1;
     unsigned started=0;
-    struct rte_mempool *pool=rte_pktmbuf_pool_create("r4pool",1023,0,0,RTE_MBUF_DEFAULT_BUF_SIZE,SOCKET_ID_ANY);
+    struct rte_mempool *pool=rte_pktmbuf_pool_create("dpdk_pool",1023,0,0,RTE_MBUF_DEFAULT_BUF_SIZE,SOCKET_ID_ANY);
     if (!pool) goto out;
     for (unsigned i=0;i<(mirror?1u:2u);i++) {
         struct rte_eth_conf conf={0};
