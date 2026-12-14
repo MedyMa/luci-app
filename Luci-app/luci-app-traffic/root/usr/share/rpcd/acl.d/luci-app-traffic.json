@@ -4,6 +4,7 @@
 		"read": {
 			"uci": [ "traffic" ],
 			"ubus": {
+				"luci.dpdk": [ "snapshot" ],
 				"luci.traffic": [ "getSummary", "getHourly", "getHourlyChunk", "getConfig", "getSeries", "resolveNow", "getLive", "getNpuStatus" ]
 			}
 		},

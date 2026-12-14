@@ -4,6 +4,7 @@
 'require dom';
 'require poll';
 
+var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
 var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus' });
 var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary' });
 var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', params: [ 'hours', 'cursor', 'offset' ] });
@@ -1214,6 +1215,8 @@ return view.extend({
 		this.topsCardEl = el('div', { 'class': 'tf-card tf-tops-card',
 			'role': 'region', 'aria-label': _('NPU / TOPS') });
 		this.topsCardEl.style.display = 'none';
+		this.mirrorCard = el('div', { 'class': 'tf-card tf-tops-card' });
+		this.mirrorCard.style.display = 'none';
 		/* One day by default: it is the window that answers "what has been
 		 * happening", where the hour view is mostly the last few minutes. */
 		/* the chart tier is derived from the range, never chosen separately */
@@ -1268,6 +1271,7 @@ return view.extend({
 
 			statCard,
 			this.topsCardEl,
+			this.mirrorCard,
 
 			/* The composition sits above the table rather than beside it: the two
 			 * were a flexible two-column row, and below the tablet breakpoint that
@@ -1338,6 +1342,8 @@ return view.extend({
 		watchTheme(node);
 		this.refresh(false);
 		this.loadSeries();
+		this.pollMirror();
+		poll.add(L.bind(this.pollMirror, this), 5);
 		this.pollTops();
 		poll.add(L.bind(this.pollTops, this), 5);
 		poll.add(L.bind(function() {
@@ -1358,6 +1364,53 @@ return view.extend({
 		 * watchers stop asking for samples. */
 		poll.add(L.bind(this.pollLive, this), 1);
 		return node;
+	},
+
+	/* Read a single window. Never feed these observations into WAN accounting. */
+	pollMirror: function() {
+		var card = this.mirrorCard;
+		if (document.hidden) return Promise.resolve();
+		var seq = this.mirrorSeq = (this.mirrorSeq || 0) + 1;
+		var started = Date.now();
+		var hide = L.bind(function() {
+			if (this.mirrorSeq === seq) card.style.display = 'none';
+		}, this);
+		return callDpdkSnapshot().then(L.bind(function(r) {
+			if (this.mirrorSeq !== seq) return;
+			var s = r && r.stats;
+			if (!s || r.ok !== true || !['lan', 'wan', 'r4mirror0'].includes(r.source) ||
+			    typeof r.name !== 'string' || !/^[\w.-]{1,15}$/.test(r.name) ||
+			    !Number.isInteger(r.age_ms) || r.age_ms < 0 || r.age_ms + Date.now() - started >= 8000 ||
+			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {
+				    return Number.isSafeInteger(s[k]) && s[k] >= 0;
+			    }) || s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
+			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) return hide();
+
+			var caption = r.name + ' · ' + s.duration_ms + ' ms' +
+				(s.limited ? ' · ' + _('Sample limit reached') : '');
+			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
+				['IPv4', s.ipv4], ['IPv6', s.ipv6], ['ARP', s.arp], ['VLAN', s.tagged]];
+			var d = s.tops_returns;
+			if (d && Number.isSafeInteger(d.frames) && d.frames >= 0 && Number.isSafeInteger(d.bytes) && d.bytes >= 0)
+				metrics.push([_('TOPS tunnel returns to CPU'), d.frames + ' · ' + fmtBytes(d.bytes)]);
+			if (s.reduced === true) caption += ' · ' + _('High NPU load, slower sampling');
+			dom.content(card, [
+				el('div', { 'class': 'tf-tops-head' }, [
+					el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
+					el('span', { 'class': 'tf-tops-subtitle' }, [ caption ])
+				]),
+				el('div', { 'class': 'tf-tops-metrics' }, metrics.map(function(pair) {
+					return el('div', { 'class': 'tf-tops-metric' }, [
+						el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]),
+						el('b', { 'class': 'tf-tops-value' }, [ String(pair[1]) ])
+					]);
+				})),
+				el('small', {}, [ _('Kernel-visible frames only. VLAN may overlap other counts. Excluded from WAN totals.') ])
+			]);
+			card.style.display = '';
+			clearTimeout(this.mirrorExpiry);
+			this.mirrorExpiry = setTimeout(function() { card.style.display = 'none'; }, 8000 - r.age_ms - (Date.now() - started));
+		}, this)).catch(hide);
 	},
 
 	/* Optional provider, metadata only. Never contributes to totals/rates. */
@@ -1411,6 +1464,12 @@ return view.extend({
 			metric(_('Synchronized tunnels'), m.complete ? String(m.synced) : '—',
 				_('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types)
 		]) ];
+		if (!stale && m.ready && m.complete && m.entries.length && m.diagnosis.flowAvailable) {
+			content.push(el('div', { 'class': 'tf-tops-metrics' }, [1, 2].map(function(path) {
+				return metric(path === 1 ? _('Encapsulation') : _('Decapsulation'),
+					topsDirectionState(m.diagnosis, m.entries, path), _('Observed status for this direction'));
+			})));
+		}
 		if (stale) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
 			[ _('Unable to refresh; showing the last snapshot.') ]));
 		if (!m.complete) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },

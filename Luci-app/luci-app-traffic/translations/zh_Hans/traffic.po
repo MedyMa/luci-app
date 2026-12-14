@@ -784,3 +784,24 @@ msgstr "连接/秒"
 
 msgid "drops/s"
 msgstr "丢包/秒"
+
+msgid "DPDK passive sample"
+msgstr "DPDK 旁路采样"
+
+msgid "Sample limit reached"
+msgstr "已达采样上限"
+
+msgid "Sampled frames"
+msgstr "采样帧数"
+
+msgid "Sampled bytes"
+msgstr "采样流量"
+
+msgid "Kernel-visible frames only. VLAN may overlap other counts. Excluded from WAN totals."
+msgstr "仅统计内核可见的帧。VLAN 可与其他分类重叠，采样结果不计入 WAN 总量。"
+
+msgid "TOPS tunnel returns to CPU"
+msgstr "TOPS 隧道回送 CPU（帧 · 流量）"
+
+msgid "High NPU load, slower sampling"
+msgstr "NPU 高负载，降低采样频率"
