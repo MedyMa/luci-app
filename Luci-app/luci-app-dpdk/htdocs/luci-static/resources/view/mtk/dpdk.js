@@ -44,7 +44,7 @@ function help(title, description) {
 	host.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse') show(true);});
 	host.addEventListener('pointerleave',()=>{if(!pinned) show(false);});
 	button.addEventListener('focus',()=>{if(button.matches(':focus-visible')) show(true);});
-	button.addEventListener('click',()=>{button.focus();pinned=!pinned;show(pinned);});
+	button.addEventListener('click',()=>{button.focus({preventScroll:true});pinned=!pinned;show(pinned);});
 	button.addEventListener('blur',close);
 	button.addEventListener('keydown',e=>{if(e.key==='Escape') close();});
 	show(false);
@@ -97,6 +97,35 @@ function difference(a,b,dt,key) {
 	if (!a || !b || !a.up || !b.up || a.name !== b.name || a.index !== b.index || !valid(a[key]) ||
 	    !valid(b[key]) || b[key] < a[key] || !Number.isFinite(dt) || dt <= 0 || dt > 15000) return null;
 	return (b[key]-a[key])*8/(dt*1000);
+}
+
+// Argon scrolls the content pane. Other themes scroll the document.
+function scrollContainer(page) {
+	for (let p=page.parentElement; p && p!==document.body; p=p.parentElement)
+		if (/^(auto|scroll)$/.test(getComputedStyle(p).overflowY) && p.scrollHeight>p.clientHeight)
+			return p;
+	return document.scrollingElement;
+}
+
+// LuCI attaches the view after its RPCs resolve, too late for native reload restoration.
+function restoreOnReload(page) {
+	const key='luci.dpdk.scrollTop';
+	window.addEventListener('pagehide',()=>{
+		if (!page.isConnected) return;
+		try { sessionStorage.setItem(key,String(scrollContainer(page).scrollTop)); }
+		catch (_) { /* Storage may be blocked. */ }
+	});
+	let top;
+	try {
+		top=Number(sessionStorage.getItem(key));
+		sessionStorage.removeItem(key);
+	} catch (_) { return; }
+	if (!(top>0) || performance.getEntriesByType?.('navigation')[0]?.type!=='reload') return;
+	requestAnimationFrame(()=>{
+		if (!page.isConnected) return;
+		const pane=scrollContainer(page);
+		if (!pane.scrollTop) pane.scrollTop=top;
+	});
 }
 
 return view.extend({
@@ -161,7 +190,7 @@ return view.extend({
 				key==='start'&&!allowed.start?'独占检查未通过，请核对隔离接口、MTU 和硬件加速状态。':'';
 			modeHelp.set((modes[target]?.[1]||'')+(reason?' '+reason:''));
 			select.disabled=busy||!writable||unknown||stop;
-			source.disabled=busy||!source.options.length||state.mode==='monitor'||unknown;
+			source.disabled=busy||!state.ports||!source.options.length||state.mode==='monitor'||unknown;
 			apply.dataset.key=key;
 			apply.className=stop?'dp-danger':'dp-primary';
 			apply.disabled=busy||!!reason||!allowed[key];
@@ -225,11 +254,12 @@ return view.extend({
 			const last=source.value;
 			const selected=monitoring?c.monitor?.source:last;
 			const signature=JSON.stringify(keys.map(k=>[k,all[k].name]));
-			if (source.dataset.signature!==signature) {
+			if (c.ports && source.dataset.signature!==signature) {
 				source.replaceChildren(...keys.map(k=>E('option',{value:k},k===all[k].name?k:k.toUpperCase()+' · '+all[k].name)));
 				source.dataset.signature=signature;
 			}
-			source.value=keys.includes(selected)?selected:monitoring?'':keys.find(k=>all[k].sample)||keys[0]||'';
+			const nextSource=keys.includes(selected)?selected:monitoring?'':keys.find(k=>all[k].sample)||keys[0]||'';
+			if (c.ports && source.value!==nextSource) source.value=nextSource;
 			const key=source.value, p=all[key], old=state.ports?.[key];
 			if (last!==key || !p || p.name!==old?.name || p.index!==old?.index) history=[];
 			if (p && valid(c.sampled) && c.sampled!==state.sampled) {
@@ -244,7 +274,7 @@ return view.extend({
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
 			badge.textContent=!known?'':online?(active?'转发进程运行中':'转发异常'):monitoring?(c.monitor?'采样中':'等待采样'):'';
 			if (known && (!dirty || select.value===c.mode)) {
-				select.value=c.mode;
+				if (select.value!==c.mode) select.value=c.mode;
 				dirty=false;
 			}
 			stats.hidden=!monitoring || !c.monitor?.stats || !p;
@@ -270,10 +300,24 @@ return view.extend({
 				div('dp-c'+i,[label(k),E('strong',{},bytes(v))])));
 			scope.replaceChildren(...[['UIO',!c.ok?'—':c.uio?'已注册':'未就绪'],['HNAT',!c.ok?'—':c.hnat?'已加载':'未加载'],
 				['NPU 使用率',valid(c.npu_milli)&&c.npu_milli<=100000?num(c.npu_milli/1000)+'%':'—']].map(([k,v])=>div('',[label(k),E('b',{},v)])));
-			rows.replaceChildren(...Object.values(all).map(p=>div('dp-row',[
-				div('dp-ident',[icon('port'),label(p.name)]),label(desc(p),p.up?'dp-good':''),
-				label(p.mtu?String(p.mtu):'—'),label(bytes(p.rx),'dp-c0'),label(bytes(p.tx),'dp-c1')
-			])));
+			// Keep existing rows on transient read failures, but clear stale metrics.
+			const devices=Object.values(all);
+			const count=c.ports?devices.length:rows.childElementCount;
+			while (rows.childElementCount>count) rows.lastElementChild.remove();
+			for (let i=0;i<count;i++) {
+				let row=rows.children[i];
+				if (!row) {
+					row=div('dp-row',[div('dp-ident',[icon('port'),label('')]),label(''),label(''),label('','dp-c0'),label('','dp-c1')]);
+					rows.append(row);
+				}
+				const device=devices[i], cells=row.children;
+				const name=cells[0].lastElementChild;
+				if (device && name.textContent!==device.name) name.textContent=device.name;
+				cells[1].classList.toggle('dp-good',!!device?.up);
+				[desc(device),device?.mtu?String(device.mtu):'—',bytes(device?.rx),bytes(device?.tx)].forEach((value,k)=>{
+					if (cells[k+1].textContent!==value) cells[k+1].textContent=value;
+				});
+			}
 			filterPanel.hidden=!filter;
 			npu.textContent=c.npu==='full'?'表已满':'有空位';
 			allowed={monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
@@ -290,7 +334,15 @@ return view.extend({
 		async function refresh() {
 			const id=++serial;
 			const next=await readStatus();
-			if (serial===id) update(next);
+			if (serial!==id || !page.isConnected) return;
+			// Read the position after the async request so scrolling during it wins.
+			const pane=scrollContainer(page), top=pane.scrollTop;
+			// A missing sample or a shorter set of counters must not collapse
+			// the page underneath a reader. Release the height on a mode change.
+			const keepHeight=top>0 && (!next?.ok || !state.ok || next.mode===state.mode);
+			page.style.minHeight=keepHeight?page.offsetHeight+'px':'';
+			update(next);
+			if (pane.scrollTop!==top) pane.scrollTop=top;
 		}
 		function action(key,title,target,glyph,cls='',confirm) {
 			const perform=async()=>{
@@ -348,6 +400,7 @@ return view.extend({
 		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,notice,stats]),div('dp-grid',[topology,traffic]),
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
+		restoreOnReload(page);
 		poll.add(refresh,5);
 		return page;
 	}
