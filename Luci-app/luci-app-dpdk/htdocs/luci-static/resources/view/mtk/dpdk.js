@@ -30,7 +30,7 @@ for (const method of ['status','monitor','start','stop','lookup','add','del'])
 
 const modes = {
 	normal: ['普通模式', '由系统处理网络流量，保留原有路由和硬件加速。'],
-	monitor: ['旁路监测模式', '只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 五核平均使用率达到 95% 时延长采样间隔。仅在固件支持时由 NPU 分类镜像帧头，其余由 CPU 处理。TOPS 回送单独统计。'],
+	monitor: ['旁路监测模式', '只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。仅在固件支持时由 NPU 分类镜像帧头，其余由 CPU 处理。TOPS 回送单独统计。'],
 	isolated: ['独立网口模式', '仅在两个隔离网口之间做二层转发，绕过路由和防火墙。']
 };
 function help(title, description) {
@@ -138,7 +138,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r5'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r13'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -173,7 +173,20 @@ return view.extend({
 			renderMode();
 		}},Object.entries(modes).map(([value,[name]])=>E('option',{value},name)));
 		const badge=label('','dp-current');
-		const stats=div('dp-sample');
+		const sampleTitle=label('—'), sampleTime=label('—');
+		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
+		const sampleValues=sampleLabels.map(()=>label('—'));
+		const sampleNote=label('','dp-sample-note');
+		const stats=div('dp-sample',[
+			div('dp-sample-head',[sampleTitle,sampleTime]),
+			...sampleLabels.map((title,i)=>
+				div('dp-sample-item',[label(title),sampleValues[i]])),
+			sampleNote
+		]);
+		stats.hidden=true;
+		function setText(node,value) {
+			if (node.textContent!==value) node.textContent=value;
+		}
 		const apply=E('button',{type:'button',class:'dp-primary',click:()=>{
 			if (!busy && !apply.disabled) commands[apply.dataset.key]();
 		}});
@@ -279,26 +292,29 @@ return view.extend({
 			}
 			if (headline.textContent!==current) headline.textContent=current;
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
-			badge.textContent=!known?'':online?(active?'转发进程运行中':'转发异常'):monitoring?(c.monitor?'采样中':'等待采样'):'';
+			badge.textContent=!known?'':online?(active?'转发进程运行中':'转发异常'):monitoring?(c.monitor?'采样中':'等待中'):'';
 			if (known && (!dirty || select.value===c.mode)) {
 				if (select.value!==c.mode) select.value=c.mode;
 				dirty=false;
 			}
-			stats.hidden=!monitoring || !c.monitor?.stats || !p;
-			stats.replaceChildren();
+			// Keep the same cells during a gap. Never reuse the previous interface's values.
+			if (c.ok) stats.hidden=!monitoring;
 			if (!stats.hidden) {
-				const m=c.monitor.stats;
-				stats.append(label(p.name+' · '+m.duration_ms+' ms'+(m.limited?' · 已达上限':'')+(m.reduced?' · NPU 高负载，降低采样频率':'')),...['frames','bytes','ipv4','ipv6','arp','tagged'].map((key,i)=>
-					label(['帧数','流量','IPv4','IPv6','ARP','VLAN'][i]+' '+(i===1?bytes(m[key]):valid(m[key])?num(m[key]):'—'))));
+				const m=monitoring && p ? c.monitor?.stats : null;
+				const n=m?.npu_frames, classified=valid(n) && valid(m?.frames) && n<=m.frames;
+				setText(sampleTitle,m?p.name:'—');
+				setText(sampleTime,valid(m?.duration_ms)?m.duration_ms+' ms':'等待采样');
+				const values=[m?.frames,bytes(m?.bytes),m?.ipv4,m?.ipv6,m?.arp,m?.tagged,
+					classified?n:null,classified?m.frames-n:null];
+				values.forEach((v,i)=>setText(sampleValues[i],i===1?v:valid(v)?num(v)+(i>=6?' 帧':''):'—'));
+				const delta=m?.tops_returns, notes=[];
+				if (m?.limited) notes.push('已达上限');
+				if (m?.reduced) notes.push('NPU 高负载，降低采样频率');
+				if (valid(delta?.frames) && valid(delta?.bytes))
+					notes.push('同期 TOPS 隧道回送 '+num(delta.frames)+' 帧 · '+bytes(delta.bytes));
+				setText(sampleNote,notes.join(' · '));
+				sampleNote.hidden=!notes.length;
 			}
-			if (!stats.hidden) {
-				const {frames, npu_frames:n} = c.monitor.stats;
-				if (valid(n) && valid(frames) && n <= frames && frames > 0)
-					stats.append(label('镜像分类 · NPU '+num(n)+' 帧 · CPU '+num(frames-n)+' 帧'));
-			}
-			const delta=c.monitor?.stats?.tops_returns;
-			if (!stats.hidden && valid(delta?.frames) && valid(delta?.bytes))
-				stats.append(label('同期 TOPS 隧道回送 '+num(delta.frames)+' 帧 · '+bytes(delta.bytes)));
 			updated.textContent=c.ok?'更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}):'刷新失败';
 			for (let i=0;i<2;i++) totals[i].textContent=rate(history[history.length-1]?.v[i]);
 			const desc = p=>!p?'—':p.up?'已连接':'未连接';

@@ -164,13 +164,17 @@ def npu_load():
                 return cached, 15 - age
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         pass
+    return live_load(), 15
+
+
+def live_load():
     try:
         result = subprocess.run(['/usr/bin/mtk-npu-usage'], timeout=2,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True)
-        return usage(json.loads(result.stdout)), 15
+        return usage(json.loads(result.stdout))
     except (OSError, subprocess.SubprocessError, ValueError):
-        return None, 15
+        return None
 
 
 def returns():
@@ -224,19 +228,12 @@ def monitor_loop(key):
     signal.signal(signal.SIGINT, stop)
     tmp = SAMPLE + '.' + str(os.getpid())
     row = get_source(key)
-    load = None
-    next_read = 0
     prefix = [IP, 'netns', 'exec', 'dpdklab'] if key == MIRROR else []
     try:
         while not stopping:
             current = get_source(key)
             if (current['name'], current['index']) != (row['name'], row['index']):
                 raise ValueError
-            if time.monotonic() >= next_read:
-                load, ttl = npu_load()
-                next_read = time.monotonic() + ttl
-            if stopping:
-                break
             before = returns()
             # A sample can outlast the stop RPC. Reap only our own child,
             # including when procd signals us during process creation.
@@ -279,6 +276,11 @@ def monitor_loop(key):
                     stats.get('limited') is not (stats['frames'] == 65536) or
                     sum(stats[k] for k in ('ipv4','ipv6','arp')) > stats['frames']):
                 raise ValueError
+            # Read after the sampler has released the mailbox. On v4 the
+            # Traffic cache can predate the entire CX0 measurement window.
+            load = live_load() if os.path.exists('/proc/npu/mirror-load') else npu_load()[0]
+            if stopping:
+                break
             # Leave more headroom when TOPS is busy or a burst filled the ring budget.
             slow = load is not None and load >= 95000
             stats.update(npu_milli=load, tops_returns=delta, reduced=slow)
@@ -321,7 +323,7 @@ def snapshot():
     record = current_sample(pid) if mode == 'monitor' else None
     if record:
         return {k: record[k] for k in ('name', 'source', 'stats', 'age_ms')}
-    return {}
+    return {'monitoring': mode == 'monitor'}
 
 
 def conflicts():

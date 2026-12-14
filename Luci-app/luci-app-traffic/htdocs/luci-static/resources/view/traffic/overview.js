@@ -1350,7 +1350,7 @@ return view.extend({
 		this.refresh(false);
 		this.loadSeries();
 		this.pollMirror();
-		poll.add(L.bind(this.pollMirror, this), 5);
+		poll.add(L.bind(this.pollMirror, this), 2);
 		this.pollTops();
 		poll.add(L.bind(this.pollTops, this), 5);
 		poll.add(L.bind(function() {
@@ -1378,46 +1378,73 @@ return view.extend({
 		var card = this.mirrorCard;
 		if (document.hidden) return Promise.resolve();
 		var seq = this.mirrorSeq = (this.mirrorSeq || 0) + 1;
-		var started = Date.now();
-		var hide = L.bind(function() {
-			if (this.mirrorSeq === seq) card.style.display = 'none';
+		var started = performance.now();
+		// An expired sample loses its numbers, not its place in the page.
+		// Only an explicit stop or sustained unavailability collapses it.
+		var stale = L.bind(function() {
+			if (this.mirrorCard !== card || !this.mirrorFields) return;
+			this.mirrorFields.caption.textContent = _('Snapshot out of date');
+			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
+		}, this);
+		var stop = L.bind(function() {
+			if (this.mirrorCard !== card) return;
+			clearTimeout(this.mirrorExpiry);
+			clearTimeout(this.mirrorRemoval);
+			card.style.display = 'none';
 		}, this);
 		return callDpdkSnapshot().then(L.bind(function(r) {
-			if (this.mirrorSeq !== seq) return;
+			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
+			if (r && r.ok === true && r.monitoring === false) return stop();
 			var s = r && r.stats;
+			var age = r && r.age_ms + performance.now() - started;
 			if (!s || r.ok !== true || !['lan', 'wan', 'dpdkmirror0'].includes(r.source) ||
 			    typeof r.name !== 'string' || !/^[\w.-]{1,15}$/.test(r.name) ||
-			    !Number.isInteger(r.age_ms) || r.age_ms < 0 || r.age_ms + Date.now() - started >= 8000 ||
+			    !Number.isInteger(r.age_ms) || r.age_ms < 0 || age >= 8000 ||
 			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {
 				    return Number.isSafeInteger(s[k]) && s[k] >= 0;
 			    }) || s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
-			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) return hide();
+			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) return;
 
 			var caption = r.name + ' · ' + s.duration_ms + ' ms' +
 				(s.limited ? ' · ' + _('Sample limit reached') : '');
 			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
 				['IPv4', s.ipv4], ['IPv6', s.ipv6], ['ARP', s.arp], ['VLAN', s.tagged]];
 			var d = s.tops_returns;
-			if (d && Number.isSafeInteger(d.frames) && d.frames >= 0 && Number.isSafeInteger(d.bytes) && d.bytes >= 0)
-				metrics.push([_('TOPS tunnel returns to CPU'), d.frames + ' · ' + fmtBytes(d.bytes)]);
+			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
+				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
+			metrics.push([_('TOPS tunnel returns to CPU'), returns ? d.frames + ' · ' + fmtBytes(d.bytes) : '—']);
 			if (s.reduced === true) caption += ' · ' + _('High NPU load, slower sampling');
-			dom.content(card, [
-				el('div', { 'class': 'tf-tops-head' }, [
-					el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
-					el('span', { 'class': 'tf-tops-subtitle' }, [ caption ])
-				]),
-				el('div', { 'class': 'tf-tops-metrics' }, metrics.map(function(pair) {
-					return el('div', { 'class': 'tf-tops-metric' }, [
-						el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]),
-						el('b', { 'class': 'tf-tops-value' }, [ String(pair[1]) ])
-					]);
-				})),
-				el('small', {}, [ _('Kernel-visible frames only. VLAN may overlap other counts. Excluded from WAN totals.') ])
-			]);
-			card.style.display = '';
+
+			var fields = this.mirrorFields;
+			if (!fields || fields.card !== card) {
+				fields = this.mirrorFields = { card: card, values: [],
+					caption: el('span', { 'class': 'tf-tops-subtitle' }) };
+				dom.content(card, [
+					el('div', { 'class': 'tf-tops-head' }, [
+						el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
+						fields.caption
+					]),
+					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(function(pair) {
+						var value = el('b', { 'class': 'tf-tops-value' });
+						fields.values.push(value);
+						return el('div', { 'class': 'tf-tops-metric' }, [
+							el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value
+						]);
+					})),
+					el('small', {}, [ _('Kernel-visible frames only. VLAN may overlap other counts. Excluded from WAN totals.') ])
+				]);
+			}
+			if (fields.caption.textContent !== caption) fields.caption.textContent = caption;
+			metrics.forEach(function(pair, i) {
+				var text = String(pair[1]);
+				if (fields.values[i].textContent !== text) fields.values[i].textContent = text;
+			});
+			if (card.style.display === 'none') card.style.display = '';
 			clearTimeout(this.mirrorExpiry);
-			this.mirrorExpiry = setTimeout(function() { card.style.display = 'none'; }, 8000 - r.age_ms - (Date.now() - started));
-		}, this)).catch(hide);
+			clearTimeout(this.mirrorRemoval);
+			this.mirrorExpiry = setTimeout(stale, 8000 - age);
+			this.mirrorRemoval = setTimeout(stop, 30000 - age);
+		}, this)).catch(function() { /* Existing freshness timers stay armed. */ });
 	},
 
 	/* Optional provider, metadata only. Never contributes to totals/rates. */

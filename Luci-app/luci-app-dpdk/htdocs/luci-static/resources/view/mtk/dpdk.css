@@ -169,6 +169,10 @@
 .dp-summary>.dp-feedback:not(:empty) {margin:0 var(--pad) 16px;color:var(--red)}
 .dp-runtime>span,.dp-field,.dp-sample {font-size:14px;color:var(--muted)}
 .dp-runtime .dp-current {font-size:13px}
+@container dp (max-width:345px) {
+	.dp-page .dp-runtime {gap:6px;white-space:nowrap}
+	.dp-page .dp-runtime>span {font-size:12px}
+}
 .dp-runtime .dp-current:empty {display:none}
 .dp-status.dp-error {color:var(--red)}
 .dp-field {gap:0}
@@ -179,8 +183,26 @@
 .dp-page .dp-info .dp-icon {width:16px;height:16px;color:inherit}
 .dp-page .dp-info:is(:hover,:focus) {color:var(--accent)}
 .dp-page .dp-tip {position:absolute;z-index:12;top:100%;left:0;width:min(270px,90cqi);padding:10px 13px;background:#26354c;color:#fff;font-family:inherit;font-size:13px;font-weight:400;line-height:1.6;white-space:normal;text-align:left;box-shadow:0 4px 16px #0002;border-radius:9px}
-.dp-page .dp-sample {flex-wrap:wrap;gap:8px 16px;font-size:13px}
-.dp-sample span:first-child {color:var(--accent);font-weight:600}
+.dp-page .dp-sample {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 20px;font-size:13px;font-variant-numeric:tabular-nums}
+.dp-sample-head,.dp-sample-item {display:flex;align-items:baseline;justify-content:space-between;gap:4px;min-width:0}
+.dp-sample-head,.dp-sample-note {grid-column:1/-1}
+.dp-sample-head span:first-child {color:var(--accent);font-weight:600}
+.dp-sample-item span:last-child {color:var(--ink);font-weight:600;text-align:right;white-space:nowrap}
+.dp-sample-item:nth-last-child(-n+3) {padding-top:9px;border-top:1px solid var(--line)}
+.dp-sample-item:nth-last-child(3) span:last-child {color:var(--good)}
+@container dp (min-width:760px) {
+	.dp-page .dp-sample {grid-template-columns:repeat(4,minmax(0,1fr));column-gap:32px}
+	.dp-sample-item:nth-last-child(-n+5) {padding-top:9px;border-top:1px solid var(--line)}
+}
+@container dp (max-width:375px) {
+	.dp-page .dp-sample {column-gap:14px;font-size:12px}
+	.dp-sample-item:nth-last-child(-n+3) {display:grid;gap:1px}
+	.dp-sample-item:nth-last-child(-n+3) span:last-child {text-align:left}
+}
+@container dp (max-width:310px) {
+	.dp-page .dp-sample-item {display:grid;gap:1px}
+	.dp-page .dp-sample-item span:last-child {text-align:left}
+}
 @container dp (max-width:740px) {
 	.dp-modebar {align-items:stretch;flex-direction:column}
 	.dp-config {gap:8px}
@@ -198,5 +220,4 @@
 .dp-page .dp-counter strong {display:block;font-size:clamp(16px,2vw,22px);margin-top:6px}
 .dp-page select[aria-label="统计接口"] {max-width:100%;margin-top:14px}
 .dp-page .dp-ident {overflow-wrap:anywhere}
-.dp-page .dp-sample {flex-wrap:wrap}
 .dp-page [hidden] {display:none!important}
