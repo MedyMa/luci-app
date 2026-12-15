@@ -1423,6 +1423,19 @@ return view.extend({
 				[_('CPU classified frames'), hasNpu ? s.frames - s.npu_frames : '—'],
 				[_('Capture socket drops'), drops ? s.socket_drops : '—'],
 				[_('Truncated copies'), truncated ? s.truncated : '—']);
+			// Tuple metrics describe subsets of this sample, never additional bytes.
+			var flow = s.flow;
+			var tuples = flow && flow.enabled === true && flow.invalid === false &&
+				['packets', 'hits', 'verified', 'throttled', 'errors'].every(function(k) {
+					return Number.isSafeInteger(flow[k]) && flow[k] >= 0;
+				}) && flow.packets <= s.ipv4 + s.ipv6 &&
+				flow.hits + flow.verified + flow.throttled <= flow.packets;
+			metrics.push([_('Parsed five-tuple frames'), tuples ? flow.packets : '—'],
+				[_('Tuple cache hits'), tuples ? flow.hits : '—'],
+				[_('CX0 verified frames'), tuples ? flow.verified : '—'],
+				[_('Throttled tuple frames'), tuples ? flow.throttled : '—']);
+			if (tuples && flow.errors) caption += ' · ' + _('Tuple verification failed, using CPU');
+			if (flow && flow.invalid === true) caption += ' · ' + _('Invalid tuple rules');
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;

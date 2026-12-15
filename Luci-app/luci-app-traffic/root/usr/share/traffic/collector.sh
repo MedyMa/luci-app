@@ -416,7 +416,7 @@ init_state() {
         # flow from zero once.
         rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" \
               "$STATE_DIR/stat.tsv" "$STATE_DIR/ac.tsv" \
-              "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" \
+              "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" \
               "$STATE_DIR/wan.abs" "$STATE_DIR/wan.tsv" "$STATE_DIR/wan.delta"
         # the counters these snapshots were taken from are gone, so they would
         # only produce a clamped-to-zero delta for the hour they are lost in
@@ -859,26 +859,26 @@ acct_hosts() {
 ACCT_MAX_HOSTS=${ACCT_MAX_HOSTS:-300}
 
 acct_sync() {
-    local lan hosts known h n
+    local lan hosts known h n family
     lan=$(detect_lan_dev)
     [ -n "$lan" ] || return 1
     hosts=$(acct_hosts | sort -u | tr '\n' ' ')
     known=$(cat "$STATE_DIR/acct.hosts" 2>/dev/null)
 
-    # shellcheck disable=SC2086
-    n=$(printf '%s' $known | wc -w)
+    n=$(printf '%s\n' "$known" | wc -w)
     if [ "$lan" != "$(cat "$STATE_DIR/acct.dev" 2>/dev/null)" ] ||
        [ "$n" -gt "$ACCT_MAX_HOSTS" ] ||
        ! nft_run list chain $ACCT_TABLE pre >/dev/null 2>&1 ||
        ! nft_run list chain $ACCT_TABLE post >/dev/null 2>&1; then
         known=""
+        rm -f "$STATE_DIR/acct.dev"
         nft_run add table $ACCT_TABLE 2>/dev/null
         nft_run add chain $ACCT_TABLE pre '{ type filter hook prerouting priority raw; policy accept; }' 2>/dev/null
         nft_run add chain $ACCT_TABLE post '{ type filter hook postrouting priority 101; policy accept; }' 2>/dev/null
         nft_run list chain $ACCT_TABLE pre >/dev/null 2>&1 || return 1
         nft_run list chain $ACCT_TABLE post >/dev/null 2>&1 || return 1
-        nft_run flush chain $ACCT_TABLE pre 2>/dev/null
-        nft_run flush chain $ACCT_TABLE post 2>/dev/null
+        nft_run flush chain $ACCT_TABLE pre 2>/dev/null || return 1
+        nft_run flush chain $ACCT_TABLE post 2>/dev/null || return 1
         # the counters just went back to zero, so the baseline has to go too
         rm -f "$STATE_DIR/acct.abs"
         printf '%s\n' "$lan" > "$STATE_DIR/acct.dev"
@@ -886,12 +886,13 @@ acct_sync() {
 
     for h in $hosts; do
         case " $known " in *" $h "*) continue ;; esac
-        case "$h" in
-            *:*) nft_run add rule $ACCT_TABLE pre  iifname "$lan" ip6 saddr "$h" counter 2>/dev/null
-                 nft_run add rule $ACCT_TABLE post oifname "$lan" ip6 daddr "$h" counter 2>/dev/null ;;
-            *)   nft_run add rule $ACCT_TABLE pre  iifname "$lan" ip saddr "$h" counter 2>/dev/null
-                 nft_run add rule $ACCT_TABLE post oifname "$lan" ip daddr "$h" counter 2>/dev/null ;;
-        esac
+        case "$h" in *:*) family=ip6 ;; *) family=ip ;; esac
+        # Force a clean rebuild after a partial pair, never duplicate a rule.
+        if ! nft_run add rule $ACCT_TABLE pre iifname "$lan" "$family" saddr "$h" counter 2>/dev/null ||
+           ! nft_run add rule $ACCT_TABLE post oifname "$lan" "$family" daddr "$h" counter 2>/dev/null; then
+            rm -f "$STATE_DIR/acct.dev"
+            return 1
+        fi
         known="$known $h"
     done
     printf '%s\n' "$known" > "$STATE_DIR/acct.hosts"
@@ -913,7 +914,9 @@ acct_read() {
                 if ($i == "saddr" || $i == "daddr") a = $(i + 1)
                 else if ($i == "bytes") b = $(i + 1)
             }
-            if (a != "" && b != "") print a "\t" b
+            if (a == "") next
+            if (b !~ /^[0-9]+$/ || seen[a]++) exit 1
+            print a "\t" b
         }'
 }
 
@@ -952,10 +955,32 @@ publish_live_env() {
     return 0
 }
 
+# The MTK PPE can offload independently of the firewall flowtable. A loaded
+# module alone says nothing about whether it writes counters into conntrack.
+hnat_accounting() {
+    local file=${TRAFFIC_HNAT_ACCOUNTING:-/sys/kernel/debug/hnat/accounting}
+    [ -r "$file" ] && [ -r "$CT" ] || return 1
+    awk '
+        /^experimental_enabled=1$/ { enabled=1 }
+        /(^| )poll_enabled=/ { status=1; active=($0 ~ /(^| )poll_enabled=1( |$)/) }
+        /(^| )ct_written_bytes=[1-9]/ { written=1 }
+        END { exit !(enabled && (status ? active : written)) }
+    ' "$file" 2>/dev/null
+}
+
 # Turn the absolute counters into this round deltas and accumulate them per
 # client.  A counter that went backwards means the rules were rebuilt (a
 # firewall reload wipes our table), so the new value is used as the delta.
 account_clients() {
+    local was_fallback=0
+    [ ! -e "$STATE_DIR/acct.rebase" ] || was_fallback=1
+    read_client_counters
+    if [ "$ACCT_ON" = 0 ] && [ "$was_fallback" = 0 ]; then
+        : > "$STATE_DIR/acct.rebase"
+    fi
+}
+
+read_client_counters() {
     local m off offh counters
     ACCT_ON=0
     # Which layer produces the client totals is decided here, not only by the
@@ -967,20 +992,20 @@ account_clients() {
     # accounting still records it.  That is also why the totals looked wrong on a
     # router whose firewall has offloading on, which is the common default.
     #
-    # 'auto' (the shipped value) follows the firewall setting; an explicit 0 or 1
-    # in the config always wins.
-    off=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null)
-    offh=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
-    if [ "$off" = "1" ] || [ "$offh" = "1" ]; then ACCT_OFFLOAD=1; else ACCT_OFFLOAD=0; fi
+    # Auto follows the firewall and active PPE accounting. An explicit
+    # accounting setting always wins.
+    off=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading' 2>/dev/null)
+    offh=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading_hw' 2>/dev/null)
+    if [ "$off" = "1" ] || [ "$offh" = "1" ] || hnat_accounting; then ACCT_OFFLOAD=1; else ACCT_OFFLOAD=0; fi
     case "$(uci_get accounting)" in
         0) CFG_ACCT=0 ;;
         1) CFG_ACCT=1 ;;
         *) if [ "$ACCT_OFFLOAD" = "1" ]; then CFG_ACCT=0; else CFG_ACCT=1; fi ;;
     esac
-    [ "$CFG_ACCT" = "1" ] || return 0
+    [ "$CFG_ACCT" = "1" ] || { rm -f "$STATE_DIR/acct.off"; return 0; }
     acct_available || { acct_off "nft is not installed"; return 0; }
     acct_sync || { acct_off "the counter table could not be set up"; return 0; }
-    : > "$STATE_DIR/acct.new"
+    : > "$STATE_DIR/acct.new" || return 0
     for m in pre post; do
         if ! counters=$(acct_read "$m"); then
             # Both directions form one snapshot. Keep the previous absolute
@@ -989,11 +1014,17 @@ account_clients() {
             acct_off "the counter snapshot could not be read"
             return 0
         fi
-        printf '%s\n' "$counters" | awk -v m="$m" -F'\t' 'NF == 2 { print m "\t" $1 "\t" $2 }' >> "$STATE_DIR/acct.new"
+        printf '%s\n' "$counters" | awk -v m="$m" -F'\t' 'NF == 2 { print m "\t" $1 "\t" $2 }' >> "$STATE_DIR/acct.new" || return 0
     done
-    ACCT_ON=1
+    # Rebase on return to nft. Let classify() account the transition round
+    # from conntrack too, as nft spans the entire previous outage.
     rm -f "$STATE_DIR/acct.off"
-    : > "$STATE_DIR/acct_delta.tsv"
+    if [ -f "$STATE_DIR/acct.rebase" ]; then
+        mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 0
+        rm -f "$STATE_DIR/acct.rebase"
+        return 0
+    fi
+    : > "$STATE_DIR/acct_delta.tsv" || return 0
 
     awk -F'\t' -v abs="$STATE_DIR/acct.abs" -v cum="$STATE_DIR/acct.tsv" \
         -v dl="$STATE_DIR/acct_delta.tsv" '
@@ -1019,18 +1050,24 @@ account_clients() {
                 if (down[ip] + up[ip] > 0) printf "%s\t%.0f\t%.0f\n", ip, down[ip], up[ip] > dl
             }
             for (ip in td) printf "%s\t%.0f\t%.0f\n", ip, td[ip], tu[ip] > cum
-        }' "$STATE_DIR/acct.new" 2>/dev/null
-    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs"
+        }' "$STATE_DIR/acct.new" 2>/dev/null || return 0
+    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 0
 
-    # clients.tsv is what the page lists: when the counters are running they are
-    # the client totals, and conntrack only supplies the application attribution.
-    if [ "$ACCT_ON" = "1" ] && [ -f "$STATE_DIR/acct.tsv" ]; then
-        # BusyBox awk's %d saturates at 2147483647. Byte counts must use
-        # %.0f so both the TSV state and the JSON snapshot keep full integers.
-        awk -F'\t' '{ if ($2 + $3 > 0) printf "%s\t%.0f\t%.0f\t%.0f\n", $1, $2 + $3, $2, $3 }' \
-            "$STATE_DIR/acct.tsv" > "$STATE_DIR/clients.new" 2>/dev/null \
-            && mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv"
-    fi
+    # One monotonically increasing client ledger across nft/conntrack
+    # changes. Merge only this round, never replace history with nft totals.
+    awk -F'\t' -v old="$STATE_DIR/clients.tsv" '
+        BEGIN {
+            while ((getline l < old) > 0) {
+                split(l, f, "\t"); total[f[1]]=f[2]+0
+                down[f[1]]=f[3]+0; up[f[1]]=f[4]+0
+            }
+            close(old)
+        }
+        { total[$1]+=$2+$3; down[$1]+=$2; up[$1]+=$3 }
+        END { for (ip in total) if (total[ip]>0)
+            printf "%s\t%.0f\t%.0f\t%.0f\n", ip, total[ip], down[ip], up[ip] }
+    ' "$STATE_DIR/acct_delta.tsv" > "$STATE_DIR/clients.new" &&
+        mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv" && ACCT_ON=1
     return 0
 }
 
@@ -1078,7 +1115,7 @@ iface_stat() {
 # during a download the LAN-side port mirrors the same traffic, and a per-round
 # comparison could pick it and then keep switching between the two.
 bridge_member() {
-    local base=${TRAFFIC_SYS_NET:-/sys/class/net} m st rd tu v best= bestv=0
+    local base=${TRAFFIC_SYS_NET:-${TRAFFIC_SYS_CLASS_NET:-/sys/class/net}} m st rd tu v best= bestv=0
 
     [ -d "$base/$1/brif" ] || return 1
     for m in "$base/$1/brif"/*; do
@@ -1100,29 +1137,37 @@ EOF
 
 wan_if() {
     local d m
-
+    WAN_IF=
     d=$(uci_get wan_if)
     if [ -n "$d" ]; then
         case "$d" in *@*) d=${d##*@} ;; esac
-        if [ -n "$(iface_stat "$d")" ]; then WAN_IF=$d; return 0; fi
+        case "$d" in ''|lo|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+        [ -n "$(iface_stat "$d")" ] || return 1
+        WAN_IF=$d
+        return 0
     fi
 
-    d=
+    # Only usable default routes. RTF_UP is bit 0, RTF_REJECT bit 9.
     [ -r "$PROC_NET_ROUTE" ] &&
-        d=$(awk '$2 == "00000000" && $4 != "0000" { print $1; exit }' "$PROC_NET_ROUTE" 2>/dev/null)
+        d=$(awk '$1!="lo" && $2=="00000000" && $8=="00000000" &&
+                 $4~/[13579bBdDfF]$/ && $4!~/[2367abABefEF]..$/ &&
+                 (!dev || $7+0<metric) { dev=$1; metric=$7+0 }
+                 END { print dev }' "$PROC_NET_ROUTE" 2>/dev/null)
     if [ -z "$d" ] && [ -r "$PROC_NET_ROUTE6" ]; then
-        # the IPv6 default route: all-zero destination, zero prefix length
-        d=$(awk 'length($1) == 32 && $1 ~ /^0+$/ && $2 == "00" { print $10; exit }' "$PROC_NET_ROUTE6" 2>/dev/null)
+        # IPv6 metrics are fixed-width hex. Force lexical comparison.
+        d=$(awk 'length($1)==32 && $1~/^0+$/ && $2=="00" && $10!="lo" &&
+                 $9~/[13579bBdDfF]$/ && $9!~/[2367abABefEF]..$/ &&
+                 (!dev || "x" tolower($6)<metric) { dev=$10; metric="x" tolower($6) }
+                 END { print dev }' "$PROC_NET_ROUTE6" 2>/dev/null)
     fi
     if [ -z "$d" ]; then
-        d=$(uci -q get network.wan.device 2>/dev/null)
+        d=$("$UCI" -q get network.wan.device 2>/dev/null)
         case "$d" in *@*) d=${d##*@} ;; esac
     fi
     # Only a name that /proc/net/dev knows can be measured.  Anything else has to
     # leave WAN_IF empty, so that the page falls back to the attributed numbers
     # instead of being handed a total of zero.
-    [ -n "$d" ] || return 1
-    [ "$d" != "lo" ] || return 1
+    case "$d" in ''|lo|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
     [ -n "$(iface_stat "$d")" ] || return 1
     # A bridge is measured through the port that is really carrying the traffic.
     m=$(bridge_member "$d")
@@ -1135,7 +1180,8 @@ wan_if() {
 #   wan.tsv    this session's cumulative <down>/<up>
 #   wan.delta  this round's increment, which is what the series is built from
 iface_account() {
-    local raw nd nu pd pu td tu cd cu
+    local raw nd nu pd pu td tu cd cu prev= idx= after= path
+    local base=${TRAFFIC_SYS_CLASS_NET:-${TRAFFIC_SYS_NET:-/sys/class/net}}
 
     # Cleared first, so that wan.delta existing means one thing only: it is this
     # round's interface delta.  Every path below that cannot measure this round
@@ -1143,20 +1189,30 @@ iface_account() {
     # sample - without this, a device that disappeared mid-session would leave the
     # last delta on disk and the chart would keep drawing it every round.
     rm -f "$STATE_DIR/wan.delta"
-    [ -n "$WAN_IF" ] || wan_if || return 0
+    # Never span an attributed fallback interval with a later WAN delta.
+    if ! wan_if; then rm -f "$STATE_DIR/wan.abs"; return 0; fi
+    path="$base/$WAN_IF/ifindex"
+    [ ! -r "$path" ] || read -r idx < "$path"
     raw=$(iface_stat "$WAN_IF")
-    [ -n "$raw" ] || return 0
+    [ ! -r "$path" ] || read -r after < "$path"
+    if [ -z "$raw" ] || [ "$idx" != "$after" ]; then
+        WAN_IF=
+        rm -f "$STATE_DIR/wan.abs"
+        return 0
+    fi
     read -r nd nu <<EOF
 $raw
 EOF
-    # A counter that is not a number is not a zero: leave the state alone rather
-    # than replacing a real total with one.
-    case "$nd" in ''|*[!0-9]*) return 0 ;; esac
-    case "$nu" in ''|*[!0-9]*) return 0 ;; esac
+    # Invalid readings break continuity, never replace the cumulative total.
+    case "$nd $nu $idx" in " "*|*"  "*|*[!0-9" "]*)
+        WAN_IF=
+        rm -f "$STATE_DIR/wan.abs"
+        return 0 ;;
+    esac
 
     pd=; pu=
     if [ -s "$STATE_DIR/wan.abs" ]; then
-        { read -r pd; read -r pu; } < "$STATE_DIR/wan.abs"
+        { read -r pd; read -r pu; read -r prev || :; } < "$STATE_DIR/wan.abs"
     fi
     case "$pd" in ''|*[!0-9]*) pd= ;; esac
     case "$pu" in ''|*[!0-9]*) pu= ;; esac
@@ -1165,16 +1221,13 @@ EOF
     # counters are the device's since it came up, which on a router that has been
     # running for a week is a week of traffic; counting that as the session's
     # first round would publish a total that never happened.
-    if [ -z "$pd" ] || [ -z "$pu" ]; then
+    if [ -z "$pd" ] || [ -z "$pu" ] ||
+       { [ -n "$prev" ] && [ "$prev" != "$WAN_IF:$idx" ]; }; then
         cd=0; cu=0
-    elif [ "$nd" -lt "$pd" ] || [ "$nu" -lt "$pu" ]; then
-        # The device was taken down and re-created, so its counters started over.
-        # What it has counted since is traffic nothing has accounted for yet, and
-        # counting it is the only option that neither loses the round nor comes
-        # back as a negative delta added to an unsigned total.
-        cd=$nd; cu=$nu
     else
-        cd=$((nd - pd)); cu=$((nu - pu))
+        # A reset in one direction must not replay the other counter.
+        if [ "$nd" -lt "$pd" ]; then cd=$nd; else cd=$((nd - pd)); fi
+        if [ "$nu" -lt "$pu" ]; then cu=$nu; else cu=$((nu - pu)); fi
     fi
 
     td=0; tu=0
@@ -1188,7 +1241,7 @@ EOF
         mv -f "$STATE_DIR/wan.tsv.new" "$STATE_DIR/wan.tsv"
     printf '%s\n%s\n' "$cd" "$cu" > "$STATE_DIR/wan.delta.new" 2>/dev/null &&
         mv -f "$STATE_DIR/wan.delta.new" "$STATE_DIR/wan.delta"
-    printf '%s\n%s\n' "$nd" "$nu" > "$STATE_DIR/wan.abs.new" 2>/dev/null &&
+    printf '%s\n%s\n%s\n' "$nd" "$nu" "$WAN_IF:$idx" > "$STATE_DIR/wan.abs.new" 2>/dev/null &&
         mv -f "$STATE_DIR/wan.abs.new" "$STATE_DIR/wan.abs"
     return 0
 }
@@ -1299,7 +1352,7 @@ classify() {
         close(dns)
         while ((getline l < tot) > 0) { split(l, f, "\t"); up[f[1]] = f[2] + 0; dn[f[1]] = f[3] + 0 }
         close(tot)
-        while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0 }
+        while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0; cdown[f[1]]=f[3]+0; cup[f[1]]=f[4]+0 }
         close(cli)
         if ((getline l < rt) > 0) rb_total = l + 0        # router.tsv is a single running total
         close(rt)
@@ -1334,7 +1387,7 @@ classify() {
                 next
             }
         }
-        cb[src] += t
+        cb[src] += t; cdown[src] += d; cup[src] += u
 
         # Which client resolved this destination decides "exact" vs "any".
         dest=dnskey(dst); pair=dnskey(src) "|" dest
@@ -1367,11 +1420,10 @@ classify() {
     }
     END {
         for (x in up) { if (up[x] + dn[x] > 0) printf "%s\t%.0f\t%.0f\n", x, up[x], dn[x] > tot }
-        # The client totals come from the nft counters when they are running:
-        # they see every packet, and the conntrack side of a proxied flow is not
-        # where its bytes end up.  Only when the counters are unavailable does
-        # the conntrack total stand in for them.
-        if (!acct) for (y in cb) { if (cb[y] > 0) printf "%s\t%.0f\n", y, cb[y] > cli }
+        # Only one source contributes to clients.tsv in each round.
+        if (!acct) for (y in cb) {
+            if (cb[y] > 0) printf "%s\t%.0f\t%.0f\t%.0f\n", y, cb[y], cdown[y], cup[y] > cli
+        }
         printf "%.0f\n", rb_total + rb["proxy"] > rt
         printf "%.0f\t%.0f\t%.0f\t%.0f\n", m_c, m_g, k_b, k_o > st
         printf "%.0f\n%.0f\n", sd, su > smp
@@ -1591,20 +1643,16 @@ publish_current() {
         }' "$STATE_DIR/totals.tsv" > "$STATE_DIR/cur.apps.new" 2>/dev/null \
         && mv -f "$STATE_DIR/cur.apps.new" "$STATE_DIR/cur.apps"
 
-    # clients: acct.tsv is <ip> down up, and the page reads one figure per client
-    awk -F'\t' -v snap="$arch/acct.tsv" '
+    # Current and archived ranges use the same cumulative client ledger.
+    awk -F'\t' -v snap="$arch/clients.tsv" '
         BEGIN {
             while ((getline l < snap) > 0) {
-                split(l, f, "\t"); sd[f[1]] = f[2] + 0; su[f[1]] = f[3] + 0
+                split(l, f, "\t"); prev[f[1]]=f[2]+0
             }
             close(snap)
         }
-        {
-            d = $2 - sd[$1]; u = $3 - su[$1]
-            if (d < 0) d = 0
-            if (u < 0) u = 0
-            if (d + u > 0) printf "%s\t%.0f\n", $1, d + u
-        }' "$STATE_DIR/acct.tsv" > "$STATE_DIR/cur.clients.new" 2>/dev/null \
+        $2 > prev[$1] { printf "%s\t%.0f\n", $1, $2-prev[$1] }
+    ' "$STATE_DIR/clients.tsv" > "$STATE_DIR/cur.clients.new" 2>/dev/null \
         && mv -f "$STATE_DIR/cur.clients.new" "$STATE_DIR/cur.clients"
 
     # the traffic the box itself carried, a single running number
@@ -1714,10 +1762,8 @@ roll_hour() {
     # therefore written in the opposite order here on purpose: copying them
     # straight across swaps download and upload in the hourly view.
     #
-    # One throughput point per hour, for the week-long view.  The app rows are
-    # the classified client traffic and the router total is what the box itself
-    # carried; together they are the hour.  The client rows are a breakdown of
-    # the app rows, so adding those as well would count the same bytes twice.
+    # The week view uses the same WAN delta as the archived interface.
+    # Only fall back to attributed traffic when no interface was measured.
     # Stored as a point rather than aggregated from hourly.tsv on demand, because
     # that file keys hours by a timestamp string, and turning "2026-09-16T16"
     # back into an epoch needs a date parser the week view should not depend on.
@@ -1745,38 +1791,20 @@ roll_hour() {
         }
         END { printf "%s\t%.0f\t%.0f\n", t, td + rt, tu > pt }
     ' "$STATE_DIR/totals.tsv" >> "$CFG_DATADIR/hourly.tsv"
-    cat "$arch/point" >> "$CFG_DATADIR/series1h.tsv" 2>/dev/null
+    if [ "$dwd" -gt 0 ] || [ "$dwu" -gt 0 ] ||
+       { [ -n "${WAN_IF:-}" ] && [ -s "$STATE_DIR/wan.tsv" ]; }; then
+        printf '%s\t%s\t%s\n' "$now" "$dwd" "$dwu" >> "$CFG_DATADIR/series1h.tsv"
+    else
+        cat "$arch/point" >> "$CFG_DATADIR/series1h.tsv" 2>/dev/null
+    fi
     n=$(wc -l < "$CFG_DATADIR/series1h.tsv" 2>/dev/null || echo 0)
     if [ "$n" -gt "$SERIES1H_MAX" ]; then
         tail -n "$SERIES1H_MAX" "$CFG_DATADIR/series1h.tsv" > "$CFG_DATADIR/.series1h.new" 2>/dev/null \
             && mv -f "$CFG_DATADIR/.series1h.new" "$CFG_DATADIR/series1h.tsv"
     fi
 
-    # Clients.  With the per-host counters running, acct.tsv is the same kind of
-    # running total as totals.tsv and is differenced the same way - clients.tsv
-    # is only its rendering for the live table, and re-differencing that would
-    # compare a derived file with itself.  Without the counters, the conntrack
-    # column in clients.tsv is all there is.
-    if [ -s "$STATE_DIR/acct.tsv" ]; then
-        awk -F'\t' -v h="$hour" -v snap="$arch/acct.tsv" '
-            BEGIN {
-                while ((getline l < snap) > 0) {
-                    split(l, f, "\t")
-                    sd[f[1]] = f[2] + 0; su[f[1]] = f[3] + 0
-                }
-                close(snap)
-            }
-            {
-                d = $2 - sd[$1]; u = $3 - su[$1]
-                if (d < 0) d = 0
-                if (u < 0) u = 0
-                if (d + u <= 0) next
-                # the reader of these rows only ever uses the down column, so the
-                # two directions go there as one figure
-                printf "%s\tclient\t%s\t%.0f\t0\n", h, $1, d + u
-            }
-        ' "$STATE_DIR/acct.tsv" >> "$CFG_DATADIR/hourly.tsv"
-    elif [ -s "$STATE_DIR/clients.tsv" ]; then
+    # clients.tsv covers both counter sources, including mid-hour switches.
+    if [ -s "$STATE_DIR/clients.tsv" ]; then
         awk -F'\t' -v h="$hour" -v snap="$arch/clients.tsv" '
             BEGIN {
                 while ((getline l < snap) > 0) { split(l, f, "\t"); sb[f[1]] = f[2] + 0 }
@@ -1801,8 +1829,7 @@ roll_hour() {
     # This deliberately sits outside the branch above.  ac.agg comes from ac.tsv,
     # which is written from the flow log on every poll whichever layer produced
     # the client totals, so the correlation exists in both counter modes.  Inside
-    # the elif it was reachable only when acct.tsv was empty - that is, only when
-    # the nft counters were off - so on a router running them no archived hour
+    # the old fallback branch it was reachable only with nft off, so no archived hour
     # ever carried a busiest client and every range view showed a dash.
     if [ -s "$STATE_DIR/ac.agg" ]; then
         awk -F'\t' -v h="$hour" '
@@ -1828,7 +1855,6 @@ roll_hour() {
     # The snapshot is taken after the history has been appended, so a failure to
     # write cannot also lose the bytes it was about to record.
     cp -f "$STATE_DIR/totals.tsv"  "$arch/totals.tsv"  2>/dev/null
-    cp -f "$STATE_DIR/acct.tsv"    "$arch/acct.tsv"    2>/dev/null
     cp -f "$STATE_DIR/clients.tsv" "$arch/clients.tsv" 2>/dev/null
     printf '%s\n' "$hr" > "$arch/router" 2>/dev/null
     printf '%s\n%s\n' "$wd" "$wu" > "$arch/wan.snap" 2>/dev/null

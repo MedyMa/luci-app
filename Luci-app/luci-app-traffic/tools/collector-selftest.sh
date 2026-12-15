@@ -821,10 +821,9 @@ chk "26d5 网卡会话累计未被归档清空"         "4000/900"  "$(sed -n '1
 # roll, and it is what makes the second roll below archiving nothing rather than
 # the same bytes twice.
 chk "26d6 整点推进了网卡快照"               "4000/900"  "$(sed -n '1p' "$T/state9/arch/wan.snap")/$(sed -n '2p' "$T/state9/arch/wan.snap")"
-# The week tier is one point per hour, and its down column carries the router
-# total as well, because the box's own traffic belongs to the hour too.
-chk "26e series1h 下行含路由器流量"         "5777"      "$(cut -f2 "$T/data9/series1h.tsv" | head -n 1)"
-chk "26f series1h 上行"                     "1000"      "$(cut -f3 "$T/data9/series1h.tsv" | head -n 1)"
+# The 7-day series uses WAN deltas even when attribution differs.
+chk "26e series1h 下行取网卡增量"            "4000"      "$(cut -f2 "$T/data9/series1h.tsv" | head -n 1)"
+chk "26f series1h 上行取网卡增量"            "900"       "$(cut -f3 "$T/data9/series1h.tsv" | head -n 1)"
 chk "26g series1h 每次滚动一个点"           "2"         "$(grep -c . "$T/data9/series1h.tsv")"
 chk "26h series1h 无流量的小时为 0"         "0/0"       "$(sed -n '2p' "$T/data9/series1h.tsv" | cut -f2,3 | tr '\t' '/')"
 # The second roll had nothing new to archive, and the live counters it measured
@@ -1003,6 +1002,27 @@ chk "27m 设备消失后不再复用上一轮增量"       "0/0" \
     "$(sed -n '3p' "$T/state14/series10.tsv" | cut -f2,3 | tr '\t' '/')"
 chk "27n 设备消失后会话总量不再增长"         "5000/1000" \
     "$(sed -n '1p' "$T/state14/wan.tsv")/$(sed -n '2p' "$T/state14/wan.tsv")"
+
+# Change only RX, then recreate an interface with larger absolute counters.
+(
+    . "$T/collector-functions.sh"
+    STATE_DIR="$T/identity"
+    TRAFFIC_SYS_CLASS_NET="$T/sys"
+    TRAFFIC_WAN_IF=eth2
+    PROC_NET_DEV="$T/netdev-identity"
+    mkdir -p "$STATE_DIR" "$T/sys/eth2"
+    sample_dev() {
+        echo "$1" > "$T/sys/eth2/ifindex"
+        echo "eth2: $2 0 0 0 0 0 0 0 $3 0" > "$PROC_NET_DEV"
+        iface_account
+        tr '\n' / < "$STATE_DIR/wan.tsv" >> "$T/identity-results"
+    }
+    sample_dev 3 500 900
+    sample_dev 3 2 920
+    sample_dev 8 7000 9000
+    sample_dev 8 7002 9001
+)
+chk "28 计数单向归零与同名接口重建" "0/0/2/20/2/20/4/21/" "$(cat "$T/identity-results")"
 
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi

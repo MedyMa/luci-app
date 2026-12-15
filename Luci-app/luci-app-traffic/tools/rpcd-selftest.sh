@@ -365,6 +365,17 @@ chk "10k 仅客户端计数的当前小时不丢失" \
     '{"hour":"h4","apps":[],"clients":[{"ip":"10.0.0.9","bytes":123}],"router":0}' \
     "$(one "$out" '{"hour":"h4"')"
 
+# All byte fields must survive the BusyBox awk signed 32-bit boundary.
+printf 'h1\twan\t-\t8000000001\t6600000002\nh1\tclient\t192.168.1.8\t5000000001\t0\n' > "$T/data/hourly.tsv"
+printf '7000000003\n9000000001\n' > "$T/state/cur.iface"
+out=$(hr 3)
+chk "11 归档大流量保留全部字节" \
+    '{"hour":"h1","apps":[],"clients":[{"ip":"192.168.1.8","bytes":5000000001}],"router":0,"iface":{"down":8000000001,"up":6600000002}}' \
+    "$(one "$out" '{"hour":"h1"')"
+chk "11a 当前小时大流量保留全部字节" \
+    '{"hour":"h4","apps":[],"clients":[{"ip":"10.0.0.9","bytes":123}],"router":0,"iface":{"down":7000000003,"up":9000000001}}' \
+    "$(one "$out" '{"hour":"h4"')"
+
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"

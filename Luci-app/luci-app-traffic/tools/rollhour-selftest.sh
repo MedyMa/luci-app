@@ -55,6 +55,7 @@ record_sample() { :; }
 
 STATE_DIR="$T/state"
 CFG_DATADIR="$T/data"
+SERIES1H_MAX=168
 mkdir -p "$STATE_DIR" "$CFG_DATADIR"
 export STATE_DIR CFG_DATADIR
 . "$T/roll_hour.inc"
@@ -67,8 +68,8 @@ printf 'YouTube\t0\t0\n' > "$STATE_DIR/arch/totals.tsv"
 printf '1\n' > "$STATE_DIR/router.tsv"
 printf 'YouTube\t3\t5000\t192.168.2.50\n' > "$STATE_DIR/ac.agg"
 
-# Mode 1: the nft counters are running, so acct.tsv has content and the client
-# rewrite takes the "if" branch.  This is the case that used to lose the row.
+# First hour uses nft. The shared ledger contains 1000 client bytes.
+printf '192.168.2.50\t1000\t100\t900\n' > "$STATE_DIR/clients.tsv"
 printf '192.168.2.50\t100\t900\n' > "$STATE_DIR/acct.tsv"
 : > "$CFG_DATADIR/hourly.tsv"
 roll_hour
@@ -77,12 +78,12 @@ chk 'counters on: an apptop row is archived' 1 \
 chk 'counters on: the row names the busiest client' 1 \
     "$(grep -c 'apptop	YouTube	192.168.2.50	5000	3$' "$CFG_DATADIR/hourly.tsv" || true)"
 
-# Mode 2: the counters are off, so acct.tsv is empty and the client rewrite
-# takes the elif branch - the only place the row used to be written.
-rm -f "$STATE_DIR/acct.tsv"
-printf '192.168.2.50\t1000\n' > "$STATE_DIR/clients.tsv"
+# Keep the old nft file while the client ledger grows via conntrack.
+printf '192.168.2.50\t1700\n' > "$STATE_DIR/clients.tsv"
 : > "$CFG_DATADIR/hourly.tsv"
 roll_hour
+chk 'source switch: archive only the new client bytes' 700 \
+    "$(awk -F'\t' '$2=="client" {print $4}' "$CFG_DATADIR/hourly.tsv")"
 chk 'counters off: an apptop row is archived' 1 \
     "$(grep -c 'apptop' "$CFG_DATADIR/hourly.tsv" || true)"
 

@@ -184,10 +184,10 @@ get_hourly() {
 					k = h SUBSEP nm[j]
 					if (!f1) printf ","
 					f1 = 0
-					printf "{\"name\":\"%s\",\"down\":%d,\"up\":%d", esc(nm[j]), ad[k], au[k]
+					printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f", esc(nm[j]), ad[k], au[k]
 					# the busiest client of that hour and how many clients moved it,
 					# when the archive has them (rows written after 0.1.38 do)
-					if (k in at) printf ",\"top\":\"%s\",\"top_bytes\":%d,\"clients\":%d", esc(at[k]), atb[k], atc[k]
+					if (k in at) printf ",\"top\":\"%s\",\"top_bytes\":%.0f,\"clients\":%.0f", esc(at[k]), atb[k], atc[k]
 					printf "}"
 				}
 				printf "],\"clients\":["
@@ -198,15 +198,15 @@ get_hourly() {
 					k = h SUBSEP cn[j]
 					if (!f2) printf ","
 					f2 = 0
-					printf "{\"ip\":\"%s\",\"bytes\":%d}", esc(cn[j]), cb[k]
+					printf "{\"ip\":\"%s\",\"bytes\":%.0f}", esc(cn[j]), cb[k]
 				}
-				printf "],\"router\":%d", rv[h] + 0
+				printf "],\"router\":%.0f", rv[h] + 0
 				# The device total for this hour of the range.  Only emitted when
 				# the archive actually holds a row for it: a range the archive
 				# predates carries no such row, and the absence of the field is
 				# what makes the page fall back to the attributed bytes and say
 				# 已归属 instead of presenting a part of the hour as its total.
-				if (h in wd) printf ",\"iface\":{\"down\":%d,\"up\":%d}", wd[h], wu[h]
+				if (h in wd) printf ",\"iface\":{\"down\":%.0f,\"up\":%.0f}", wd[h], wu[h]
 				printf "}"
 			}
 			# The hour in progress, so a range never comes back empty merely
@@ -221,22 +221,22 @@ get_hourly() {
 				for (i = 1; i <= nca; i++) {
 					k = can[i]
 					if (i > 1) printf ","
-					printf "{\"name\":\"%s\",\"down\":%d,\"up\":%d", esc(k), cad[k], cau[k]
-					if (k in caw) printf ",\"top\":\"%s\",\"top_bytes\":%d,\"clients\":%d", esc(caw[k]), cwb[k], cwc[k]
+					printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f", esc(k), cad[k], cau[k]
+					if (k in caw) printf ",\"top\":\"%s\",\"top_bytes\":%.0f,\"clients\":%.0f", esc(caw[k]), cwb[k], cwc[k]
 					printf "}"
 				}
 				printf "],\"clients\":["
 				for (i = 1; i <= ncc; i++) {
 					k = ccn[i]
 					if (i > 1) printf ","
-					printf "{\"ip\":\"%s\",\"bytes\":%d}", esc(k), ccb[k]
+					printf "{\"ip\":\"%s\",\"bytes\":%.0f}", esc(k), ccb[k]
 				}
-				printf "],\"router\":%d", crt
+				printf "],\"router\":%.0f", crt
 				# and the same hour in the device counters, when the collector
 				# measured them; without this the current hour would be the one
 				# bucket a range could never total from the interface, and the
 				# range would fall back for as long as the hour was running.
-				if (cifok) printf ",\"iface\":{\"down\":%d,\"up\":%d}", cifd, cifu
+				if (cifok) printf ",\"iface\":{\"down\":%.0f,\"up\":%.0f}", cifd, cifu
 				printf "}"
 			}
 			printf "]}\n"
@@ -313,7 +313,7 @@ get_series() {
 				# to the minute that contains it
 				b = int((f[1] + 0) / 60) * 60
 				if (c++) printf ","
-				printf "[%s,%s,%s,%s,%s,%s]", f[1], f[2] + 0, f[3] + 0, pk[b] + 0, pu[b] + 0, pn[b] + 0
+				printf "[%s,%.0f,%.0f,%.0f,%.0f,%.0f]", f[1], f[2] + 0, f[3] + 0, pk[b] + 0, pu[b] + 0, pn[b] + 0
 			}
 		}' "$STATE_DIR/peaks.tsv" "$f" 2>/dev/null
 	printf ']}\n'
@@ -382,7 +382,7 @@ reset_stats() {
 	# and the rule set (so the next round rebuilds it) is what makes a reset
 	# actually start from zero; keeping the absolute baseline would instead
 	# count every counter again from where it stands.
-	rm -f "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts"
+	rm -f "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" "$STATE_DIR/acct.dev"
 	# The interface counters are what the published total is, so a reset has to
 	# start them over as well.  The baseline is dropped rather than zeroed: the
 	# next round then takes a fresh baseline instead of measuring a delta against

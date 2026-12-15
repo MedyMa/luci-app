@@ -29,7 +29,7 @@ WANABS="$STATE_DIR/live.wan"
 OUT="$STATE_DIR/live.json"
 WATCH_AGE=${LIVE_WATCH_AGE:-60}
 UPTIME=${TRAFFIC_PROC_UPTIME:-/proc/uptime}
-SYSNET=${TRAFFIC_SYS_CLASS_NET:-/sys/class/net}
+SYSNET=${TRAFFIC_SYS_CLASS_NET:-${TRAFFIC_SYS_NET:-/sys/class/net}}
 
 force=0
 [ "${1:-}" = "--force" ] && force=1
@@ -90,7 +90,8 @@ case "$WAN_IF" in *[!a-zA-Z0-9_.:@-]*) WAN_IF= ;; esac
 sample_iface() {
 	[ -n "$WAN_IF" ] && [ -r "$NETDEV" ] || return 1
 	case "$WAN_IF" in *[!a-zA-Z0-9_.:@-]*) return 1 ;; esac
-	local cur rx tx rp tp prx ptx prp ptp dev_before mono_before dt_ms identity ifindex
+	local cur rx tx rp tp prx ptx prp ptp dev_before mono_before dt_ms identity ifindex before=
+	[ ! -r "$SYSNET/$WAN_IF/ifindex" ] || read -r before < "$SYSNET/$WAN_IF/ifindex"
 	cur=$(awk -v dev="$WAN_IF" '
 		$1 == dev ":" { print $2, $10, $3, $11; found = 1; exit }
 		END { if (!found) exit 1 }' "$NETDEV" 2>/dev/null) || return 1
@@ -102,7 +103,8 @@ EOF
 	done
 	ifindex=
 	[ -r "$SYSNET/$WAN_IF/ifindex" ] && read -r ifindex < "$SYSNET/$WAN_IF/ifindex"
-	case "$ifindex" in *[!0-9]*) ifindex= ;; esac
+	case "$ifindex" in *[!0-9]*) return 1 ;; esac
+	[ "$before" = "$ifindex" ] || return 1
 	identity="$WAN_IF:$ifindex"
 	prx=; ptx=; prp=; ptp=; dev_before=; mono_before=
 	if [ -r "$WANABS" ]; then
@@ -140,7 +142,7 @@ nft_sum() { # nft_sum <chain>
 	snapshot=$(timeout 2 nft list chain $TABLE "$1" 2>/dev/null) || return 1
 	printf '%s\n' "$snapshot" | awk '
 		{ for (i = 1; i <= NF; i++) if ($i == "bytes") s += $(i + 1) }
-		END { print s + 0 }'
+		END { printf "%.0f\n", s + 0 }'
 }
 
 sample_nft() {
@@ -149,8 +151,8 @@ sample_nft() {
 	post=$(nft_sum post) || return 1
 	[ -n "$pre" ] && [ -n "$post" ] || return 1
 	prev=$(cat "$CUR" 2>/dev/null)
-	pd=$(printf '%s\n' "$prev" | awk -F'\t' '{ print $1 + 0 }')
-	pu=$(printf '%s\n' "$prev" | awk -F'\t' '{ print $2 + 0 }')
+	pd=$(printf '%s\n' "$prev" | awk -F'\t' '{ printf "%.0f", $1 + 0 }')
+	pu=$(printf '%s\n' "$prev" | awk -F'\t' '{ printf "%.0f", $2 + 0 }')
 	printf '%s\t%s\n' "$post" "$pre" > "$CUR.new" && mv -f "$CUR.new" "$CUR"
 	# No previous value means this sample only establishes the baseline.
 	[ -n "$prev" ] || { printf '0\t0\t0\n'; return 0; }
@@ -274,6 +276,7 @@ if cur=$(sample_iface); then
 	[ ! -e "$STATE" ] || rm -f "$STATE"
 	[ ! -e "$CUR" ] || rm -f "$CUR"
 elif [ "${TRAFFIC_LIVE_WAN_ONLY:-1}" = 1 ]; then
+	[ ! -e "$WANABS" ] || rm -f "$WANABS"
 	SRC=unavailable
 	cur='0 0 0'
 elif [ "$SOURCE" = nft ]; then

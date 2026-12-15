@@ -817,3 +817,21 @@ msgstr "TOPS 隧道回送 CPU（帧 · 流量）"
 
 msgid "High NPU load, slower sampling"
 msgstr "NPU 高负载，降低采样频率"
+
+msgid "Parsed five-tuple frames"
+msgstr "五元组解析帧数"
+
+msgid "Tuple cache hits"
+msgstr "五元组缓存命中"
+
+msgid "CX0 verified frames"
+msgstr "CX0 校验通过帧数"
+
+msgid "Throttled tuple frames"
+msgstr "限流转 CPU 帧数"
+
+msgid "Tuple verification failed, using CPU"
+msgstr "五元组校验异常，已转 CPU"
+
+msgid "Invalid tuple rules"
+msgstr "五元组规则无效"
