@@ -41,16 +41,11 @@ const modes = {
 function help(title, description) {
 	const tip=E('span',{class:'dp-tip',role:'tooltip'},[text(description)]);
 	const button=E('button',{type:'button',class:'dp-info','aria-label':title,'aria-expanded':'false'},[icon('info')]);
-	const host=E('span',{class:'dp-help'},[button,tip]);
+	const host=E('span',{class:'dp-help'},[button]);
 	let pinned=false;
 	const show=on=>{
 		tip.hidden=!on;
 		button.setAttribute('aria-expanded',String(on));
-		if (on) {
-			tip.style.left='0px';
-			const box=tip.getBoundingClientRect(), outer=host.closest('.dp-page').getBoundingClientRect();
-			tip.style.left=Math.min(0,outer.right-box.right-4)+'px';
-		}
 	};
 	const close=()=>{pinned=false;show(false);};
 	host.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse') show(true);});
@@ -60,7 +55,7 @@ function help(title, description) {
 	button.addEventListener('blur',close);
 	button.addEventListener('keydown',e=>{if(e.key==='Escape') close();});
 	show(false);
-	return {host, set:msg=>{tip.textContent=msg;button.setAttribute('aria-label',title+'。'+msg);}};
+	return {host, tip, set:msg=>{tip.textContent=msg;button.setAttribute('aria-label',title+'。'+msg);}};
 }
 const names = ['dpdklab0', 'dpdklab1'];
 const paths = {
@@ -143,7 +138,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r20'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r24'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -182,22 +177,42 @@ return view.extend({
 		const sampleTitle=label('—'), sampleTime=label('—');
 		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
 		const sampleValues=sampleLabels.map(()=>label('—'));
-		const flowNote=label('—');
-		const flowDetails=E('details',{'class':'dp-flow'},[
-			E('summary',{},'五元组分类与耗时'),flowNote
+		const metrics=div('dp-flow-grid'), rules=div('dp-rules'), flowNote=div('dp-observation');
+		const warnings=div('dp-warnings dp-sample-note');
+		const flowState=label('—'), eipState=label('—'), guardState=label('—');
+		const guardText=div(''), eipText=div('');
+		function panel(name,title,status,children) {
+			return E('details',{'class':'dp-fold dp-'+name},[
+				E('summary',{},[label(title),status]),...children
+			]);
+		}
+		const services=div('dp-card dp-services',[
+			panel('flow','五元组分类与耗时',flowState,[metrics,rules,flowNote]),
+			panel('eip','EIP-197',eipState,[eipText]),
+			panel('guard','PassWall',guardState,[guardText])
 		]);
-		const sampleNote=div('dp-sample-note');
-		const warnings=label('');
-		sampleNote.append(flowDetails,warnings);
-		const guard=label('','dp-sample-note');
-		guard.hidden=true;
-		const eipTitle=E('summary'), eipText=div('');
-		const eip=E('details',{'class':'dp-eip'},[eipTitle,eipText]);
+		// Polling only changes text. Keep the disclosure, focus and grid cells.
+		function metricGrid(node,titles) {
+			const cells=titles.map(title=>{
+				const value=E('b');
+				node.append(div('dp-reading',[label(title),value]));
+				return value;
+			});
+			return values=>{
+				node.hidden=!values.length;
+				cells.forEach((cell,i)=>{
+					cell.parentNode.hidden=i>=values.length;
+					setText(cell,values[i] ?? '—');
+				});
+			};
+		}
+		const showMetrics=metricGrid(metrics,['解析帧数','缓存及批内复用','CX0 校验','限流转 CPU','每批 CPU 匹配','每批 CX0 往返']);
+		const showRules=metricGrid(rules,Array.from({length:8},(_,i)=>'规则 '+(i+1)+' 命中'));
 		function showEip(info) {
 			const states={off:'已关闭',testing:'自检中',ready:'就绪',failed:'故障停用',
 				reset:'复位后停用',quarantine:'队列已隔离，需重启'};
 			const mode=!info?'—':!info.loaded?'驱动未加载':'AES-GCM · '+(states[info.state]||'—');
-			setText(eipTitle,'EIP-197 · '+mode);
+			setText(eipState,mode);
 			const lines=['AF_ALG AEAD · '+(!info?'—':info.af_alg?'已加载':'未检测到')];
 			if (info?.loaded) {
 				lines.push(info.sa==null?'Inline · 已加载':'Inline · '+num(info.sa)+' 个已配置 SA · '+num(info.stale)+' 个待更新');
@@ -211,7 +226,7 @@ return view.extend({
 			div('dp-sample-head',[sampleTitle,sampleTime]),
 			...sampleLabels.map((title,i)=>
 				div('dp-sample-item',[label(title),sampleValues[i]])),
-			sampleNote
+			warnings
 		]);
 		stats.hidden=true;
 		function setText(node,value) {
@@ -401,8 +416,8 @@ return view.extend({
 			}
 			// Keep the same cells during a gap. Never reuse the previous interface's values.
 			if (c.ok) stats.hidden=!monitoring;
-			if (!stats.hidden) {
-				const m=monitoring && p ? c.monitor?.stats : null;
+			{
+				const m=c.ok && monitoring && p ? c.monitor?.stats : null;
 				const n=m?.npu_frames, classified=valid(n) && valid(m?.frames) && n<=m.frames;
 				setText(sampleTitle,m?p.name:'—');
 				setText(sampleTime,valid(m?.duration_ms)?m.duration_ms+' ms':'等待采样');
@@ -412,18 +427,62 @@ return view.extend({
 				const delta=m?.tops_returns, notes=[];
 				const flow=m?.flow, detail=[];
 				if (flow?.invalid) notes.push('五元组规则无效');
-				if (flow?.enabled && valid(flow.packets) && valid(flow.verified) && valid(flow.hits)) {
-					detail.push('五元组 '+num(flow.packets)+' 帧 · 缓存命中 '+num(flow.hits)+' · CX0 校验 '+num(flow.verified));
-					if (flow.errors) notes.push('五元组校验异常，已转 CPU');
-					if (flow.throttled) detail.push('限流回退 '+num(flow.throttled)+' 帧');
-					if (Array.isArray(flow.matches))
-						detail.push('规则命中 '+flow.matches.map((n,i)=>(i+1)+' / '+num(n)).join('、'));
-					if (valid(flow.batches) && flow.batches>0 && valid(flow.cpu_ns) && valid(flow.ioctl_ns)) {
-						const us=n=>(n/flow.batches/1000).toFixed(2)+' μs';
-						detail.push('每批 CPU 匹配 '+us(flow.cpu_ns)+' · CX0 往返 '+us(flow.ioctl_ns));
-					}
+				const active=flow?.enabled && [flow.packets,flow.verified,flow.hits].every(valid);
+				const us=n=>valid(n) && valid(flow.batches) && flow.batches ? (n/flow.batches/1000).toFixed(2)+' μs' : '—';
+				showMetrics(active ? [flow.packets,flow.hits,flow.verified,flow.throttled]
+					.map(n=>valid(n)?num(n)+' 帧':'—').concat(us(flow.cpu_ns),us(flow.ioctl_ns)) : []);
+				showRules(active && Array.isArray(flow.matches) ?
+					flow.matches.slice(0,8).map(n=>valid(n)?num(n):'—') : []);
+				if (active && flow.errors) notes.push('五元组校验异常，已转 CPU');
+				const status=!c.ok?'—':!monitoring?'未采样':!m?'等待采样':flow?.invalid?'规则无效':flow?.enabled===false?'未启用':
+					!active?'暂无数据':flow.errors?'已转 CPU':num(flow.packets)+' 帧';
+				setText(flowState,status);
+				if (!active) detail.push(!c.ok?'状态读取失败':!monitoring?'旁路监测模式下提供分类统计':
+					m?'五元组分类未启用或暂无数据':'等待采样');
+				const clones=m?.ppe_copies, rx=m?.tdma_rx, paths=m?.path_l2;
+				if (valid(paths?.frames)) {
+					detail.push('内核入口抽样 '+num(paths.frames)+' 帧 · QDMA '+num(paths.qdma)+
+						' · WDMA '+num(paths.wdma)+' · CX0 校验 '+num(paths.verified)+
+						' · 仅 CPU '+num(paths.frames-paths.verified));
 				}
-				setText(flowNote,detail.join(' · ') || (m?'未启用':'等待采样'));
+				if (valid(paths?.wifi)) {
+					detail.push('Wi-Fi 副本抽样 '+num(paths.wifi)+' 帧 · CX0 校验 '+num(paths.wifi_verified)+
+						' · 仅 CPU '+num(paths.wifi-paths.wifi_verified)+
+						' · 来自 WDMA '+num(paths.from_wdma)+' · 发往 WDMA '+num(paths.to_wdma)+' · 两端均为 WDMA '+num(paths.both));
+				}
+				if (valid(clones?.observed)) {
+					detail.push('全机 PPE 副本 '+num(clones.observed)+' 帧（保活 '+num(clones.keepalive)+
+						'，采样 '+num(clones.sampled)+'）· QDMA 路径 '+num(clones.qdma)+
+						' · Wi-Fi 路径 '+num(clones.wdma)+' · 重叠 '+num(clones.both)+
+						' · 未归属 '+num(clones.unmatched));
+				}
+				if (valid(rx?.attempts)) {
+					detail.push(rx.attempts ? '全机 TDMA 接收抽样 '+num(rx.frames)+' 帧 · '+bytes(rx.bytes)+
+						' · QDMA 端口 '+num(rx.qdma)+' · Wi-Fi 端口 '+num(rx.wdma)+
+						' · 跳过异常 '+num(rx.rejected) : 'TDMA 本轮未观察到接收任务');
+				}
+				if (valid(rx?.wifi_bytes) && rx.attempts) {
+					detail.push('NPU 直接抽样 Wi-Fi 路径 '+num(rx.wdma)+' 帧 · '+bytes(rx.wifi_bytes)+
+						' · IPv4 '+num(rx.wifi_ipv4)+' · IPv6 '+num(rx.wifi_ipv6)+' · ARP '+num(rx.wifi_arp)+' · VLAN '+num(rx.wifi_vlan));
+				}
+				if (rx?.attempts && valid(rx.peak_pending)) {
+					detail.push('单环最大待收 '+num(rx.peak_pending)+' / 51 · 提前结束 '+num(rx.partial)+' 次');
+				}
+				if (rx?.limit_rings || rx?.partial || rx?.rejected) {
+					detail.push((rx.limit_rings ? num(rx.limit_rings)+' 个队列达到采样上限 · ' : '')+
+						'本轮可能漏采，主链路丢包需单独核对');
+				}
+				if (m && !rx && (clones || paths)) detail.push('TDMA 直采 · 本轮无数据');
+				if (clones || rx || paths) detail.push('仅统计可见样本，各来源可能重叠，均不计入接口流量');
+				const hw=c.ppe;
+				if (m && valid(hw?.mib_read_bytes) && valid(hw.ct_written_bytes) && valid(hw.poll_active_owned_slots)) {
+					detail.push('PPE 累计读取 '+bytes(hw.mib_read_bytes)+' · 写回连接跟踪 '+bytes(hw.ct_written_bytes)+
+						' · 活跃槽位 '+num(hw.poll_active_owned_slots)+'（不叠加到采样流量）');
+					if (valid(hw.unowned_bytes)) detail.push('累计未归属 '+bytes(hw.unowned_bytes));
+					if (hw.paused || hw.quarantine) notes.push('部分 PPE 统计暂停或隔离');
+				}
+				flowNote.hidden=!detail.length;
+				setText(flowNote,detail.join('\n'));
 				if (m?.socket_drops>0) notes.push('采样丢帧 '+num(m.socket_drops));
 				if (m?.truncated>0) notes.push('截断 '+num(m.truncated)+' 帧');
 				if (m?.limited) notes.push('已达上限');
@@ -441,9 +500,10 @@ return view.extend({
 				div('dp-c'+i,[label(k),E('strong',{},bytes(v))])));
 			showEip(c.ok?c.eip:null);
 			const policy=c.ok?c.passwall:undefined;
-			if (c.ok) guard.hidden=!['guard','hold'].includes(policy?.mode);
-			if (c.ok && !guard.hidden) setText(guard,policy.mode==='hold'?'PassWall · 暂停新流加速':
-				'PassWall · 分流保护已启用 · 上次失效 '+num(policy.retired)+' 条硬件流');
+			const protection=policy?.mode==='hold'?'暂停新流加速':policy?.mode==='guard'?'分流保护已启用':
+				policy?.mode==='off'?'分流保护未启用':'—';
+			setText(guardState,protection);
+			setText(guardText,policy?'上次失效的硬件流 · '+(valid(policy.retired)?num(policy.retired)+' 条':'—'):'暂无 HNAT 分流保护数据');
 			const sample=monitoring&&p?c.monitor?.stats:null;
 			const cx0=!sample?'等待采样':sample.classifier==='fallback'?'已转 CPU':
 				sample.npu_frames>0?'分类中':sample.classifier==='ready'?'已就绪':
@@ -536,10 +596,12 @@ return view.extend({
 			if (!title) { commands[key]=perform;return; }
 			return buttons[key]=E('button',{type:'button',class:cls,click:perform},glyph?[icon(glyph),text(title)]:[text(title)]);
 		}
-		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope,guard,eip]);
-		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},['接口速率 · Mbps',help('统计范围','根据所选接口的接收和发送字节增量计算，不叠加 LAN 和 WAN。').host]),period]),legend,chart]);
+		const rateHelp=help('统计范围','根据所选接口的接收和发送字节增量计算，不叠加 LAN 和 WAN。');
+		const filterHelp=help('规则说明','逻辑位与机身端口编号可能不同。规则在停止转发后保留，回读结果来自驱动表。');
+		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope]);
+		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},['接口速率 · Mbps',rateHelp.host]),period]),rateHelp.tip,legend,chart]);
 		const filter=div('dp-filter',[
-			div('dp-head',[E('h3',{},[icon('filter'),text('NPU MAC 过滤'),help('规则说明','逻辑位与机身端口编号可能不同。规则在停止转发后保留，回读结果来自驱动表。').host]),npu]),
+			div('dp-head',[E('h3',{},[icon('filter'),text('NPU MAC 过滤'),filterHelp.host]),npu]),filterHelp.tip,
 			div('dp-fields',[E('label',{},['MAC 地址',mac]),E('label',{},['逻辑端口',port]),
 				div('dp-controls',[action('lookup','查询',saved,'find'),action('add','添加',saved,null,'dp-primary','确认写入该 MAC 的端口位？'),
 					action('del','删除',saved,null,'dp-danger','确认删除该 MAC 的端口位？')])]),
@@ -550,7 +612,7 @@ return view.extend({
 		action('stop',null,notice,null,'','确认停止当前 DPDK 服务？已隔离的网口不会自动移回 LAN 或 WAN。');
 		const table=div('dp-table',[div('dp-row dp-thead',['接口','链路状态','MTU','接收总量','发送总量'].map(t=>label(t))),rows]);
 		const filterPanel=div('dp-card dp-block',[filter]);
-		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,preflight,notice,stats]),div('dp-grid',[topology,traffic]),
+		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,modeHelp.tip,preflight,notice,stats]),div('dp-grid',[topology,traffic]),services,
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
 		restoreOnReload(page);

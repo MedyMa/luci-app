@@ -184,7 +184,8 @@
 .dp-page button.dp-info {border:0;padding:0;width:26px;height:26px;border-radius:50%;background:none;color:var(--muted);cursor:help}
 .dp-page .dp-info .dp-icon {width:16px;height:16px;color:inherit}
 .dp-page .dp-info:is(:hover,:focus) {color:var(--accent)}
-.dp-page .dp-tip {position:absolute;z-index:12;top:100%;left:0;width:min(270px,90cqi);padding:10px 13px;background:#26354c;color:#fff;font-family:inherit;font-size:13px;font-weight:400;line-height:1.6;white-space:normal;text-align:left;box-shadow:0 4px 16px #0002;border-radius:9px}
+.dp-page .dp-tip {display:block;margin:0 0 12px;padding:10px 13px;background:var(--wash);background:color-mix(in srgb,var(--accent) 8%,transparent);color:var(--ink);font-family:inherit;font-size:13px;font-weight:400;line-height:1.6;white-space:normal;text-align:left;border:1px solid var(--line);border-radius:10px;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+.dp-page .dp-summary>.dp-tip {margin-inline:var(--pad)}
 .dp-page .dp-sample {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 20px;font-size:13px;font-variant-numeric:tabular-nums}
 .dp-sample-head,.dp-sample-item {display:flex;align-items:baseline;justify-content:space-between;gap:4px;min-width:0}
 .dp-sample-head,.dp-sample-note {grid-column:1/-1}
@@ -240,9 +241,35 @@
 	.dp-checks {grid-template-columns:minmax(0,1fr)}
 	.dp-preflight {padding:12px;font-size:13px}
 }
-.dp-page .dp-flow {color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.dp-page .dp-flow summary {cursor:pointer;color:var(--accent);font-weight:500}
-.dp-page .dp-flow[open] summary {margin-bottom:6px}
-.dp-page .dp-eip {color:var(--muted);font-size:13px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-.dp-page .dp-eip summary {cursor:pointer;color:var(--ink)}
-.dp-page .dp-eip>div {white-space:pre-line;line-height:1.75;margin-top:6px}
+
+.dp-page .dp-services {display:grid;grid-template-columns:1.24fr 1fr 1fr;padding:0 4px}
+.dp-page .dp-fold,.dp-page .dp-warnings {color:var(--muted);font:inherit;font-size:13px;line-height:1.6;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.dp-page .dp-fold {padding:0 18px;container:service / inline-size}
+.dp-page .dp-fold+.dp-fold {border-left:1px solid var(--line)}
+.dp-page .dp-fold[open] {padding-bottom:16px}
+.dp-page .dp-fold>summary {display:flex;align-items:center;gap:9px;min-height:54px;cursor:pointer;color:var(--ink);font:inherit;font-weight:600;list-style:none}
+.dp-page .dp-fold>summary::-webkit-details-marker {display:none}
+.dp-page .dp-fold>summary::before {content:"";flex:none;width:6px;height:6px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.dp-page .dp-fold[open]>summary::before {transform:rotate(45deg) translateY(-2px)}
+.dp-page .dp-fold>summary>span:last-child {margin-left:auto;color:var(--muted);font-weight:400;text-align:right}
+.dp-page .dp-fold>summary:hover,.dp-page .dp-fold>summary:focus-visible,.dp-page .dp-fold[open]>summary {color:var(--accent)}
+.dp-page .dp-fold>div {white-space:pre-line}
+.dp-page .dp-flow-grid,.dp-page .dp-rules {display:grid;gap:8px 16px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.dp-page .dp-rules,.dp-page .dp-observation {border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+.dp-page .dp-flow-grid[hidden]+.dp-rules[hidden]+.dp-observation {border:none;margin:0;padding:0}
+.dp-reading {display:flex;flex-wrap:wrap;gap:0 6px;align-items:baseline;justify-content:space-between}
+.dp-reading b {color:var(--ink);font-weight:600;overflow-wrap:anywhere}
+.dp-page .dp-warnings {margin-top:4px}
+@container dp (max-width:930px) {
+	.dp-page .dp-services {grid-template-columns:1fr;padding:0 16px}
+	.dp-page .dp-fold {padding-inline:0}
+	.dp-page .dp-fold+.dp-fold {border-left:none;border-top:1px solid var(--line)}
+	.dp-page .dp-fold>summary {min-height:48px}
+}
+@container service (max-width:380px) {
+	.dp-flow-grid .dp-reading {flex-direction:column}
+}
+@container service (min-width:620px) {
+	.dp-page .dp-flow-grid {grid-template-columns:repeat(3,minmax(0,1fr))}
+	.dp-page .dp-rules {grid-template-columns:repeat(4,minmax(0,1fr))}
+}

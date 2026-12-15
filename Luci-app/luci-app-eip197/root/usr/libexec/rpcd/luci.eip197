@@ -1,0 +1,230 @@
+#!/usr/bin/python3 -B
+# SPDX-License-Identifier: GPL-2.0-only
+"""No autoload on boot, opening LuCI or polling. Never unload an inline driver."""
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+BASE = '/sys/module/crypto_eip_inline'
+PARAM = BASE + '/parameters/'
+LOCK = '/var/lock/eip197.lock'
+ATTEMPT = '/var/run/eip197.load'
+MODULE = '/lib/modules/' + os.uname().release + '/crypto-eip-inline.ko'
+POLICY = '/var/run/mtk-trojan-tx'
+TLS_STAT = '/proc/net/tls_stat'
+TX_MODES = ('native', 'batch', 'ktls', 'eip')
+METHODS = {'tx': {'mode': ''}, 'status': {}, 'apply': {'mode': '', 'load': False}}
+FIRMWARE = {
+    'firmware_eip207_ifpp.bin': 'b7eb80a457997fb0a99772a97515f2d79e41898deaed1a2467544ec620794fa0',
+    'firmware_eip207_ipue.bin': '4ee08782f2f5c92eb40ed5d4b7ad3f2a5bae8b1ee913de52d12e9d1465d66e52',
+    'firmware_eip207_ofpp.bin': '38f4238c6594c0966d523dfedc548f70b3305e2e8b2f341403aec3f851efe5ec',
+    'firmware_eip207_opue.bin': '10d5a19eb2ceb9d1666e82f67a98996ab901a11c6759bf30109383bf75925530',
+}
+
+
+def read(path, limit=512):
+    try:
+        with open(path, 'rb') as src:
+            raw = src.read(limit + 1)
+        if len(raw) <= limit:
+            return raw
+    except OSError:
+        pass
+    return b''
+
+
+def preflight():
+    if b'mediatek,mt7988a' not in read('/proc/device-tree/compatible').split(b'\0'):
+        return 'board'
+    nodes = glob.glob('/sys/bus/platform/devices/15600000.*')
+    if len(nodes) != 1 or b'security-ip-197-srv' not in read(nodes[0] + '/of_node/compatible').split(b'\0'):
+        return 'device'
+    if os.path.exists(nodes[0] + '/driver') or os.path.isdir('/sys/module/crypto_safexcel'):
+        return 'occupied'
+    if not os.path.isdir('/sys/module/mtkhnat'):
+        return 'network'
+    if not os.path.isfile(MODULE):
+        return 'module'
+    if b'eip_managed=1\0' not in read(MODULE, 16 << 20):
+        return 'legacy'
+    if os.path.exists(ATTEMPT):
+        return 'attempt'
+    return ''
+
+
+def status():
+    loaded = os.path.isdir(BASE)
+    out = dict(ok=True, loaded=loaded, af=os.path.isdir('/sys/module/algif_aead'),
+               state='unknown' if loaded else 'idle', sampled=time.monotonic_ns() // 1000000)
+    policy = read(POLICY, 16)
+    out['tx_mode'] = next((m for m in TX_MODES if policy == (m + '\n').encode()), 'native')
+    stat = read(TLS_STAT, 4096)
+    for key, field in [('TlsTxSw', 'tx_sw'), ('TlsRxSw', 'rx_sw')]:
+        match = re.search(rb'^' + key.encode() + rb'[ \t]+([0-9]{1,20})$', stat, re.M)
+        if match:
+            out[field] = match[1].decode()
+    if not loaded:
+        return dict(out, block=preflight())
+    data = read(PARAM + 'tls_tx_stats')
+    if re.fullmatch(rb'[01]( [0-9]{1,19}){4}\n', data):
+        out.update(zip(('tls_registered', 'tls_hw', 'tls_bytes', 'tls_cpu', 'tls_busy'), data.decode().split()))
+    data = read(PARAM + 'gcm_stats')
+    if re.fullmatch(rb'(ready|off|failed|reset|quarantine|testing)( [0-9]{1,19}){7}\n', data):
+        state, *values = data.decode().split()
+        out.update(state=state, **dict(zip(('enc', 'dec', 'bytes', 'bad', 'faults',
+                                            'rejected', 'pending'), values)))
+    data = read(PARAM + 'managed_stats')
+    pref = read(PARAM + 'prefer_hw').strip()
+    if re.fullmatch(rb'1( [0-9]{1,19}){6}\n', data) and pref in (b'Y', b'N'):
+        out.update(mode='auto' if pref == b'Y' else 'cpu',
+                   **dict(zip(('tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors'),
+                              data.decode().split()[1:])))
+    try:
+        with open('/sys/kernel/debug/mtk_crypto/xfrm_params', 'rb') as f:
+            xfrm = f.read(65537)
+        if len(xfrm) <= 65536:
+            out.update(sa=xfrm.count(b'State: configured'), stale=xfrm.count(b'State: rekey-required'))
+    except OSError:
+        pass
+    return out
+
+
+def load():
+    error = preflight()
+    if error:
+        return error
+    for name, digest in FIRMWARE.items():
+        if hashlib.sha256(read('/lib/firmware/' + name, 65536)).hexdigest() != digest:
+            return 'firmware'
+    # Reserve the only attempt of this boot before calling any module loader.
+    with open(ATTEMPT, 'x'):
+        pass
+    for args in (['/sbin/modprobe', 'pce'],
+                 ['/sbin/modprobe', 'algif_aead'],
+                 ['/sbin/modprobe', 'crypto-eip-ddk-engine'],
+                 ['/sbin/insmod', MODULE, 'lookaside=1', 'prefer_hw=0']):
+        if args[0] == '/sbin/modprobe' and os.path.isdir('/sys/module/' + args[1].replace('-', '_')):
+            continue
+        proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=5)
+        if proc.returncode:
+            return 'load'
+    return ''
+
+
+def apply(data):
+    if set(data) != {'mode', 'load'} or type(data['load']) is not bool or data['mode'] not in ('cpu', 'auto'):
+        return 'invalid'
+    if data['load'] and data['mode'] != 'auto':
+        return 'invalid'
+    with open(LOCK, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = status()
+        if not current['loaded']:
+            if not data['load']:
+                return 'confirm'
+            error = load()
+            if error:
+                return error
+            current = status()
+        if not current.get('mode'):
+            return 'legacy'
+        if data['mode'] == 'auto' and current['state'] != 'ready':
+            return 'health'
+        with open(PARAM + 'prefer_hw', 'w') as param:
+            param.write('1\n' if data['mode'] == 'auto' else '0\n')
+        check = status()
+        if check.get('mode') != data['mode']:
+            return 'verify'
+        if data['mode'] == 'auto' and check['state'] != 'ready':
+            return 'health'
+        return ''
+
+
+def compatible_core():
+    # Check only when applying a non-native policy, never on a polling tick.
+    # Do not run an arbitrary program or read generated node credentials.
+    token = POLICY.encode()
+    paths = {'/usr/bin/sing-box', '/usr/bin/singbox'}
+    for name in glob.glob('/proc/[0-9]*/comm'):
+        if read(name, 32).strip() in (b'sing-box', b'singbox'):
+            paths.add(name[:-4] + 'exe')
+    seen = set()
+    for path in sorted(paths):
+        try:
+            stat = os.stat(path)
+            identity = (stat.st_dev, stat.st_ino)
+            if identity in seen or not 0 < stat.st_size <= 192 << 20:
+                continue
+            seen.add(identity)
+            with open(path, 'rb') as f:
+                tail = b''
+                while chunk := f.read(256 << 10):
+                    chunk = tail + chunk
+                    if token in chunk:
+                        return True
+                    tail = chunk[-len(token):]
+        except OSError:
+            continue
+    return False
+
+
+def tx(data):
+    if set(data) != {'mode'} or data['mode'] not in TX_MODES:
+        return 'invalid'
+    mode = data['mode']
+    with open(LOCK, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode in ('ktls', 'eip'):
+            state = status()
+            if 'tx_sw' not in state:
+                return 'tls'
+            if mode == 'eip' and (state.get('tls_registered') != '1' or
+                                  state.get('mode') != 'auto' or state['state'] != 'ready'):
+                return 'health'
+        if mode != 'native' and not compatible_core():
+            return 'core'
+        # Publish exactly one complete policy, readable by an unprivileged client.
+        tmp = POLICY + '.' + str(os.getpid())
+        with open(tmp, 'x') as f:
+            try:
+                os.fchmod(f.fileno(), 0o644)
+                f.write(mode + '\n')
+                f.flush()
+                os.replace(tmp, POLICY)
+            finally:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+    return ''
+
+
+def main():
+    if sys.argv[1:] == ['list']:
+        return METHODS
+    if sys.argv[1:] == ['call', 'status']:
+        return status()
+    if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx']):
+        return dict(ok=False, error='invalid')
+    try:
+        data = json.loads(sys.stdin.buffer.readline(1024))
+        if not isinstance(data, dict):
+            raise ValueError
+        data.pop('ubus_rpc_session', None)
+        error = tx(data) if sys.argv[2] == 'tx' else apply(data)
+    except BlockingIOError:
+        error = 'busy'
+    except subprocess.TimeoutExpired:
+        error = 'timeout'
+    except (OSError, ValueError):
+        error = 'io'
+    return dict(ok=not error, error=error)
+
+
+if __name__ == '__main__':
+    print(json.dumps(main()))

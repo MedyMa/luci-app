@@ -17,7 +17,7 @@ static struct {
     unsigned id;
 } cache[512];
 static int enabled, invalid;
-static unsigned pending[DPDK_FLOWS];
+static unsigned pending[DPDK_FLOWS], copies[DPDK_FLOWS];
 static uint64_t next_try;
 
 static unsigned u16(const unsigned char *p)
@@ -172,7 +172,7 @@ void flow_flush(int *fd)
         unsigned slot = pending[i];
         cache[slot].key = batch.tuple[i];
         cache[slot].id = id;
-        if (id) stats.matched[id-1]++;
+        if (id) stats.matched[id-1] += copies[i];
     }
     batch.count = 0;
 }
@@ -191,6 +191,16 @@ void flow_packet(int *fd, const unsigned char *p, unsigned cap, unsigned wire)
         if (cache[slot].id) stats.matched[cache[slot].id-1]++;
         return;
     }
+    /* Coalesce a burst before the first reply populates the local cache.
+     * Only unique tuples consume a mailbox slot. Charge every frame once. */
+    for (unsigned i = 0; i < batch.count; i++) {
+        if (pending[i] == slot && !memcmp(&batch.tuple[i], &key, sizeof(key))) {
+            copies[i]++;
+            stats.hits++;
+            return;
+        }
+    }
+    copies[batch.count] = 1;
     pending[batch.count] = slot;
     batch.tuple[batch.count++] = key;
     if (batch.count == DPDK_FLOWS) flow_flush(fd);

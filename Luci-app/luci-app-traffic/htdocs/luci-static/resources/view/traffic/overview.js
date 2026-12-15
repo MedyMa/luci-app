@@ -1436,6 +1436,19 @@ return view.extend({
 				[_('Throttled tuple frames'), tuples ? flow.throttled : '—']);
 			if (tuples && flow.errors) caption += ' · ' + _('Tuple verification failed, using CPU');
 			if (flow && flow.invalid === true) caption += ' · ' + _('Invalid tuple rules');
+			// Cumulative PPE diagnostics are independent of the sample window.
+			var hw = r.ppe;
+			var ppe = hw && ['mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
+				'read_error', 'unknown_loss_events', 'unowned_bytes', 'paused', 'quarantine'].every(function(k) {
+				return Number.isSafeInteger(hw[k]) && hw[k] >= 0;
+			});
+			metrics.push([_('PPE bytes read (cumulative)'), ppe ? fmtBytes(hw.mib_read_bytes) : '—'],
+				[_('PPE conntrack writeback (cumulative)'), ppe ? fmtBytes(hw.ct_written_bytes) : '—'],
+				[_('Unattributed PPE bytes (cumulative)'), ppe ? fmtBytes(hw.unowned_bytes) : '—'],
+				[_('PPE unknown loss events'), ppe ? hw.unknown_loss_events : '—'],
+				[_('Active PPE slots'), ppe ? hw.poll_active_owned_slots : '—'],
+				[_('PPE read errors (cumulative)'), ppe ? hw.read_error : '—']);
+			if (ppe && (hw.paused || hw.quarantine)) caption += ' · ' + _('PPE accounting interrupted');
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
@@ -1446,19 +1459,34 @@ return view.extend({
 			if (!fields || fields.card !== card) {
 				fields = this.mirrorFields = { card: card, values: [],
 					caption: el('span', { 'class': 'tf-tops-subtitle' }) };
+				var hint = el('div', { 'class': 'tf-mirror-tip' }, [ _('Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals.') ]);
+				var help = el('button', { 'class': 'tf-mirror-help', type: 'button',
+					'aria-label': _('DPDK passive sample'), 'aria-expanded': 'false' }, [ 'ⓘ' ]);
+				var pinned = false;
+				function showHint(on) {
+					hint.hidden = !on;
+					help.setAttribute('aria-expanded', String(on));
+				}
+				function closeHint() { pinned = false; showHint(false); }
+				closeHint();
+				help.addEventListener('pointerenter', function(e) { if (e.pointerType === 'mouse') showHint(true); });
+				help.addEventListener('pointerleave', function() { if (!pinned) showHint(false); });
+				help.addEventListener('click', function() { help.focus({ preventScroll: true }); pinned = !pinned; showHint(pinned); });
+				help.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeHint(); });
+				help.addEventListener('blur', closeHint);
 				dom.content(card, [
-					el('div', { 'class': 'tf-tops-head' }, [
+					el('div', { 'class': 'tf-tops-head tf-mirror-head' }, [
 						el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
-						fields.caption
+						help, fields.caption
 					]),
+					hint,
 					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(function(pair) {
 						var value = el('b', { 'class': 'tf-tops-value' });
 						fields.values.push(value);
 						return el('div', { 'class': 'tf-tops-metric' }, [
 							el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value
 						]);
-					})),
-					el('small', {}, [ _('Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals.') ])
+					}))
 				]);
 			}
 			if (fields.caption.textContent !== caption) fields.caption.textContent = caption;
@@ -2725,6 +2753,14 @@ function injectCss() {
 		 * which otherwise turn the compact status pane into a second banner. */
 		'.tf-page .tf-tops-card{order:4;flex:0 0 100%;max-width:100%;}',
 		'.tf-page .tf-tops-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:.9rem;}',
+		'.tf-page .tf-mirror-head{position:relative;gap:.35rem;flex-wrap:wrap;justify-content:flex-start;}',
+		'.tf-page .tf-mirror-head .tf-tops-subtitle{margin-left:auto;overflow-wrap:anywhere;}',
+		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-dim);font:500 1rem/1 sans-serif;',
+		'background:transparent;border:0;box-shadow:none;padding:0;width:1.7rem;height:1.7rem;min-height:0;margin:0;border-radius:50%;}',
+		'.tf-page .tf-mirror-help:is(:hover,:focus-visible){color:var(--tf-accent);background:var(--tf-chip);}',
+		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
+		'.tf-page .tf-mirror-tip{margin:0 0 .75rem;background:var(--tf-chip);color:var(--tf-fg);font-size:.82rem;line-height:1.6;padding:.6rem .8rem;',
+		'border:1px solid var(--tf-card-brd);border-radius:.7rem;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);}',
 		'.tf-page .tf-tops-title{font-size:1.05rem;font-weight:650;line-height:1.5;}',
 		'.tf-page .tf-tops-subtitle,.tf-page .tf-tops-note{font-size:.78rem;color:var(--tf-dim);}',
 		'.tf-page .tf-tops-badge{display:inline-block;border-radius:999px;background:var(--tf-chip);',

@@ -1,0 +1,7 @@
+{
+  "luci-app-eip197": {
+    "description": "MT7988 EIP-197 managed AES-GCM",
+    "read": { "ubus": { "luci.eip197": ["status"] } },
+    "write": { "ubus": { "luci.eip197": ["apply", "tx"] } }
+  }
+}

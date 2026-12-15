@@ -835,3 +835,24 @@ msgstr "五元组校验异常，已转 CPU"
 
 msgid "Invalid tuple rules"
 msgstr "五元组规则无效"
+
+msgid "PPE bytes read (cumulative)"
+msgstr "PPE 累计读取流量"
+
+msgid "PPE conntrack writeback (cumulative)"
+msgstr "PPE 累计写回连接跟踪"
+
+msgid "Active PPE slots"
+msgstr "PPE 活跃槽位"
+
+msgid "PPE read errors (cumulative)"
+msgstr "PPE 累计读取错误"
+
+msgid "PPE accounting interrupted"
+msgstr "部分 PPE 统计暂停或隔离"
+
+msgid "Unattributed PPE bytes (cumulative)"
+msgstr "PPE 累计未归属流量"
+
+msgid "PPE unknown loss events"
+msgstr "PPE 未知损失事件"

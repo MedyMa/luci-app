@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -B
 # SPDX-License-Identifier: GPL-2.0-only
+from contextlib import ExitStack
 import fcntl
 import glob
 import json
@@ -134,7 +135,7 @@ def sample(pid):
         return None
     try:
         with open(SAMPLE) as f:
-            row = json.loads(f.read(2048))
+            row = json.loads(f.read(4096))
         age = int(time.monotonic() * 1000) - row['time']
         if (row['pid'] == pid and 0 <= age < 8000 and isinstance(row.get('stats'), dict)
                 and type(row.get('index')) is int and
@@ -234,6 +235,120 @@ def returned(before, after):
     return None
 
 
+# These files are system-wide observations. Opening acquires a bounded
+# window; the first read freezes it. No sample is charged to an interface.
+COPY_FIELDS = 'observed keepalive sampled qdma wdma both ipv4 ipv6 unmatched'
+PATH_FIELDS = 'frames qdma wdma ipv4 ipv6 tagged verified'
+RX_FIELDS = 'ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles'
+
+
+WIFI_RX = 'from_wdma to_wdma both wifi_bytes wifi_ipv4 wifi_ipv6 wifi_arp wifi_vlan'
+WIFI_PATH = 'wifi from_wdma to_wdma both wifi_ipv4 wifi_tagged wifi_sampled wifi_verified'
+
+
+RX_QUALITY = 'peak_pending partial'
+
+
+def observer_rows(stream, schema, fields, count, extra=None, quality=None):
+    text = stream.read(1025)
+    lines = text.splitlines()
+    if quality and lines and lines[0] == f'# {schema}-v3 {fields} {extra} {quality}':
+        schema += '-v3'
+        fields += ' ' + extra + ' ' + quality
+    elif extra and lines and lines[0] == '# ' + schema + '-v2 ' + fields + ' ' + extra:
+        schema += '-v2'
+        fields += ' ' + extra
+    else:
+        schema += '-v1'
+    if (len(text) > 1024 or not text.endswith('\n') or len(lines) != count + 1 or
+            lines[0] != '# ' + schema + ' ' + fields):
+        raise ValueError
+    for line in lines[1:]:
+        values = line.split()
+        if (len(values) != len(fields.split()) or
+                not all(re.fullmatch('[0-9]{1,10}', v) for v in values)):
+            raise ValueError
+        yield dict(zip(fields.split(), map(int, values)))
+
+
+def wifi_counts_valid(row, n):
+    src, dst, both = (row[k] for k in ('from_wdma', 'to_wdma', 'both'))
+    return both <= min(src, dst) and src + dst - both == n
+
+
+def hardware_counts(copies, rx, paths=None):
+    result = {}
+    if copies is not None:
+        try:
+            c, = observer_rows(copies, 'ppe-copy', COPY_FIELDS, 1)
+            n = c['ipv4'] + c['ipv6']
+            if (c['observed'] <= 4096 and c['observed'] == c['keepalive'] + c['sampled'] and
+                    c['observed'] == n + c['unmatched'] and c['both'] <= min(c['qdma'], c['wdma']) and
+                    c['qdma'] + c['wdma'] - c['both'] <= n):
+                result['ppe_copies'] = c
+        except (OSError, ValueError):
+            pass
+    if rx is not None:
+        try:
+            totals = {}
+            for i, r in enumerate(observer_rows(rx, 'tdma-rx', RX_FIELDS, 4, WIFI_RX, RX_QUALITY)):
+                n = r['frames']
+                if (r['ring'] != i or not n + r['rejected'] <= r['attempts'] <= 512 or
+                        max(r['wdma'], r['qdma'], r['vlan'], r['ipv4'] + r['ipv6'] + r['arp']) > n or
+                        not 16 * n <= r['bytes'] <= 1600 * n or r['cycles'] >= 2**32):
+                    raise ValueError
+                if 'wifi_bytes' in r:
+                    w = r['wdma']
+                    other = n - w
+                    b = r['bytes'] - r['wifi_bytes']
+                    protocols = ('ipv4', 'ipv6', 'arp')
+                    if (not wifi_counts_valid(r, w) or
+                            not 16 * w <= r['wifi_bytes'] <= 1600 * w or
+                            not 16 * other <= b <= 1600 * other or
+                            r['wifi_vlan'] > w or not 0 <= r['vlan'] - r['wifi_vlan'] <= other or
+                            any(r['wifi_' + k] > r[k] for k in protocols) or
+                            sum(r['wifi_' + k] for k in protocols) > w or
+                            sum(r[k] - r['wifi_' + k] for k in protocols) > other):
+                        raise ValueError
+                if 'peak_pending' in r:
+                    if (r['peak_pending'] > 51 or (n and not r['peak_pending']) or
+                            not r['rejected'] <= r['partial'] <= r['attempts'] or
+                            (not r['attempts'] and (r['cycles'] or r['peak_pending']))):
+                        raise ValueError
+                totals['limit_rings'] = totals.get('limit_rings', 0) + (r['attempts'] == 512)
+                for k, value in r.items():
+                    if k == 'peak_pending':
+                        totals[k] = max(totals.get(k, 0), value)
+                    elif k != 'ring':
+                        totals[k] = totals.get(k, 0) + value
+            result['tdma_rx'] = totals
+        except (OSError, ValueError):
+            pass
+    if paths is not None:
+        try:
+            row, = observer_rows(paths, 'path-l2', PATH_FIELDS, 1, WIFI_PATH)
+            n = row['frames']
+            if 'wifi' in row:
+                w = row['wifi']
+                if (w > 32 or n + w > 128 or not wifi_counts_valid(row, w) or
+                        max(row['wifi_ipv4'], row['wifi_tagged'], row['wifi_sampled']) > w or
+                        (row['verified'], row['wifi_verified']) not in ((0, 0), (n, w))):
+                    raise ValueError
+            if (n <= 128 and n == row['qdma'] + row['wdma'] == row['ipv4'] + row['ipv6']
+                    and row['verified'] in (0, n) and row['tagged'] <= n):
+                result['path_l2'] = row
+        except (OSError, ValueError):
+            pass
+    return result
+
+
+def observe(stack, path):
+    try:
+        return stack.enter_context(open(path, 'r', encoding='ascii'))
+    except OSError:
+        return None
+
+
 def monitor_loop(key):
     import signal
     stopping = False
@@ -244,6 +359,7 @@ def monitor_loop(key):
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    load = load_at = None
     tmp = SAMPLE + '.' + str(os.getpid())
     row = get_source(key)
     prefix = [IP, 'netns', 'exec', 'dpdklab'] if key == MIRROR else []
@@ -256,8 +372,17 @@ def monitor_loop(key):
             # A sample can outlast the stop RPC. Reap only our own child,
             # including when procd signals us during process creation.
             cmd = [*prefix, BIN, 'mirror', row['name']]
-            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL) as child:
+            with ExitStack() as stack:
+                copies = rx = paths = None
+                if key != MIRROR:
+                    copies = observe(stack, '/sys/kernel/debug/hnat/mirror_copies')
+                    # First sample establishes a trustworthy load reading.
+                    if (load is not None and load < 95000 and
+                            time.monotonic() - load_at < 5):
+                        rx = observe(stack, '/proc/npu/mirror-rx')
+                        paths = observe(stack, '/sys/kernel/debug/hnat/mirror_paths')
+                child = stack.enter_context(subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
                 deadline = time.monotonic() + 5
                 try:
                     while not stopping:
@@ -279,7 +404,15 @@ def monitor_loop(key):
                     if stopping:
                         break
                     raise
+                # A read seals the CPU sample and may issue one CX0 batch.
+                # Do not request that batch after cancellation or on failure.
+                if stopping:
+                    break
+                hardware = hardware_counts(copies, rx, paths)
             stats = json.loads(output)
+            for field in ('tdma_rx', 'ppe_copies', 'path_l2'):
+                stats.pop(field, None)
+            stats.update(hardware)
             delta = returned(before, returns())
             if stopping:
                 break
@@ -321,6 +454,7 @@ def monitor_loop(key):
             if stopping:
                 break
             # Leave more headroom when TOPS is busy or a burst filled the ring budget.
+            load_at = time.monotonic()
             slow = load is not None and load >= 95000
             stats.update(npu_milli=load, tops_returns=delta, reduced=slow)
             data = dict(pid=os.getpid(), time=int(time.monotonic()*1000), source=key,
@@ -357,11 +491,45 @@ def current_sample(pid, sources=None):
     return None
 
 
+def ppe_snapshot():
+    # The kernel owns read-clear MIBs. This file exposes cumulative ledger
+    # counters only. Never consume a flow entry or add these to sampled bytes.
+    keys = ('mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
+            'read_error', 'unknown_loss_events', 'unowned_bytes', 'paused', 'quarantine')
+    try:
+        with open('/sys/kernel/debug/hnat/accounting', encoding='ascii') as f:
+            raw = f.read(16385)
+        if len(raw) > 16384 or not raw.startswith('experimental_enabled=1\n') or not raw.endswith('\n'):
+            return None
+        rows = {}
+        for line in raw.splitlines():
+            if not line.startswith('ppe='):
+                continue
+            fields = line.split()
+            if not re.fullmatch(r'ppe=[0-2]', fields[0]):
+                return None
+            row = rows.setdefault(fields[0], {})
+            for item in fields[1:]:
+                name, _, value = item.partition('=')
+                if name in keys:
+                    if name in row or not re.fullmatch(r'[0-9]{1,20}', value):
+                        return None
+                    row[name] = int(value)
+        if not rows or any(len(row) != len(keys) for row in rows.values()):
+            return None
+        totals = {k: sum(row[k] for row in rows.values()) for k in keys}
+        if max(totals.values()) >= 2**53:
+            return None
+        return totals
+    except (OSError, UnicodeError):
+        return None
+
+
 def snapshot():
     mode, pid = service()
     record = current_sample(pid) if mode == 'monitor' else None
     if record:
-        return {k: record[k] for k in ('name', 'source', 'stats', 'age_ms')}
+        return dict(ppe=ppe_snapshot(), **{k: record[k] for k in ('name', 'source', 'stats', 'age_ms')})
     return {'monitoring': mode == 'monitor'}
 
 
@@ -474,7 +642,7 @@ def status():
     if active and mode != 'isolated':
         blocks.append('UIO')
         mode = 'conflict'
-    return dict(mode=mode, monitor=record, pair_active=active, passwall=passwall_status(), eip=eip_status(),
+    return dict(mode=mode, monitor=record, ppe=ppe_snapshot() if record else None, pair_active=active, passwall=passwall_status(), eip=eip_status(),
                 dma_reserved=reserved, dma_registered=dma,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
                 sampled=int(time.monotonic() * 1000),
