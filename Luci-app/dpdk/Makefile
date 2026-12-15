@@ -1,14 +1,14 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=dpdk
 PKG_VERSION:=24.11.8
-PKG_RELEASE:=9
+PKG_RELEASE:=13
 PKG_SOURCE:=dpdk-$(PKG_VERSION).tar.xz
 PKG_SOURCE_URL:=https://fast.dpdk.org/rel/
 PKG_HASH:=f3dbfac841b2db8e53a97d68a5e14ebc943327a955f0afb97f8c14f544fbc4aa
 PKG_BUILD_DIR:=$(BUILD_DIR)/dpdk-stable-$(PKG_VERSION)
 PKG_BUILD_PARALLEL:=1
 PKG_LICENSE:=BSD-3-Clause
-PKG_FILE_DEPENDS:=$(CURDIR)/app
+PKG_FILE_DEPENDS:=$(CURDIR)/app $(CURDIR)/flow.rules
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/meson.mk
@@ -48,7 +48,13 @@ endef
 define Build/Install
 endef
 
+define Package/dpdk/conffiles
+/etc/dpdk-flow.rules
+endef
+
 define Package/dpdk/install
+	$(INSTALL_DIR) $(1)/etc
+	$(INSTALL_CONF) ./flow.rules $(1)/etc/dpdk-flow.rules
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(MESON_BUILD_DIR)/app/dpdk-monitor $(1)/usr/sbin/dpdk
 endef

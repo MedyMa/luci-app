@@ -37,7 +37,8 @@ static int conflict(void)
     const char *paths[] = { "/sys/module/mtkhnat", "/sys/module/mtk_hnat",
         "/sys/module/warp", "/sys/module/mtk_warp", "/sys/module/whnat",
         "/sys/module/npu", "/sys/module/mtk_npu", "/dev/npu-dpdk",
-        "/sys/module/mt_wifi", "/sys/module/mt_wifi7" };
+        "/sys/module/mt_wifi", "/sys/module/mt_wifi7",
+        "/sys/module/mtk_hwifi", "/sys/module/mtk_wed", "/sys/module/en_npu" };
     if (access("/sys/module", R_OK | X_OK)) return 1;
     for (unsigned i=0; i<RTE_DIM(paths); i++)
         if (!access(paths[i],F_OK) || errno!=ENOENT) return 1;
@@ -46,14 +47,14 @@ static int conflict(void)
 
 static int forward(void)
 {
-    if (!lab_map(0) || !lab_map(1) || lab_activate()) return 1;
+    if (!lab_map(0) || !lab_map(1) || conflict() || lab_activate()) return 1;
     uint64_t check=0;
     while (!quit) {
         for (unsigned i=0;i<2;i++)
             if (!__atomic_load_n(&lab_map(i)->online,__ATOMIC_ACQUIRE)) return 1;
         uint64_t now=rte_get_timer_cycles();
         if (now>=check) {
-            if (conflict()) return 1;
+            if (conflict() || lab_heartbeat()) return 1;
             check=now+rte_get_timer_hz()/4;
         }
         int a=transfer(0), b=transfer(1);

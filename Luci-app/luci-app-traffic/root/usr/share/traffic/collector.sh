@@ -28,7 +28,7 @@
 #           meaningless host name;
 #        d. the registrable domain itself - a website is identified by its
 #           domain, which is what the reader actually recognises;
-#        e. failing all of that (no DNS answer at all), a protocol bucket
+#        e. no DNS answer or conflicting labels for one address, a protocol bucket
 #           derived from protocol and port: SSL/TLS, QUIC, HTTP, DNS, STUN,
 #           RTSP, Email, Other.  This is why an unnamed encrypted flow shows
 #           up as "SSL/TLS" instead of disappearing into an "unknown" heap.
@@ -212,37 +212,42 @@ detect_lan6() {
     [ -n "$ip" ] || ip=$(ip -6 addr show dev "$br" 2>/dev/null | awk '/inet6 /{print $2; exit}')
     if [ -n "$ip" ]; then
         # first 3 hextets are enough to recognise the prefix
-        echo "$ip" | awk -F: '{printf "%s:%s:%s:\n", $1, $2, $3}'
+        expand6 "${ip%/*}" | cut -c1-15
         return
     fi
-    printf 'fd00::\n'
+    printf 'fd00:\n'
 }
 
-# Expand an IPv6 address to the eight-group form the kernel writes into
-# /proc/net/nf_conntrack.  "ip -6 addr" prints the compressed form, so a plain
-# string comparison against a conntrack address would never match.
-expand6() {
-    awk -v a="$1" '
-    function pad(s) { while (length(s) < 4) s = "0" s; return s }
-    BEGIN {
-        if (a == "") { print ""; exit }
-        if (a !~ /:/) { print a; exit }              # not IPv6
-        n = split(a, half, "::")
-        if (n == 1) {
-            m = split(a, g, ":")
-            out = ""
-            for (i = 1; i <= m; i++) out = out (i > 1 ? ":" : "") pad(g[i])
-            print out
-            exit
+# Store new DNS answers in the same form as conntrack. The classifier
+# also accepts compact records left by earlier releases.
+DNSKEY_AWK='
+    # DNS logs may use compact or unpadded IPv6, unlike the kernel.
+    function dnskey(a,   h,L,R,n,nl,nr,i,s,v) {
+        if (length(a)==39 || a ~ /^[0-9.]+$/) return a
+        if (a !~ /^[0-9a-f:]+$/) return ""
+        n=split(a,h,"::")
+        nl=h[1]==""?0:split(h[1],L,":")
+        nr=n==1||h[2]==""?0:split(h[2],R,":")
+        if (n>2 || (n==1 && nl!=8) || (n==2 && nl+nr>=8)) return ""
+        for (i=1; i<=8; i++) {
+            v=i<=nl?L[i]:(i>8-nr?R[i-8+nr]:"0")
+            if (!length(v) || length(v)>4) return ""
+            s=s (i>1?":":"") substr("0000" v,length(v)+1)
         }
-        nl = (half[1] == "") ? 0 : split(half[1], L, ":")
-        nr = (half[2] == "") ? 0 : split(half[2], R, ":")
-        out = ""
-        for (i = 1; i <= nl; i++) out = out (out == "" ? "" : ":") pad(L[i])
-        for (i = nl + 1; i <= 8 - nr; i++) out = out (out == "" ? "" : ":") "0000"
-        for (i = 1; i <= nr; i++) out = out ":" pad(R[i])
-        print out
-    }'
+        return s
+    }
+'
+
+normalize_dns() {
+    awk -F '\t' "$DNSKEY_AWK"'
+        NF==3 && $2!="" {
+            c=dnskey($1); d=dnskey($3)
+            if (c!="" && d!="") print c "\t" $2 "\t" d
+        }'
+}
+
+expand6() {
+    awk -v ip="$1" "$DNSKEY_AWK"'BEGIN { print dnskey(tolower(ip)) }'
 }
 
 # The addresses of the router itself on the LAN.  Traffic whose source is one of
@@ -294,6 +299,18 @@ load_config() {
     [ -n "$CFG_LAN4" ] || CFG_LAN4=$(detect_lan)
     v=$(uci_get lan6);         [ -n "$v" ] && CFG_LAN6=$v
     [ -n "$CFG_LAN6" ] || CFG_LAN6=$(detect_lan6)
+    # Kernel CT records use four digits per hextet. Keep custom partial
+    # prefixes intact and pad complete prefix groups only.
+    CFG_CT_LAN6=$(printf '%s\n' "$CFG_LAN6" | awk -F: '
+        /::$/ { sub(/:$/, "") }
+        /:$/ {
+            for (i=1; i<NF; i++) {
+                if ($i == "" || length($i)>4) { print; next }
+                out = out substr("0000" $i,length($i)+1) ":"
+            }
+            print tolower(out); next
+        }
+        { print }')
     v=$(uci_get self);         [ -n "$v" ] && CFG_SELF=$v
     v=$(uci_get accounting);   [ -n "$v" ] && CFG_ACCT=$v
     [ -n "$CFG_SELF" ] || CFG_SELF=$(detect_self | tr '\n' ' ')
@@ -452,7 +469,7 @@ poll_dns() {
         # guaranteed to have it.
         tail -c +$((off + 1)) "$CFG_QUERYLOG" 2>/dev/null \
             | "$LUA" "$SELF_DIR/ans.lua" 2>/dev/null \
-            | tr 'A-Z' 'a-z' >> "$STATE_DIR/dnsmap.tsv"
+            | tr 'A-Z' 'a-z' | normalize_dns >> "$STATE_DIR/dnsmap.tsv"
     fi
     # Remember where we stopped.  A line still being written may be skipped;
     # at one line per round that is not worth the complexity of buffering.
@@ -512,7 +529,7 @@ poll_dnsmasq() {
                         next
                     }
                 }
-            }' | tr 'A-Z' 'a-z' >> "$STATE_DIR/dnsmap.tsv"
+            }' | tr 'A-Z' 'a-z' | normalize_dns >> "$STATE_DIR/dnsmap.tsv"
     fi
     printf '%s\n' "$size" > "$STATE_DIR/dnslog.off.new" \
         && mv -f "$STATE_DIR/dnslog.off.new" "$STATE_DIR/dnslog.off"
@@ -675,7 +692,7 @@ poll_ct() {
     [ ! -r "$closed" ] || set -- "$@" "$closed"
     if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
         -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
-        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" \
+        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" \
         -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
         -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@"); then
         if mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
@@ -810,12 +827,13 @@ acct_hosts() {
             }' "$CFG_ARPFILE"
     fi
     if command -v ip >/dev/null 2>&1; then
-        ip -6 neigh show 2>/dev/null | awk -v lan="$CFG_LAN6" '
+        ip -6 neigh show 2>/dev/null | awk -v lan="${CFG_CT_LAN6:-$CFG_LAN6}" "$DNSKEY_AWK"'
             /^[0-9a-fA-F:]+[ \t]/ {
                 if ($0 ~ /(FAILED|INCOMPLETE)/) next
                 a = $1
                 sub(/%[^%]*$/, "", a)
-                if (lan == "" || index(a, lan) == 1) print a
+                full=dnskey(tolower(a))
+                if (lan == "" || index(full,lan)==1) print a
             }'
     fi
 }
@@ -913,7 +931,7 @@ publish_live_env() {
     if [ "$ACCT_ON" = "1" ]; then src=nft; else src=conntrack; fi
     {
         printf 'LAN4=%s\n' "$CFG_LAN4"
-        printf 'LAN6=%s\n' "$CFG_LAN6"
+        printf 'LAN6=%s\n' "${CFG_CT_LAN6:-$CFG_LAN6}"
         printf 'SELF=%s\n' "$CFG_SELF"
         printf 'SOURCE=%s\n' "$src"
         printf 'TABLE=%s\n' "$ACCT_TABLE"
@@ -1187,7 +1205,20 @@ classify() {
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
         -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
-        -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v self="$CFG_SELF" -v acct="$ACCT_ON" '
+        -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" -v self="$CFG_SELF" -v acct="$ACCT_ON" '
+    '"$DNSKEY_AWK"'
+    # A shared address is not evidence for whichever site resolved last.
+    # Retain aliases only when their displayed kind and label agree.
+    function labelof(host) {
+        return (host in nm) ? nm[host] : "site\t" app_of(host)
+    }
+    function remember(key,host,   old) {
+        if (!(key in hints)) hints[key]=host
+        else {
+            old=hints[key]
+            if (old!="" && old!=host && labelof(old)!=labelof(host)) hints[key]=""
+        }
+    }
     # The registrable domain: what to show when a host name was in neither
     # catalogue, i.e. an unidentified website.  A small public-suffix list is
     # enough here.
@@ -1248,11 +1279,6 @@ classify() {
         # client, so it belongs with the tunnel rather than in the client list
         nself = split(self, slf, " ")
         for (i = 1; i <= nself; i++) if (slf[i] != "") isself[slf[i]] = 1
-        while ((getline l < dns) > 0) {
-            split(l, f, "\t")
-            if (f[1] != "" && f[3] != "") { byclient[f[1] "|" f[3]] = f[2]; byip[f[3]] = f[2] }
-        }
-        close(dns)
         # namemap.tsv, not the catalogues: resolve_names() has already turned
         # every host name we have seen into app|cat|site plus a display name,
         # so this file stays small and the poll stays cheap.
@@ -1261,6 +1287,16 @@ classify() {
             if (f[1] != "" && f[3] != "") nm[f[1]] = f[2] "\t" f[3]
         }
         close(nmap)
+        while ((getline l < dns) > 0) {
+            if (split(l,f,"\t")!=3 || f[2]=="") continue
+            client=f[1]; dest=f[3]
+            if (length(client)!=39 && index(client,":")) client=dnskey(client)
+            if (length(dest)!=39 && index(dest,":")) dest=dnskey(dest)
+            if (client=="" || dest=="") continue
+            remember(client "|" dest,f[2])
+            remember(dest,f[2])
+        }
+        close(dns)
         while ((getline l < tot) > 0) { split(l, f, "\t"); up[f[1]] = f[2] + 0; dn[f[1]] = f[3] + 0 }
         close(tot)
         while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0 }
@@ -1301,8 +1337,9 @@ classify() {
         cb[src] += t
 
         # Which client resolved this destination decides "exact" vs "any".
-        dom = byclient[src "|" dst]; via = "exact"
-        if (dom == "") { dom = byip[dst]; via = "any" }
+        dest=dnskey(dst); pair=dnskey(src) "|" dest
+        if (pair in hints) { dom=hints[pair]; via="exact" }
+        else { dom=(dest in hints)?hints[dest]:""; via="any" }
 
         # The three kinds below must partition the client traffic, so the
         # counters are bumped only once the kind is known.

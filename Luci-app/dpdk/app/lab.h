@@ -5,3 +5,4 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
 struct dpdk_map *lab_map(unsigned id);
 int filter_cmd(int argc, char **argv);
 int lab_activate(void);
+int lab_heartbeat(void);

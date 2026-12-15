@@ -221,3 +221,25 @@
 .dp-page select[aria-label="统计接口"] {max-width:100%;margin-top:14px}
 .dp-page .dp-ident {overflow-wrap:anywhere}
 .dp-page [hidden] {display:none!important}
+
+.dp-preflight {margin:0 var(--pad) 16px;padding:14px 16px;background:var(--wash);border-radius:12px;font-size:14px}
+.dp-check-title {display:grid;gap:4px}
+.dp-page .dp-preflight.dp-exclusive strong {color:var(--red)}
+.dp-checks {display:grid;gap:8px 24px;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:12px}
+.dp-check {display:flex;gap:10px;justify-content:space-between;overflow-wrap:anywhere}
+.dp-check>span:first-child {color:var(--muted);flex:none}
+.dp-check>span+span {text-align:right}
+.dp-ok {color:var(--good)}
+.dp-guide {border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
+.dp-guide ol {padding:0 0 0 1.5em;margin:8px 0 0;list-style:decimal}
+.dp-guide li {margin-top:6px;list-style:decimal;overflow-wrap:anywhere}
+@container dp (max-width:700px) {
+	.dp-checks {grid-template-columns:minmax(0,1fr)}
+	.dp-preflight {padding:12px;font-size:13px}
+}
+.dp-page .dp-flow {color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.dp-page .dp-flow summary {cursor:pointer;color:var(--accent);font-weight:500}
+.dp-page .dp-flow[open] summary {margin-bottom:6px}
+.dp-page .dp-eip {color:var(--muted);font-size:13px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.dp-page .dp-eip summary {cursor:pointer;color:var(--ink)}
+.dp-page .dp-eip>div {white-space:pre-line;line-height:1.75;margin-top:6px}

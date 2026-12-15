@@ -19,4 +19,23 @@ struct dpdk_batch {
 #define DPDK_CLASSIFY _IOWR('R', 0x71, struct dpdk_batch)
 /* Same layout, require an acknowledgement bound to this batch. */
 #define DPDK_CLASSIFY_VERIFIED _IOWR('R', 0x72, struct dpdk_batch)
+
+/* v5: fixed-size, network-order tuples. IPv4 uses the first four bytes.
+ * One result nibble per tuple: zero for no match, 1..8 for the first rule.
+ * No application payload, variable offsets or firmware pointers cross ABI.
+ */
+#define DPDK_FLOWS 8
+#define DPDK_RULES 8
+struct dpdk_tuple {
+	__u8 family, proto, sport[2], dport[2], src[16], dst[16], pad[2];
+};
+struct dpdk_rule {
+	__u8 family, bits, proto, pad, first[2], last[2], dst[16];
+};
+struct dpdk_flow_batch {
+	__u32 count, result;
+	struct dpdk_rule rule[DPDK_RULES];
+	struct dpdk_tuple tuple[DPDK_FLOWS];
+};
+#define DPDK_FLOW_CLASSIFY _IOWR('R', 0x73, struct dpdk_flow_batch)
 #endif

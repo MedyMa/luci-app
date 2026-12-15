@@ -1,0 +1,173 @@
+#!/usr/bin/python3 -B
+# SPDX-License-Identifier: GPL-2.0-only
+"""Observe PassWall. Never write a firewall rule, packet mark or route."""
+import os
+import re
+import socket
+import struct
+import subprocess
+import time
+
+CONTROL = '/sys/kernel/debug/hnat/passwall'
+LOCK = '/var/lock/passwall.lock'
+CACHE = '/tmp/etc/passwall/var'
+HOLD = 0xffffffff
+
+
+def transition():
+    # PassWall holds this lock across stop + start, including node switches.
+    # Do not take a shared lock: it can make PassWall's flock -xn fail.
+    try:
+        st = os.stat(LOCK)
+        with open('/proc/locks') as locks:
+            for line in locks:
+                fields = line.split()
+                if len(fields) < 6 or fields[1:4] != ['FLOCK', 'ADVISORY', 'WRITE']:
+                    continue
+                major, minor, ino = fields[5].split(':')
+                if (int(ino) == st.st_ino and int(major, 16) == os.major(st.st_dev)
+                        and int(minor, 16) == os.minor(st.st_dev)):
+                    return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def identity():
+    try:
+        with open(CACHE, 'rb') as f:
+            return tuple(sorted(line for line in f if re.match(
+                rb'^ACL_[a-zA-Z0-9_]+_(node|redir_port)=', line)))
+    except FileNotFoundError:
+        return ()
+
+
+def policy(rules):
+    # nft -s omits live counters. Only accept exact marks from PSW_RULE.
+    rules = re.sub(r'"(?:[^"\\]|\\.)*"', '""', rules)
+    chains = re.findall(r'^\s*chain (\w+) \{(.*?)^\s*\}', rules, re.M | re.S)
+    body = dict(chains).get('PSW_RULE', '')
+    marks = {int(n, 16 if n.startswith('0x') else 10) for n in re.findall(
+        r'\bmeta mark set (0x[0-9a-fA-F]+|[0-9]+)\s*(?:comment ""\s*)?$', body, re.M)}
+    if len(marks) == 1 and 0 < min(marks) < HOLD:
+        return min(marks)
+    if body or re.search(r'\b(?:tproxy|redirect|jump PSW_\w+)\b', rules):
+        return HOLD
+    return 0
+
+
+def nft(*args):
+    return subprocess.check_output(['nft', '-n', '-s', '-t', *args],
+                                   timeout=4, stderr=subprocess.DEVNULL).decode()
+
+
+def snapshot():
+    if transition():
+        return HOLD, None
+    tables = nft('list', 'tables')
+    if not re.search(r'^table inet passwall\s*$', tables, re.M):
+        return 0, None
+    rules = nft('list', 'table', 'inet', 'passwall')
+    if transition():
+        return HOLD, None
+    mark = policy(rules)
+    return (mark, (rules, identity())) if mark else (0, None)
+
+
+def changed(buf):
+    # Kernel NFNL multicast, nfgenmsg + NLA_TABLE (attribute 1).
+    # Ignore counters, generation-only events and DNS-learned element churn.
+    off = 0
+    while off + 16 <= len(buf):
+        size, kind = struct.unpack_from('=IH', buf, off)
+        if size < 16 or off + size > len(buf):
+            return True
+        if kind >> 8 == 10 and size >= 20 and buf[off+16] == 1:
+            event = kind & 255
+            at, end = off + 20, off + size
+            attrs = {}
+            while at + 4 <= end:
+                n, tag = struct.unpack_from('=HH', buf, at)
+                if n < 4 or at + n > end:
+                    return True
+                if tag in (1, 2):
+                    attrs[tag] = buf[at+4:at+n].rstrip(b'\0')
+                at += (n + 3) & ~3
+            if attrs.get(1) == b'passwall':
+                if event in (12, 14, 30):
+                    if attrs.get(2, b'').endswith(b'_static'):
+                        return True
+                elif event in (0, 2, 3, 5, 6, 8, 9, 11, 26, 27, 28, 29):
+                    return True
+        off += (size + 3) & ~3
+    return off != len(buf)
+
+
+def write(value):
+    with open(CONTROL, 'w') as f:
+        f.write(str(value) + '\n')
+
+
+def current():
+    with open(CONTROL) as f:
+        return int(f.read().strip())
+
+
+def watch():
+    events = None
+    try:
+        events = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)
+        events.bind((0, 1 << 6))  # NETLINK_NETFILTER, NFNLGRP_NFTABLES
+    except (AttributeError, OSError):
+        events = None
+    previous, dirty, deadline, check = None, True, 0, 0
+    while True:
+        now = time.monotonic()
+        try:
+            if now >= check:
+                check = now + .5
+                if transition() or (previous and previous[0] not in (0, HOLD)
+                                    and identity() != previous[1][1]):
+                    dirty = True
+                if previous and current() != previous[0]:
+                    dirty = True  # also recover from HNAT module reload
+            if now >= deadline or dirty:
+                if not os.path.exists(CONTROL):
+                    previous, dirty, deadline = None, False, now + 3
+                    time.sleep(1)
+                    continue
+                state = snapshot()
+                if current() != state[0] or (state[0] and state[0] != HOLD
+                                             and (dirty or state != previous)):
+                    write(state[0])
+                previous, dirty = state, False
+                deadline = now + (1 if state[0] == HOLD or events is None else 15)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Do not treat a failed nft dump as "PassWall stopped".
+            try:
+                if current() != HOLD:
+                    write(HOLD)
+            except OSError:
+                pass
+            previous, dirty, deadline = None, False, now + 3
+        if events is None:
+            time.sleep(.5)
+            continue
+        events.settimeout(.5)
+        try:
+            for _ in range(64):
+                data, peer = events.recvfrom(65536)
+                if peer[0] == 0 and changed(data):
+                    dirty = True
+                events.setblocking(False)
+        except (BlockingIOError, socket.timeout):
+            pass
+        except OSError:
+            dirty = True
+            time.sleep(.2)
+        if dirty:
+            time.sleep(.15)
+
+
+if __name__ == '__main__':
+    watch()

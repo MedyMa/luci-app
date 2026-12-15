@@ -1,0 +1,10 @@
+# destination CIDR, protocol (6 TCP, 17 UDP, 0 either), first and last destination ports
+# Ordered observations only. Do not interpret a port match as a proxy verdict.
+0.0.0.0/0 0 53 53
+::/0 0 53 53
+0.0.0.0/0 6 443 443
+::/0 6 443 443
+0.0.0.0/0 17 443 443
+::/0 17 443 443
+0.0.0.0/0 0 0 65535
+::/0 0 0 65535

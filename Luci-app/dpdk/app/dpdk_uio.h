@@ -2,7 +2,7 @@
 #ifndef DPDK_UIO_H
 #define DPDK_UIO_H
 #include <linux/types.h>
-#define DPDK_UIO_MAGIC 0x52345501U
+#define DPDK_UIO_MAGIC 0x52345502U
 #define SLOTS 128U
 #define FRAME 1522U
 struct dpdk_slot {

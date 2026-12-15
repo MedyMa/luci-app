@@ -175,11 +175,12 @@ static const struct eth_dev_ops ops = {
     .dev_close=release, .link_update=update, .stats_get=stats,
     .rx_queue_setup=setup_rx, .tx_queue_setup=setup_tx
 };
-int lab_activate(void)
+static int control(int32_t op)
 {
-    int32_t op = 2;
     return write(activate_fd, &op, sizeof(op)) == sizeof(op) ? 0 : -1;
 }
+int lab_activate(void) { return control(2); }
+int lab_heartbeat(void) { return control(3); }
 struct dpdk_map *lab_map(unsigned id) { return id < 2 ? maps[id] : NULL; }
 static int probe(struct rte_vdev_device *v)
 {

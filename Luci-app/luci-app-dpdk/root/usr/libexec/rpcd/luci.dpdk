@@ -49,10 +49,6 @@ def service():
     return ('isolated' if lab else 'normal'), None
 
 
-def running():
-    return service()[0] != 'normal'
-
-
 def valid_device(name):
     return isinstance(name, str) and name != 'lo' and re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}', name)
 
@@ -78,6 +74,20 @@ def ports(isolated=False):
             if type(value) is int and 0 <= value < 2**53:
                 port[direction] = value
         result[name] = port
+    if isolated:
+        # Never infer L3 isolation from link flags. Match by both name and
+        # ifindex so a namespace change cannot splice together two devices.
+        addresses = json.loads(run(*args, '-j', 'addr', 'show'))
+        for name in LAB:
+            port = result.get(name)
+            if not port:
+                continue
+            rows = [r for r in addresses if r.get('ifname') == name]
+            port['unaddressed'] = (type(port['index']) is int and port['index'] > 0 and
+                                   len(rows) == 1 and rows[0].get('ifindex') == port['index']
+                                   and rows[0].get('addr_info') == [])
+            port['ready'] = (port['ready'] and port['unaddressed'] and
+                             rows[0].get('link_type') == 'ether' and not rows[0].get('master'))
     return result
 
 
@@ -280,11 +290,32 @@ def monitor_loop(key):
             npu_frames = stats.setdefault('npu_frames', 0)
             if type(npu_frames) is not int or not 0 <= npu_frames <= stats['frames']:
                 raise ValueError
+            classifier = stats.get('classifier')
+            if classifier not in (None, 'active', 'ready', 'cpu', 'fallback'):
+                raise ValueError
+            if ((classifier == 'active' and not npu_frames) or
+                    (classifier in ('cpu', 'ready') and npu_frames)):
+                raise ValueError
+            for k, limit in (('socket_drops', 2**32 - 1), ('truncated', stats['frames'])):
+                if k in stats and (type(stats[k]) is not int or not 0 <= stats[k] <= limit):
+                    raise ValueError
             if (stats['frames'] > 65536 or stats['tagged'] > stats['frames'] or
                     stats.get('limited') is not (stats['frames'] == 65536) or
                     sum(stats[k] for k in ('ipv4','ipv6','arp')) > stats['frames']):
                 raise ValueError
-            # Read after the sampler has released the mailbox. On v4 the
+            flow = stats.get('flow')
+            if flow is not None:
+                keys = ('packets', 'hits', 'verified', 'errors', 'throttled', 'batches', 'cpu_ns', 'ioctl_ns')
+                if (not isinstance(flow, dict) or type(flow.get('enabled')) is not bool or
+                        type(flow.get('invalid')) is not bool or
+                        any(type(flow.get(k)) is not int or not 0 <= flow[k] < 2**53 for k in keys) or
+                        not isinstance(flow.get('matches'), list) or len(flow['matches']) != 8 or
+                        any(type(n) is not int or not 0 <= n <= 65536 for n in flow['matches']) or
+                        sum(flow['matches']) > flow['packets'] or flow['packets'] > stats['frames'] or
+                        flow['verified'] + flow['hits'] + flow['throttled'] > flow['packets'] or
+                        not flow['batches'] <= flow['verified'] <= 8 * flow['batches']):
+                    raise ValueError
+            # Read after the sampler has released the mailbox. On v4+ the
             # Traffic cache can predate the entire CX0 measurement window.
             load = live_load() if os.path.exists('/proc/npu/mirror-load') else npu_load()[0]
             if stopping:
@@ -336,7 +367,8 @@ def snapshot():
 
 def conflicts():
     groups = {'HNAT': ('mtkhnat', 'mtk_hnat'),
-              'WHNAT / WARP': ('warp', 'whnat', 'mtk_warp', 'mt_wifi', 'mt_wifi7'),
+              'WHNAT / WARP': ('warp', 'whnat', 'mtk_warp', 'mt_wifi', 'mt_wifi7',
+                              'mtk_hwifi', 'mtk_wed', 'en_npu'),
               'NPU': ('npu', 'mtk_npu')}
     if not os.access('/sys/module', os.R_OK | os.X_OK):
         return ['sysfs']
@@ -347,12 +379,78 @@ def conflicts():
     return result
 
 
+def dma_reserved():
+    # The dedicated kernel reserves the MACs before registering UIO.
+    return os.path.exists('/sys/firmware/devicetree/base/soc/ethernet@15100000/mediatek,exclusive-dpdk')
+
+
+def pair_active():
+    try:
+        with open('/sys/module/dpdk_uio/parameters/pair_active') as f:
+            return f.read().strip() == 'Y'
+    except OSError:
+        return False
+
+
+def passwall_status():
+    try:
+        with open('/sys/kernel/debug/hnat/passwall') as f:
+            policy = int(f.read().strip())
+        with open('/sys/kernel/debug/hnat/passwall_retired') as f:
+            retired = int(f.read().strip())
+        if 0 <= policy <= 0xffffffff and 0 <= retired < 2**32:
+            return dict(mode='hold' if policy == 0xffffffff else 'guard' if policy else 'off',
+                        retired=retired)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def eip_status():
+    base = '/sys/module/crypto_eip_inline'
+    info = dict(loaded=os.path.isdir(base), af_alg=os.path.isdir('/sys/module/algif_aead'))
+    if not info['loaded']:
+        return info
+    try:
+        with open('/sys/kernel/debug/mtk_crypto/xfrm_params') as f:
+            data = f.read(65537)
+        if len(data) <= 65536:
+            info.update(sa=data.count('State: configured'), stale=data.count('State: rekey-required'))
+    except (OSError, UnicodeError):
+        pass
+    try:
+        with open(base + '/parameters/gcm_stats') as f:
+            data = f.read(256)
+        if re.fullmatch(r'(off|testing|ready|failed|reset|quarantine)( [0-9]{1,19}){7}\n', data):
+            state, *values = data.split()
+            info.update(state=state, **dict(zip(('enc', 'dec', 'bytes', 'bad_tag', 'faults',
+                                                 'rejected', 'pending'), map(int, values))))
+    except (OSError, UnicodeError):
+        pass
+    return info
+
+
 def status():
     uio = set()
+    dma = False
     for path in glob.glob('/sys/class/uio/uio*/name'):
         try:
             with open(path) as f:
-                uio.add(f.readline().strip())
+                name = f.readline().strip()
+            if name in ('mt7988-dma-v1', 'r4-mt7988-dma-v1'):
+                dma = True
+            if name not in ('dpdk-lab0', 'dpdk-lab1'):
+                continue
+            directory = os.path.dirname(path)
+            with open(os.path.join(directory, 'version')) as version:
+                if version.read().strip() != '2':
+                    continue
+            # Check the actual node without opening it. Open claims a queue.
+            node = os.stat('/dev/' + os.path.basename(directory), follow_symlinks=False)
+            with open(os.path.join(directory, 'dev')) as numbers:
+                if (stat.S_ISCHR(node.st_mode) and
+                        numbers.read().strip() == f'{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}'):
+                    uio.add(name)
         except OSError:
             pass
     npu = 'absent'
@@ -367,11 +465,17 @@ def status():
     except (OSError, subprocess.SubprocessError, ValueError):
         devices = None
     blocks = conflicts()
-    if {'mt7988-dma-v1', 'r4-mt7988-dma-v1'} & uio:
+    reserved = dma_reserved()
+    if dma or reserved:
         blocks.append('DMA')
     mode, pid = service()
     record = current_sample(pid, devices or {}) if mode == 'monitor' else None
-    return dict(mode=mode, monitor=record,
+    active = pair_active()
+    if active and mode != 'isolated':
+        blocks.append('UIO')
+        mode = 'conflict'
+    return dict(mode=mode, monitor=record, pair_active=active, passwall=passwall_status(), eip=eip_status(),
+                dma_reserved=reserved, dma_registered=dma,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
                 sampled=int(time.monotonic() * 1000),
                 npu_milli=record['stats'].get('npu_milli') if record else None,
@@ -404,26 +508,38 @@ def call(action, data):
                 raise ValueError
             if not s['ports'] or not all(s['ports'].get(k, {}).get('ready') for k in LAB):
                 raise ValueError
-            addresses = json.loads(run(IP, '-n', 'dpdklab', '-j', 'addr', 'show'))
-            clean = {r['ifname'] for r in addresses if r.get('ifname') in LAB and
-                     isinstance(r.get('addr_info'), list) and not r['addr_info']}
-            if clean != set(LAB):
+            # Recheck just before handing off to procd. The kernel also
+            # verifies both devices under RTNL when it activates the pair.
+            fresh = ports(True)
+            if any(not fresh.get(k, {}).get('ready') or
+                   fresh[k]['index'] != s['ports'][k]['index'] for k in LAB):
                 raise ValueError
-            run(INIT, 'start', 'isolated')
+            # A launch can outlive the ubus request. Cancel it if the kernel
+            # and procd do not both confirm ownership, even on a read error.
+            try:
+                run(INIT, 'start', 'isolated')
+                for _ in range(20):
+                    time.sleep(0.1)
+                    if pair_active() and service()[0] == 'isolated':
+                        return {'ready': 'attached'}
+                raise ValueError
+            except (OSError, ValueError, subprocess.SubprocessError):
+                run(INIT, 'stop')
+                raise
         else:
             run(INIT, 'stop')
-        # A successful start request does not prove a runnable data path.
-        # Poll status/snapshot from the UI rather than waiting inside rpcd.
-        if action != 'stop':
-            return {'ready': 'pending' if action == 'monitor' else 'unverified'}
+        if action == 'monitor':
+            return {'ready': 'pending'}
         time.sleep(0.1)
         for _ in range(8):
-            if service()[0] == 'normal':
+            if service()[0] == 'normal' and not pair_active():
                 return {}
             time.sleep(0.15)
         raise ValueError
-    if action in ('add', 'del') and (running() or any(b != 'NPU' for b in conflicts())):
-        raise ValueError
+    if action in ('add', 'del'):
+        current = status()
+        if current['mode'] != 'normal' or any(b != 'NPU' for b in current['conflicts']):
+            raise ValueError
     mac = data['mac']
     if not isinstance(mac, str) or mac == '00:00:00:00:00:00' or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', mac):
         raise ValueError

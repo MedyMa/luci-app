@@ -4,6 +4,13 @@ USE_PROCD=1
 STOP=10
 boot() { :; }
 start_service() {
+	# Neither service may use the MACs reserved for the RAM-only DMA image.
+	[ ! -e /sys/firmware/devicetree/base/soc/ethernet@15100000/mediatek,exclusive-dpdk ] || return 1
+	for file in /sys/class/uio/uio*/name; do
+		[ -e "$file" ] || continue
+		IFS= read -r owner < "$file" || return 1
+		case "$owner" in mt7988-dma-v1|r4-mt7988-dma-v1) return 1 ;; esac
+	done
 	if [ "$1" = monitor ]; then
 		case "$2" in lan|wan|dpdkmirror0) ;; *) return 1 ;; esac
 		procd_open_instance monitor
@@ -14,7 +21,7 @@ start_service() {
 		return 0
 	fi
 	[ -d /sys/module ] && [ ! -e /dev/npu-dpdk ] || return 1
-	for name in mtkhnat mtk_hnat warp mtk_warp whnat mt_wifi mt_wifi7 npu mtk_npu; do
+	for name in mtkhnat mtk_hnat warp mtk_warp whnat mt_wifi mt_wifi7 mtk_hwifi mtk_wed en_npu npu mtk_npu; do
 		[ ! -d "/sys/module/$name" ] || return 1
 	done
 	[ "$1" = isolated ] && [ -e /var/run/netns/dpdklab ] || return 1

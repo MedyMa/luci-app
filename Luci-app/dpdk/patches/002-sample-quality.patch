@@ -1,0 +1,28 @@
+--- a/drivers/net/af_packet/rte_eth_af_packet.c
++++ b/drivers/net/af_packet/rte_eth_af_packet.c
+@@ -64,0 +65,2 @@
++	uint64_t drops;
++	uint64_t truncated;
+@@ -177,0 +180,4 @@
++
++		/* Count truncated copies separately. Never inflate mbuf length. */
++		if (ppd->tp_snaplen < ppd->tp_len)
++			pkt_q->truncated++;
+@@ -415,0 +422,14 @@
++		struct pkt_rx_queue *q = &internal->rx_queue[i];
++		struct tpacket_stats stats = {0};
++		socklen_t len = sizeof(stats);
++
++		/* PACKET_STATISTICS resets on read. Only the passive reader
++		 * queries this socket, once before closing the sample.
++		 */
++		if (getsockopt(q->sockfd, SOL_PACKET, PACKET_STATISTICS, &stats, &len))
++			return -errno;
++		if (len < sizeof(stats))
++			return -EIO;
++		q->drops += stats.tp_drops;
++		igb_stats->imissed += q->drops;
++		igb_stats->ierrors += q->truncated;
+@@ -448,0 +469,2 @@
++		internal->rx_queue[i].drops = 0;
++		internal->rx_queue[i].truncated = 0;

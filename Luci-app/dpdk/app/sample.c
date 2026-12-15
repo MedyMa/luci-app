@@ -10,6 +10,7 @@
 #include <rte_ethdev.h>
 #include <rte_cycles.h>
 #include "mirror.h"
+#include "flow.h"
 #include "lab.h"
 
 struct counters {
@@ -63,10 +64,13 @@ static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
 {
     unsigned n = b->count;
     if (!n) return;
+    struct counters expected = {0};
+    for (unsigned i = 0; i < n; i++) classify_cpu(&b->frame[i], &expected);
     if (*fd >= 0) {
         int rc = ioctl(*fd, DPDK_CLASSIFY_VERIFIED, b);
         if (!rc && b->count == n &&
-            (unsigned)b->ipv4 + b->ipv6 + b->arp <= n && b->tagged <= n) {
+            b->ipv4 == expected.ipv4 && b->ipv6 == expected.ipv6 &&
+            b->arp == expected.arp && b->tagged == expected.tagged) {
             s->ipv4 += b->ipv4;
             s->ipv6 += b->ipv6;
             s->arp += b->arp;
@@ -80,7 +84,10 @@ static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
             *fd = -1;
         }
     }
-    for (unsigned i = 0; i < n; i++) classify_cpu(&b->frame[i], s);
+    s->ipv4 += expected.ipv4;
+    s->ipv6 += expected.ipv6;
+    s->arp += expected.arp;
+    s->tagged += expected.tagged;
     b->count = 0;
 }
 
@@ -91,32 +98,48 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     struct counters s = {0};
     unsigned count = 0;
     unsigned long long bytes = 0;
+    flow_init();
     int fd = open_classifier();
+    int verified = fd >= 0;
     uint64_t start = rte_get_timer_cycles(), hz = rte_get_timer_hz();
     while (!*quit && count < 65536 && rte_get_timer_cycles() - start < 2*hz) {
         uint16_t n = rte_eth_rx_burst(port, 0, pkts, RTE_MIN(65536u-count, 32u));
         for (unsigned i = 0; i < n; i++) {
             unsigned len = rte_pktmbuf_pkt_len(pkts[i]);
             struct dpdk_header h = {0};
-            h.len = RTE_MIN((unsigned)sizeof(h.data), len);
-            const void *src = rte_pktmbuf_read(pkts[i], 0, h.len, h.data);
-            if (!src) h.len = 0;
-            else if (src != h.data) memcpy(h.data, src, h.len);
+            unsigned char scratch[160];
+            unsigned cap = RTE_MIN((unsigned)sizeof(scratch), len);
+            const unsigned char *src = rte_pktmbuf_read(pkts[i], 0, cap, scratch);
+            if (src) {
+                h.len = RTE_MIN((unsigned)sizeof(h.data), cap);
+                memcpy(h.data, src, h.len);
+                flow_packet(&fd, src, cap, len);
+            }
             rte_pktmbuf_free(pkts[i]);
             bytes += len;
             count++;
-            if (fd < 0) classify_cpu(&h, &s);
-            else {
-                batch.frame[batch.count++] = h;
-                if (batch.count == DPDK_BATCH) classify(&fd, &batch, &s);
-            }
+            batch.frame[batch.count++] = h;
+            if (batch.count == DPDK_BATCH) classify(&fd, &batch, &s);
         }
         if (!n) usleep(100);
     }
-    if (!*quit) classify(&fd, &batch, &s);
+    if (!*quit) {
+        classify(&fd, &batch, &s);
+        if (fd >= 0 && count) usleep(4500);
+        flow_flush(&fd);
+    }
+    const char *classifier = !verified ? "cpu" : fd < 0 ? "fallback" :
+                             s.tops ? "active" : "ready";
     if (fd >= 0) close(fd);
     if (*quit || if_nametoindex(iface) != index) return 1;
-    printf("{\"duration_ms\":%llu,\"limited\":%s,\"frames\":%u,\"bytes\":%llu,\"ipv4\":%u,"
+    struct rte_eth_stats quality = {0};
+    int measured = !rte_eth_stats_get(port, &quality);
+    printf("{\"classifier\":\"%s\",", classifier);
+    flow_report();
+    if (measured)
+        printf("\"socket_drops\":%llu,\"truncated\":%llu,",
+               (unsigned long long)quality.imissed, (unsigned long long)quality.ierrors);
+    printf("\"duration_ms\":%llu,\"limited\":%s,\"frames\":%u,\"bytes\":%llu,\"ipv4\":%u,"
            "\"ipv6\":%u,\"arp\":%u,\"tagged\":%u,\"npu_frames\":%u}\n",
            (unsigned long long)((rte_get_timer_cycles()-start)*1000/hz),
            count == 65536 ? "true" : "false", count, bytes, s.ipv4, s.ipv6, s.arp, s.tagged, s.tops);

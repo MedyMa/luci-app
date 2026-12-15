@@ -797,8 +797,20 @@ msgstr "采样帧数"
 msgid "Sampled bytes"
 msgstr "采样流量"
 
-msgid "Kernel-visible frames only. VLAN may overlap other counts. Excluded from WAN totals."
-msgstr "仅统计内核可见的帧。VLAN 可与其他分类重叠，采样结果不计入 WAN 总量。"
+msgid "NPU classified frames"
+msgstr "NPU 分类帧数"
+
+msgid "CPU classified frames"
+msgstr "CPU 分类帧数"
+
+msgid "Capture socket drops"
+msgstr "采样丢帧"
+
+msgid "Truncated copies"
+msgstr "截断帧数"
+
+msgid "Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals."
+msgstr "仅统计采样时内核可见的帧。丢帧和截断指采样副本，VLAN 可与其他分类重叠。采样结果不计入 WAN 和应用总量。"
 
 msgid "TOPS tunnel returns to CPU"
 msgstr "TOPS 隧道回送 CPU（帧 · 流量）"

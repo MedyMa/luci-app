@@ -1416,6 +1416,13 @@ return view.extend({
 				(s.limited ? ' · ' + _('Sample limit reached') : '');
 			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
 				['IPv4', s.ipv4], ['IPv6', s.ipv6], ['ARP', s.arp], ['VLAN', s.tagged]];
+			var hasNpu = Number.isSafeInteger(s.npu_frames) && s.npu_frames >= 0 && s.npu_frames <= s.frames;
+			var drops = Number.isSafeInteger(s.socket_drops) && s.socket_drops >= 0 && s.socket_drops <= 4294967295;
+			var truncated = Number.isSafeInteger(s.truncated) && s.truncated >= 0 && s.truncated <= s.frames;
+			metrics.push([_('NPU classified frames'), hasNpu ? s.npu_frames : '—'],
+				[_('CPU classified frames'), hasNpu ? s.frames - s.npu_frames : '—'],
+				[_('Capture socket drops'), drops ? s.socket_drops : '—'],
+				[_('Truncated copies'), truncated ? s.truncated : '—']);
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
@@ -1438,7 +1445,7 @@ return view.extend({
 							el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value
 						]);
 					})),
-					el('small', {}, [ _('Kernel-visible frames only. VLAN may overlap other counts. Excluded from WAN totals.') ])
+					el('small', {}, [ _('Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals.') ])
 				]);
 			}
 			if (fields.caption.textContent !== caption) fields.caption.textContent = caption;

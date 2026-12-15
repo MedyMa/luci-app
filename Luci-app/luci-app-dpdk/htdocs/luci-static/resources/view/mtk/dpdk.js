@@ -34,8 +34,9 @@ for (const method of ['status','monitor','start','stop','lookup','add','del'])
 
 const modes = {
 	normal: ['普通模式', '由系统处理网络流量，保留原有路由和硬件加速。'],
-	monitor: ['旁路监测模式', '只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。仅在固件支持时由 NPU 分类镜像帧头，其余由 CPU 处理。TOPS 回送单独统计。'],
-	isolated: ['独立网口模式', '仅在两个隔离网口之间做二层转发，绕过路由和防火墙。']
+	monitor: ['旁路监测模式', '只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0，开始采样后自动验证并分类帧头，失败时由 CPU 接替。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
+	isolated: ['独立网口模式', '两个无 IP 的独立网口做二层转发，绕过路由和防火墙。掉链或心跳超时自动释放，恢复后需重新启动。'],
+	full: ['完整接管模式', '自研 ePMD 直接使用双 SFP+ 的 DMA 队列。只能用独立 RAM 镜像从串口冷启动，普通固件无法在线切换。']
 };
 function help(title, description) {
 	const tip=E('span',{class:'dp-tip',role:'tooltip'},[text(description)]);
@@ -142,7 +143,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r14'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r18'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -173,6 +174,7 @@ return view.extend({
 		const modeHelp=help('模式说明','');
 		const select=E('select',{'aria-label':'模式',change:()=>{
 			dirty=select.value!==state.mode;
+			guide.hidden=true;
 			notice.textContent='';
 			renderMode();
 		}},Object.entries(modes).map(([value,[name]])=>E('option',{value},name)));
@@ -180,7 +182,31 @@ return view.extend({
 		const sampleTitle=label('—'), sampleTime=label('—');
 		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
 		const sampleValues=sampleLabels.map(()=>label('—'));
-		const sampleNote=label('','dp-sample-note');
+		const flowNote=label('—');
+		const flowDetails=E('details',{'class':'dp-flow'},[
+			E('summary',{},'五元组分类与耗时'),flowNote
+		]);
+		const sampleNote=div('dp-sample-note');
+		const warnings=label('');
+		sampleNote.append(flowDetails,warnings);
+		const guard=label('','dp-sample-note');
+		guard.hidden=true;
+		const eipTitle=E('summary'), eipText=div('');
+		const eip=E('details',{'class':'dp-eip'},[eipTitle,eipText]);
+		function showEip(info) {
+			const states={off:'已关闭',testing:'自检中',ready:'就绪',failed:'故障停用',
+				reset:'复位后停用',quarantine:'队列已隔离，需重启'};
+			const mode=!info?'—':!info.loaded?'驱动未加载':'AES-GCM · '+(states[info.state]||'—');
+			setText(eipTitle,'EIP-197 · '+mode);
+			const lines=['AF_ALG AEAD · '+(!info?'—':info.af_alg?'已加载':'未检测到')];
+			if (info?.loaded) {
+				lines.push(info.sa==null?'Inline · 已加载':'Inline · '+num(info.sa)+' 个已配置 SA · '+num(info.stale)+' 个待更新');
+				if (info.state) lines.push('Lookaside · 加密 '+num(info.enc)+' · 解密 '+num(info.dec)+' · '+bytes(info.bytes),
+					'待处理 '+num(info.pending)+' · 队列拒绝 '+num(info.rejected),
+					'认证失败 '+num(info.bad_tag)+' · 硬件或自检错误 '+num(info.faults));
+			}
+			setText(eipText,lines.join('\n'));
+		}
 		const stats=div('dp-sample',[
 			div('dp-sample-head',[sampleTitle,sampleTime]),
 			...sampleLabels.map((title,i)=>
@@ -191,8 +217,65 @@ return view.extend({
 		function setText(node,value) {
 			if (node.textContent!==value) node.textContent=value;
 		}
+		const checks=div('dp-checks');
+		const checkTitle=E('strong'), checkSummary=E('small');
+		const guide=div('dp-guide',[
+			E('strong',{},'双 SFP+ · 串口启动'),
+			E('ol',{},[
+				E('li',{},'先确认两端无二层环路，接好独立串口并确保正常启动介质可用。'),
+				E('li',{},'用匹配的 dpdk-dma.itb 从 RAM 启动。不要刷入闪存或使用系统升级。'),
+				E('li',{},'串口执行 status，再执行 test。确认自检通过后执行 start-sfp，看到 ACTIVE 才表示开始转发。'),
+				E('li',{},'执行 stop 或 return 重启回原系统。接管最长 15 分钟。')
+			])
+		]);
+		guide.id='dp-serial-guide';
+		guide.hidden=true;
+		const preflight=div('dp-preflight',[div('dp-check-title',[checkTitle,checkSummary]),checks,guide]);
+		preflight.hidden=true;
+		function showChecks(target) {
+			const full=target==='full', isolated=target==='isolated';
+			preflight.hidden=!full&&!isolated;
+			if (!full) guide.hidden=true;
+			if (preflight.hidden) return;
+			preflight.classList.toggle('dp-exclusive',full);
+			const s=state, known=s.ok===true;
+			const items=[];
+			function check(title,value,good) {
+				items.push([title,known?value:'—',known&&good]);
+			}
+			const blocks=Array.isArray(s.conflicts)?s.conflicts:null;
+			if (full) {
+				setText(checkTitle,'完整接管需独立启动');
+				setText(checkSummary,'接管后路由、Wi-Fi 和网页管理将中断。此处只检查当前环境。');
+				check('专用设备树',s.dma_reserved===true?'已预留':s.dma_reserved===false?'未预留':'未知',s.dma_reserved);
+				check('原生 DMA',s.dma_registered===true?'已注册':s.dma_registered===false?'未注册':'未知',s.dma_registered);
+			} else {
+				setText(checkTitle,'独立网口检查');
+				setText(checkSummary,'需独立管理通道。仅使用已隔离的两个 MT7988 网口，关闭 GRO 和 LRO。');
+				check('双口 UIO v2',s.uio?'已注册':'未就绪',s.uio);
+				check('隔离网络',s.isolated?'dpdklab':'未建立',s.isolated);
+				for (const k of names) {
+					const p=s.ports?.[k];
+					check(k,!p?'未检测到':!p.up?'链路断开':p.mtu!==1500?'需 MTU 1500':
+						p.unaddressed!==true?'存在 IP 或地址未核实':!p.ready?'检查桥接和接口类型':'链路正常',p?.ready&&p.unaddressed===true);
+				}
+			}
+			const other=blocks?.filter(b=>!full||b!=='DMA');
+			check('资源冲突',!other?'未知':other.length?other.join('、'):'未检测到',other?.length===0);
+			const signature=JSON.stringify(items);
+			if (checks.dataset.signature!==signature) {
+				checks.dataset.signature=signature;
+				checks.replaceChildren(...items.map(([k,v,ok])=>div('dp-check',[label(k),label(v,ok?'dp-ok':'')])));
+			}
+		}
 		const apply=E('button',{type:'button',class:'dp-primary',click:()=>{
-			if (!busy && !apply.disabled) commands[apply.dataset.key]();
+			if (busy || apply.disabled) return;
+			if (select.value==='full') {
+				guide.hidden=!guide.hidden;
+				renderMode();
+				return;
+			}
+			commands[apply.dataset.key]?.();
 		}});
 		headline.setAttribute('role','status');
 		const modeBar=div('dp-modebar',[
@@ -206,21 +289,35 @@ return view.extend({
 		function renderMode() {
 			const target=select.value;
 			const unknown=!state.ok || !['normal','isolated','monitor','conflict'].includes(state.mode);
-			const stop=!!allowed.stop;
-			const key=stop?'stop':target==='isolated'?'start':target==='monitor'?'monitor':'';
-			const reason=unknown?'无法读取服务状态，请刷新重试。':!writable?'只有管理权限可以切换模式。':
+			const full=target==='full';
+			const running=!!allowed.stop;
+			// Browsing a different mode must never stop the active service.
+			const stop=running && (target==='normal'||target===state.mode);
+			const key=full?'':stop?'stop':target==='isolated'?'start':target==='monitor'?'monitor':'';
+			const reason=full?'':unknown?'无法读取服务状态，请刷新重试。':!writable?'只有管理权限可以切换模式。':
+				running&&!stop?'切换前，请先选择普通模式并停止当前服务。':
 				stop||!key?'':!state.engine?'转发程序不可用。':
 				key==='monitor'&&!allowed.monitor?'请选择已连接的以太网接口，并检查 DMA 所有权。':
-				key==='start'&&!allowed.start?'独占检查未通过，请核对隔离接口、MTU 和硬件加速状态。':'';
+				key==='start'&&state.conflicts?.length?'资源冲突，当前启用了 '+state.conflicts.join('、')+'。':
+				key==='start'&&!state.uio?'需要匹配的双口 UIO 驱动。':
+				key==='start'&&!allowed.start?'请核对隔离接口、链路和 MTU 1500。':'';
 			modeHelp.set((modes[target]?.[1]||'')+(reason?' '+reason:''));
-			select.disabled=busy||!writable||unknown||stop;
+			showChecks(target);
+			select.disabled=busy;
 			source.disabled=busy||!state.ports||!source.options.length||state.mode==='monitor'||unknown;
 			apply.dataset.key=key;
 			apply.className=stop?'dp-danger':'dp-primary';
-			apply.disabled=busy||!!reason||!allowed[key];
-			apply.textContent=busy?'处理中':unknown?'状态未知':!writable?'只读':
-				stop?'恢复普通模式':target==='normal'?'已应用':reason?'未就绪':
-				key==='monitor'?'启动监测':'启动转发';
+			apply.disabled=busy||(!full&&(!!reason||!allowed[key]));
+			if (full) {
+				apply.setAttribute('aria-expanded',String(!guide.hidden));
+				apply.setAttribute('aria-controls',guide.id);
+			} else {
+				apply.removeAttribute('aria-expanded');
+				apply.removeAttribute('aria-controls');
+			}
+			setText(apply,busy?'处理中':full?(guide.hidden?'启动指引':'收起指引'):unknown?'状态未知':!writable?'只读':
+				stop?'恢复普通模式':running?'请先停止':target==='normal'?'已应用':reason?'未就绪':
+				key==='monitor'?'启动监测':'启动转发');
 		}
 		function draw() {
 			const end = state.sampled;
@@ -265,16 +362,16 @@ return view.extend({
 			const ports=names.map(name=>all[name]);
 			const online=c.running, filter=['available','full'].includes(c.npu);
 			const blocks=Array.isArray(c.conflicts)?c.conflicts:['未核验'];
-			const active=c.mode==='isolated'&&!blocks.length&&online&&ports.every(p=>p?.ready)&&c.uio;
+			const pairReady=ports.every(p=>p?.ready&&p.unaddressed===true);
+			const active=c.mode==='isolated'&&!c.hnat&&!blocks.length&&online&&c.pair_active===true&&pairReady&&c.uio;
 			const monitoring=c.mode==='monitor';
 			const known=['normal','monitor','isolated'].includes(c.mode);
 			const warning=c.mode==='conflict'||(online&&!active);
-			const current=!c.ok?'连接中断':c.mode==='conflict'?'服务冲突':known?modes[c.mode][0]:'状态未知';
-			const isolated=select.querySelector('[value="isolated"]');
-			isolated.disabled=isolated.hidden=!(online||(c.uio&&c.isolated&&ports.every(Boolean)));
-			if (isolated.hidden && select.value==='isolated') dirty=false;
-			const keys=['lan','wan','dpdkmirror0'].filter(k=>all[k]);
-			if (online) keys.push(...names.filter(k=>all[k]));
+			const current=!c.ok?'连接中断':c.mode==='conflict'?'服务冲突':online&&!active?'独立网口未就绪':known?modes[c.mode][0]:'状态未知';
+			if (!active && notice.dataset.pending==='pair') {
+				notice.textContent=''; delete notice.dataset.pending;
+			}
+			const keys=(online?names:['lan','wan','dpdkmirror0']).filter(k=>all[k]);
 			const last=source.value;
 			const selected=monitoring?c.monitor?.source:last;
 			const signature=JSON.stringify(keys.map(k=>[k,all[k].name]));
@@ -296,7 +393,8 @@ return view.extend({
 			}
 			if (headline.textContent!==current) headline.textContent=current;
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
-			badge.textContent=!known?'':online?(active?'转发进程运行中':'转发异常'):monitoring?(c.monitor?'采样中':'等待中'):'';
+			badge.textContent=!known?'':online?(active?'双口已接入':'检查链路后重启转发'):monitoring?(c.monitor?'采样中':'等待中'):'';
+			if (c.mode==='conflict' && !dirty) select.value='normal';
 			if (known && (!dirty || select.value===c.mode)) {
 				if (select.value!==c.mode) select.value=c.mode;
 				dirty=false;
@@ -312,12 +410,28 @@ return view.extend({
 					classified?n:null,classified?m.frames-n:null];
 				values.forEach((v,i)=>setText(sampleValues[i],i===1?v:valid(v)?num(v)+(i>=6?' 帧':''):'—'));
 				const delta=m?.tops_returns, notes=[];
+				const flow=m?.flow, detail=[];
+				if (flow?.invalid) notes.push('五元组规则无效');
+				if (flow?.enabled && valid(flow.packets) && valid(flow.verified) && valid(flow.hits)) {
+					detail.push('五元组 '+num(flow.packets)+' 帧 · 缓存命中 '+num(flow.hits)+' · CX0 校验 '+num(flow.verified));
+					if (flow.errors) notes.push('五元组校验异常，已转 CPU');
+					if (flow.throttled) detail.push('限流回退 '+num(flow.throttled)+' 帧');
+					if (Array.isArray(flow.matches))
+						detail.push('规则命中 '+flow.matches.map((n,i)=>(i+1)+' / '+num(n)).join('、'));
+					if (valid(flow.batches) && flow.batches>0 && valid(flow.cpu_ns) && valid(flow.ioctl_ns)) {
+						const us=n=>(n/flow.batches/1000).toFixed(2)+' μs';
+						detail.push('每批 CPU 匹配 '+us(flow.cpu_ns)+' · CX0 往返 '+us(flow.ioctl_ns));
+					}
+				}
+				setText(flowNote,detail.join(' · ') || (m?'未启用':'等待采样'));
+				if (m?.socket_drops>0) notes.push('采样丢帧 '+num(m.socket_drops));
+				if (m?.truncated>0) notes.push('截断 '+num(m.truncated)+' 帧');
 				if (m?.limited) notes.push('已达上限');
 				if (m?.reduced) notes.push('NPU 高负载，降低采样频率');
 				if (valid(delta?.frames) && valid(delta?.bytes))
 					notes.push('同期 TOPS 隧道回送 '+num(delta.frames)+' 帧 · '+bytes(delta.bytes));
-				setText(sampleNote,notes.join(' · '));
-				sampleNote.hidden=!notes.length;
+				setText(warnings,notes.join(' · '));
+				warnings.hidden=!notes.length;
 			}
 			updated.textContent=c.ok?'更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}):'刷新失败';
 			for (let i=0;i<2;i++) totals[i].textContent=rate(history[history.length-1]?.v[i]);
@@ -325,7 +439,18 @@ return view.extend({
 			statusText.textContent=desc(p);
 			route.replaceChildren(...[['接收',p?.rx],['发送',p?.tx]].map(([k,v],i)=>
 				div('dp-c'+i,[label(k),E('strong',{},bytes(v))])));
-			scope.replaceChildren(...[['UIO',!c.ok?'—':c.uio?'已注册':'未就绪'],['HNAT',!c.ok?'—':c.hnat?'已加载':'未加载'],
+			showEip(c.ok?c.eip:null);
+			const policy=c.ok?c.passwall:undefined;
+			if (c.ok) guard.hidden=!['guard','hold'].includes(policy?.mode);
+			if (c.ok && !guard.hidden) setText(guard,policy.mode==='hold'?'PassWall · 暂停新流加速':
+				'PassWall · 分流保护已启用 · 上次失效 '+num(policy.retired)+' 条硬件流');
+			const sample=monitoring&&p?c.monitor?.stats:null;
+			const cx0=!sample?'等待采样':sample.classifier==='fallback'?'已转 CPU':
+				sample.npu_frames>0?'分类中':sample.classifier==='ready'?'已就绪':
+				sample.classifier==='cpu'?'CPU 分类':'—';
+			const uio=!c.ok?'—':active?'已接入':c.uio?'已注册':
+				online?'未就绪':'未启用';
+			scope.replaceChildren(...[monitoring?['CX0',cx0]:['UIO',uio],['HNAT',!c.ok?'—':c.hnat?'已加载':'未加载'],
 				['NPU 使用率',npuPercent(c.npu_milli)]].map(([k,v])=>div('',[label(k),E('b',{},v)])));
 			// Keep existing rows on transient read failures, but clear stale metrics.
 			const devices=Object.values(all);
@@ -348,7 +473,7 @@ return view.extend({
 			filterPanel.hidden=!filter;
 			npu.textContent=c.npu==='full'?'表已满':'有空位';
 			allowed={monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
-				start:c.mode==='normal'&&!blocks.length&&c.engine&&c.isolated&&c.uio&&ports.every(p=>p?.ready),
+				start:c.mode==='normal'&&!c.hnat&&!blocks.length&&c.engine&&c.isolated&&c.uio&&pairReady,
 				stop:['monitor','isolated','conflict'].includes(c.mode),lookup:filter,add:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU'),
 				del:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU')};
 			for (const [k,b] of Object.entries(buttons))
@@ -398,9 +523,10 @@ return view.extend({
 					default:
 						dirty=false;
 						if (r.ready==='pending') target.dataset.pending='sample';
+						else if (r.ready==='attached') target.dataset.pending='pair';
 						else delete target.dataset.pending;
 						target.textContent=r.ready==='pending'?'尚未收到有效采样，请查看当前状态或系统日志。':
-							r.ready==='unverified'?'转发进程已启动，尚未验证双口实际收发。':'';
+							r.ready==='attached'?'内核已接入双口，实际收发请查看接口计数。':'';
 					}
 				} catch(e) {
 					target.textContent=e.message==='busy'?'已有操作正在执行，请稍后再试。':e.message==='timeout'?'请求超时，请刷新核对状态。':
@@ -410,7 +536,7 @@ return view.extend({
 			if (!title) { commands[key]=perform;return; }
 			return buttons[key]=E('button',{type:'button',class:cls,click:perform},glyph?[icon(glyph),text(title)]:[text(title)]);
 		}
-		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope]);
+		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope,guard,eip]);
 		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},['接口速率 · Mbps',help('统计范围','根据所选接口的接收和发送字节增量计算，不叠加 LAN 和 WAN。').host]),period]),legend,chart]);
 		const filter=div('dp-filter',[
 			div('dp-head',[E('h3',{},[icon('filter'),text('NPU MAC 过滤'),help('规则说明','逻辑位与机身端口编号可能不同。规则在停止转发后保留，回读结果来自驱动表。').host]),npu]),
@@ -419,12 +545,12 @@ return view.extend({
 					action('del','删除',saved,null,'dp-danger','确认删除该 MAC 的端口位？')])]),
 			saved
 		]);
-		action('start',null,notice,null,'','转发将绕过路由和防火墙，确认两个接口已隔离且无二层环路？');
+		action('start',null,notice,null,'','转发将绕过路由和防火墙，确认有独立管理通道、两个接口均已隔离且无二层环路？');
 		action('monitor',null,notice);
-		action('stop',null,notice,null,'','确认停止当前 DPDK 服务，恢复普通模式？');
+		action('stop',null,notice,null,'','确认停止当前 DPDK 服务？已隔离的网口不会自动移回 LAN 或 WAN。');
 		const table=div('dp-table',[div('dp-row dp-thead',['接口','链路状态','MTU','接收总量','发送总量'].map(t=>label(t))),rows]);
 		const filterPanel=div('dp-card dp-block',[filter]);
-		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,notice,stats]),div('dp-grid',[topology,traffic]),
+		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,preflight,notice,stats]),div('dp-grid',[topology,traffic]),
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
 		restoreOnReload(page);
