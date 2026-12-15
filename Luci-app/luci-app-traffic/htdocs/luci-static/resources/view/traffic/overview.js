@@ -2757,7 +2757,7 @@ function injectCss() {
 		'.tf-page .tf-mirror-head .tf-tops-subtitle{margin-left:auto;overflow-wrap:anywhere;}',
 		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-dim);font:500 1rem/1 sans-serif;',
 		'background:transparent;border:0;box-shadow:none;padding:0;width:1.7rem;height:1.7rem;min-height:0;margin:0;border-radius:50%;}',
-		'.tf-page .tf-mirror-help:is(:hover,:focus-visible){color:var(--tf-accent);background:var(--tf-chip);}',
+		'.tf-page .tf-mirror-help:hover,.tf-page .tf-mirror-help:focus-visible{color:var(--tf-accent);background:var(--tf-chip);}',
 		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
 		'.tf-page .tf-mirror-tip{margin:0 0 .75rem;background:var(--tf-chip);color:var(--tf-fg);font-size:.82rem;line-height:1.6;padding:.6rem .8rem;',
 		'border:1px solid var(--tf-card-brd);border-radius:.7rem;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);}',
