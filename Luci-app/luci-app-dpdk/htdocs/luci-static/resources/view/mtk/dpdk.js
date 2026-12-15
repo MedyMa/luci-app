@@ -143,7 +143,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r18'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r20'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
