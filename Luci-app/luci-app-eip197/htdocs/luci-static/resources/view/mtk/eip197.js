@@ -40,33 +40,46 @@ return view.extend({
 		]);
 		const apply = E('button',{type:'button',disabled:true},'应用模式');
 		const note = E('p',{'role':'status'});
-		const metrics = (name,pairs)=>div('ei-card',[
+		const metrics = (name,pairs)=>div('ei-diagnostic',[
 			E('h3',{},name), ...pairs.map(([title,key])=>div('ei-row',[E('span',{},title),field(key)]))
 		]);
 		let txSelected=false;
 		const txMode=E('select',{'aria-label':'Trojan 发送策略'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
 		const graph = div('ei-graph');
+		const info = (label, text)=>E('details',{'class':'ei-info'},[
+			E('summary',{'aria-label':label},'ⓘ'), E('p',{},text)
+		]);
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r3'}),
-			div('ei-card ei-top',[
-				div('ei-row',[div('ei-id',[div('ei-chip','AES'),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988  ·  AES-GCM')])]),field('actual','span')]),
-				div('ei-controls',[mode,apply]),note,
-				E('small',{},'控制受管 AES-GCM 和专用 TLS 发送接口。按需加载，本次开机有效。通用加密、纯硬件接口和 IPsec 策略保持原状。')
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r4'}),
+			div('ei-overview',[
+				div('ei-id',[div('ei-chip','AES'),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
+				div('ei-head-state',[field('actual','span'),info('关于 EIP-197','只控制受管 AES-GCM 和专用 TLS 发送接口。按需加载，仅本次开机有效，不改变通用加密、纯硬件接口或 IPsec 策略。')])
 			]),
-			div('ei-card ei-speed',[div('ei-row',[E('h3',{},'硬件吞吐'),E('small',{},'近 1 分钟')]),
+			div('ei-card ei-speed',[
+				div('ei-row ei-card-head',[E('h3',{},'硬件吞吐'),E('small',{},'最近 1 分钟')]),
 				div('ei-rates',[div('',[E('span',{},'加密'),field('encrypt')]),div('',[E('span',{},'解密'),field('decrypt')])]),
-				graph,div('ei-row',[E('small',{},'60 秒前'),field('peak','small'),E('small',{},'现在')])]),
-			div('ei-card ei-tx',[
-				div('ei-row',[E('h3',{},'Trojan · 新连接策略'),field('policy','span')]),
-				div('ei-controls',[txMode,txApply]),
-				E('small',{},'仅配套 sing-box 1.14.9 新连接生效，重启恢复 Go。RX 保留用户态。不会重启或修改 PassWall。'),
-				E('p',{},field('hint','small')),
-				div('ei-row',[E('span',{},'系统 kTLS 会话累计 · TX / RX'),field('sessions')])
+				graph,div('ei-row ei-axis',[E('small',{},'60 秒前'),field('peak','small'),E('small',{},'现在')])
 			]),
-			metrics('TLS 1.3 · 专用 TX',[['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
-			metrics('硬件请求 · Lookaside',[['有效载荷 · 字节','bytes'],['加密成功','enc'],['解密成功','dec'],['处理中 / 排队','pending'],['队列拒绝','rejected'],['认证失败','bad'],['引擎故障','faults']]),
-			metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
+			div('ei-card ei-settings',[
+				div('ei-setting ei-top',[
+					div('ei-row ei-card-head',[E('h3',{},'加速模式')]),
+					div('ei-controls',[mode,apply]),note
+				]),
+				div('ei-setting ei-tx',[
+					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
+						div('ei-head-state',[field('policy','span'),info('关于 Trojan 发送策略','仅配套 sing-box 1.14.9 的新连接生效，重启恢复 Go。仅支持标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送；接收仍在用户态，不会重启或修改 PassWall。')])]),
+					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
+				])
+			]),
+			E('details',{'class':'ei-card ei-details'},[
+				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
+				div('ei-diagnostics',[
+					metrics('TLS 1.3 · 专用 TX',[['系统 kTLS 会话累计 · TX / RX','sessions'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
+					metrics('硬件请求 · Lookaside',[['有效载荷 · 字节','bytes'],['加密成功','enc'],['解密成功','dec'],['处理中 / 排队','pending'],['队列拒绝','rejected'],['认证失败','bad'],['引擎故障','faults']]),
+					metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
+				])
+			])
 		]);
 		function draw(s) {
 			const dt=s.sampled-last?.sampled;
@@ -83,7 +96,8 @@ return view.extend({
 			const peak=Math.max(0,...lines.flat().map(p=>p[1]));
 			cells.peak.textContent=valid?'峰值 '+rate(peak):'—';
 			if (!valid) {
-				graph.textContent=s.tx!=null?'等待下一次采样':'暂无硬件计数';
+				graph.textContent=s.tx!=null?'等待采样':'暂无硬件数据';
+				graph.classList.add('ei-empty');
 				return;
 			}
 			const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
@@ -96,6 +110,7 @@ return view.extend({
 				path.setAttribute('class',i?'ei-dec':'ei-enc');
 				svg.append(path);
 			});
+			graph.classList.remove('ei-empty');
 			graph.replaceChildren(svg);
 		}
 		function controls() {
@@ -103,8 +118,8 @@ return view.extend({
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
 			const why=kernel && current?.tx_sw==null?'未检测到 kTLS，请检查 kmod-tls。':
 				txMode.value==='eip' && !hw?
-				'需要先手动确认加载配套驱动，启用硬件优先并通过自检。':'仅标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 可切换至内核。';
-			cells.hint.textContent=why;
+				'先启用硬件优先并通过自检。':'';
+			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
 			txApply.disabled=txMode.disabled || txMode.value===current?.tx_mode ||
 				(kernel && current?.tx_sw==null) || (txMode.value==='eip' && !hw);
