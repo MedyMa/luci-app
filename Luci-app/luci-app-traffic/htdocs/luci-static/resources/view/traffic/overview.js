@@ -1229,6 +1229,7 @@ return view.extend({
 		this.topsCardEl = el('div', { 'class': 'tf-card tf-tops-card',
 			'role': 'region', 'aria-label': _('NPU / TOPS') });
 		this.topsCardEl.style.display = 'none';
+		if (this.mirrorFields) this.mirrorFields.closeHint();
 		this.mirrorCard = el('div', { 'class': 'tf-card tf-tops-card' });
 		this.mirrorCard.style.display = 'none';
 		/* One day by default: it is the window that answers "what has been
@@ -1397,6 +1398,7 @@ return view.extend({
 			if (this.mirrorCard !== card) return;
 			clearTimeout(this.mirrorExpiry);
 			clearTimeout(this.mirrorRemoval);
+			if (this.mirrorFields) this.mirrorFields.closeHint();
 			card.style.display = 'none';
 		}, this);
 		return callDpdkSnapshot().then(L.bind(function(r) {
@@ -1459,27 +1461,46 @@ return view.extend({
 			if (!fields || fields.card !== card) {
 				fields = this.mirrorFields = { card: card, values: [],
 					caption: el('span', { 'class': 'tf-tops-subtitle' }) };
-				var hint = el('div', { 'class': 'tf-mirror-tip' }, [ _('Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals.') ]);
-				var help = el('button', { 'class': 'tf-mirror-help', type: 'button',
+				var hint = el('span', { 'class': 'tf-mirror-tip', id: 'tf-mirror-tip', role: 'tooltip' },
+					[ _('Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals.') ]);
+				var help = el('button', { 'class': 'tf-mirror-help', type: 'button', 'aria-describedby': 'tf-mirror-tip',
 					'aria-label': _('DPDK passive sample'), 'aria-expanded': 'false' }, [ 'ⓘ' ]);
+				var anchor = el('span', { 'class': 'tf-mirror-anchor' }, [ help, hint ]);
 				var pinned = false;
+				// Both offsets are relative to the header, not the page or a scrolling LuCI panel.
+				function placeHint() {
+					var rect = help.getBoundingClientRect(), above = rect.top - 8, below = window.innerHeight - rect.bottom - 8;
+					hint.style.maxHeight = Math.max(0, above, below) + 'px';
+					var left = help.offsetLeft + (help.offsetWidth - hint.offsetWidth) / 2;
+					hint.style.left = Math.max(0, Math.min(left, anchor.parentNode.clientWidth - hint.offsetWidth)) + 'px';
+					hint.style.top = help.offsetTop + (hint.offsetHeight > below && above > below ? -hint.offsetHeight : help.offsetHeight) + 'px';
+				}
+				function dismiss(e) {
+					if (e.key === 'Escape' || (e.type === 'pointerdown' && !anchor.contains(e.target))) closeHint();
+				}
 				function showHint(on) {
 					hint.hidden = !on;
 					help.setAttribute('aria-expanded', String(on));
+					var listen = on ? 'addEventListener' : 'removeEventListener';
+					document[listen]('keydown', dismiss);
+					document[listen]('pointerdown', dismiss, true);
+					window[listen]('resize', placeHint);
+					window[listen]('scroll', placeHint, true);
+					if (on) placeHint();
 				}
 				function closeHint() { pinned = false; showHint(false); }
-				closeHint();
-				help.addEventListener('pointerenter', function(e) { if (e.pointerType === 'mouse') showHint(true); });
-				help.addEventListener('pointerleave', function() { if (!pinned) showHint(false); });
+				fields.closeHint = closeHint;
+				hint.hidden = true;
+				anchor.addEventListener('pointerenter', function(e) { if (e.pointerType === 'mouse') showHint(true); });
+				anchor.addEventListener('pointerleave', function() { if (!pinned) showHint(false); });
+				help.addEventListener('focus', function() { showHint(true); });
 				help.addEventListener('click', function() { help.focus({ preventScroll: true }); pinned = !pinned; showHint(pinned); });
-				help.addEventListener('keydown', function(e) { if (e.key === 'Escape') closeHint(); });
 				help.addEventListener('blur', closeHint);
 				dom.content(card, [
 					el('div', { 'class': 'tf-tops-head tf-mirror-head' }, [
 						el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
-						help, fields.caption
+						anchor, fields.caption
 					]),
-					hint,
 					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(function(pair) {
 						var value = el('b', { 'class': 'tf-tops-value' });
 						fields.values.push(value);
@@ -2755,12 +2776,15 @@ function injectCss() {
 		'.tf-page .tf-tops-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:.9rem;}',
 		'.tf-page .tf-mirror-head{position:relative;gap:.35rem;flex-wrap:wrap;justify-content:flex-start;}',
 		'.tf-page .tf-mirror-head .tf-tops-subtitle{margin-left:auto;overflow-wrap:anywhere;}',
-		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-dim);font:500 1rem/1 sans-serif;',
+		'.tf-page .tf-mirror-anchor{display:inline-flex;}',
+		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-fg);font:500 1rem/1 sans-serif;',
 		'background:transparent;border:0;box-shadow:none;padding:0;width:1.7rem;height:1.7rem;min-height:0;margin:0;border-radius:50%;}',
-		'.tf-page .tf-mirror-help:hover,.tf-page .tf-mirror-help:focus-visible{color:var(--tf-accent);background:var(--tf-chip);}',
+		'.tf-page button.tf-mirror-help:hover,.tf-page button.tf-mirror-help[aria-expanded="true"]{color:var(--tf-down);background:var(--tf-chip);}',
+		'.tf-page button.tf-mirror-help:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
 		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
-		'.tf-page .tf-mirror-tip{margin:0 0 .75rem;background:var(--tf-chip);color:var(--tf-fg);font-size:.82rem;line-height:1.6;padding:.6rem .8rem;',
-		'border:1px solid var(--tf-card-brd);border-radius:.7rem;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);}',
+		'.tf-page .tf-mirror-tip{position:absolute;z-index:30;width:23rem;max-width:100%;overflow:auto;overflow-wrap:anywhere;white-space:normal;',
+		'background:var(--tf-menu);color:var(--tf-fg);font-size:.82rem;line-height:1.6;padding:.6rem .8rem;',
+		'border:1px solid var(--tf-line);border-radius:.7rem;box-shadow:var(--tf-shadow);}',
 		'.tf-page .tf-tops-title{font-size:1.05rem;font-weight:650;line-height:1.5;}',
 		'.tf-page .tf-tops-subtitle,.tf-page .tf-tops-note{font-size:.78rem;color:var(--tf-dim);}',
 		'.tf-page .tf-tops-badge{display:inline-block;border-radius:999px;background:var(--tf-chip);',
