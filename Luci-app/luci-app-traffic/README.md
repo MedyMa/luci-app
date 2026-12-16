@@ -5,6 +5,10 @@ UniFi gateway: an application name, an icon, and how many bytes went down and
 up — measured **on the router**, so it still works for traffic that a proxy
 hides from an upstream gateway.
 
+At viewport widths up to 52rem, the NPU / TOPS and DPDK sampling cards
+start collapsed. Larger screens start with both open. Live updates preserve
+each card’s state until the page is reloaded.
+
 ## Why this exists
 
 An upstream device that classifies traffic by DPI (UniFi's application

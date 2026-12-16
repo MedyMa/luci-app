@@ -643,6 +643,14 @@ function makeDonut(items, total) {
 	return svg;
 }
 
+// Apply the responsive default once. Polls update the contents, never the user's choice.
+function hardwareCard() {
+	var card = el('details', { 'class': 'tf-card tf-tops-card' });
+	card.open = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 52rem)').matches);
+	card.style.display = 'none';
+	return card;
+}
+
 function el(tag, attrs, children) { return E(tag, attrs || {}, children || []); }
 
 /* Optional metadata only. Keep malformed or incomplete observations distinct
@@ -1284,14 +1292,12 @@ return view.extend({
 		 * comment on.  Hidden until there is something to say. */
 		this.diagCardEl = el('div', { 'class': 'tf-card tf-diag-card' }, [ this.diagEl ]);
 		this.diagCardEl.style.display = 'none';
-		this.topsCardEl = el('div', { 'class': 'tf-card tf-tops-card',
-			'role': 'region', 'aria-label': _('NPU / TOPS') });
-		this.topsCardEl.style.display = 'none';
+		this.topsCardEl = hardwareCard();
+		this.topsHeader = null;
 		// The 2s mirror poll owns this value; keep the node across 5s TOPS redraws.
 		this.topsReturnsEl = el('span', {}, [ '—' ]);
 		if (this.mirrorFields) this.mirrorFields.closeHint();
-		this.mirrorCard = el('div', { 'class': 'tf-card tf-tops-card' });
-		this.mirrorCard.style.display = 'none';
+		this.mirrorCard = hardwareCard();
 		/* One day by default: it is the window that answers "what has been
 		 * happening", where the hour view is mostly the last few minutes. */
 		/* the chart tier is derived from the range, never chosen separately */
@@ -1601,7 +1607,13 @@ return view.extend({
 				anchor.addEventListener('pointerenter', function(e) { if (e.pointerType === 'mouse') showHint(true); });
 				anchor.addEventListener('pointerleave', function() { if (!pinned) showHint(false); });
 				help.addEventListener('focus', function() { showHint(true); });
-				help.addEventListener('click', function() { help.focus({ preventScroll: true }); pinned = !pinned; showHint(pinned); });
+				help.addEventListener('click', function(e) {
+					e.preventDefault();
+					help.focus({ preventScroll: true });
+					pinned = !pinned;
+					showHint(pinned);
+				});
+				hint.addEventListener('click', function(e) { e.preventDefault(); });
 				help.addEventListener('blur', closeHint);
 				function metric(pair) {
 					var value = el('b', { 'class': 'tf-tops-value' });
@@ -1627,8 +1639,8 @@ return view.extend({
 					}))
 				]);
 				dom.content(card, [
-					el('div', { 'class': 'tf-tops-head tf-mirror-head' }, [
-						el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
+					el('summary', { 'class': 'tf-tops-head tf-mirror-head' }, [
+						el('span', { 'class': 'tf-tops-title' }, [ _('DPDK passive sample') ]),
 						anchor, fields.caption, hint
 					]),
 					el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(0, wifiStart).map(metric)),
@@ -1691,21 +1703,30 @@ return view.extend({
 		};
 		var firmware = !m.present ? _('Not loaded') : !m.readable ? _('Status unavailable') :
 			m.ready ? _('Ready') : _('Not ready');
-		var header = el('div', { 'class': 'tf-tops-head' }, [
-			el('div', {}, [
-				el('div', { 'class': 'tf-tops-title', 'role': 'heading', 'aria-level': '3' }, [ _('NPU / TOPS') ]),
-				el('span', { 'class': 'tf-tops-subtitle' }, [ _('Tunnel acceleration') ])
-			]),
-			el('span', { 'class': 'tf-tops-badge ' + (stale ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : '') },
-				[ stale ? _('Snapshot out of date') : firmware ])
-		]);
+		// Keep the focused summary in the DOM during the five-second refresh.
+		if (!this.topsHeader) {
+			this.topsHeader = { badge: el('span'), body: el('div') };
+			dom.content(this.topsCardEl, [
+				el('summary', { 'class': 'tf-tops-head' }, [
+					el('span', {}, [
+						el('span', { 'class': 'tf-tops-title' }, [ _('NPU / TOPS') ]),
+						el('span', { 'class': 'tf-tops-subtitle' }, [ _('Tunnel acceleration') ])
+					]),
+					this.topsHeader.badge
+				]),
+				this.topsHeader.body
+			]);
+		}
+		var badge = this.topsHeader.badge;
+		badge.setAttribute('class', 'tf-tops-badge ' + (stale ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : ''));
+		dom.content(badge, [ stale ? _('Snapshot out of date') : firmware ]);
 		var versions = [], role = '';
 		m.firmwareInfo.split(/\r?\n/).forEach(function(line) {
 			if (/^npu-(mgmt|offload) FW information:$/.test(line)) role = line.indexOf('mgmt') >= 0 ? 'MGMT' : 'Offload';
 			var v = /^version:\s*([0-9]+(?:\.[0-9]+){1,3})\s*$/.exec(line);
 			if (role && v && v[1].length <= 32) { versions.push(role + ' ' + v[1]); role = ''; }
 		});
-		var content = [ header, el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
+		var content = [ el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
 			metric(_('Firmware'), firmware, versions.length ? versions.join(' · ') : m.platform),
 			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : npuPercent(Math.round(m.utilization * 1000)),
 				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + npuPercent(Math.round(c.percent * 1000)); }).join(' · ') :
@@ -1760,7 +1781,7 @@ return view.extend({
 			]));
 		}
 
-		dom.content(this.topsCardEl, content);
+		dom.content(this.topsHeader.body, content);
 		this.topsCardEl.style.display = '';
 	},
 
@@ -2913,8 +2934,18 @@ function injectCss() {
 		/* TOPS belongs to the same card surface; avoid theme h3/table headers
 		 * which otherwise turn the compact status pane into a second banner. */
 		'.tf-page .tf-tops-card{order:4;flex:0 0 100%;max-width:100%;}',
-		'.tf-page .tf-tops-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:.9rem;}',
-		'.tf-page .tf-mirror-head{position:relative;gap:.35rem;flex-wrap:wrap;justify-content:flex-start;}',
+		'.tf-page .tf-tops-head{display:flex;gap:.4rem;align-items:center;min-height:2.75rem;list-style:none;cursor:pointer;}',
+		'.tf-page .tf-tops-head::-webkit-details-marker{display:none;}',
+		'.tf-page .tf-tops-head:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
+		'.tf-page .tf-tops-head::before{content:"";flex:none;width:.45rem;height:.45rem;border:solid currentColor;',
+		'border-width:0 2px 2px 0;transform:rotate(-45deg);margin-right:.25rem;}',
+		'.tf-page .tf-tops-card[open]>.tf-tops-head{margin-bottom:.9rem;}',
+		'.tf-page .tf-tops-card[open]>.tf-tops-head::before{transform:rotate(45deg);}',
+		'.tf-page .tf-tops-head>.tf-tops-badge{margin-left:auto;}',
+		'.tf-page .tf-tops-head .tf-tops-title{display:block;}',
+		'@media(max-width:52rem){.tf-page .tf-tops-card:not([open]){padding-block:.35rem;}',
+		'.tf-page .tf-tops-card:not([open]) .tf-tops-head>span>.tf-tops-subtitle{display:none;}}',
+		'.tf-page .tf-mirror-head{position:relative;flex-wrap:wrap;}',
 		'.tf-page .tf-mirror-head .tf-tops-subtitle{margin-left:auto;overflow-wrap:anywhere;}',
 		'.tf-page .tf-mirror-anchor{display:inline-flex;}',
 		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-fg);font:500 1rem/1 sans-serif;',
