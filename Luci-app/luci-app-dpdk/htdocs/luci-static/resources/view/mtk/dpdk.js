@@ -119,6 +119,15 @@ function hardwarePathLines(m) {
 			' · WDMA '+count(p.wdma)+' · CX0 校验 '+count(p.verified)+
 			' · 仅 CPU '+remaining(p.frames,p.verified));
 	}
+	if (usable('tdma') && valid(r?.stride) && r.stride>1 && valid(r.candidates))
+		detail.push('TDMA 已到达 '+count(r.candidates)+' 帧 · 每队列抽样 1/'+r.stride);
+	const d=m.ppe_delta;
+	if (valid(d?.total) && valid(d.skipped) && valid(d.tcp) && valid(d.udp) &&
+		d.tcp+d.udp+d.skipped===d.total && valid(d.npu) && valid(d.cpu) && d.npu+d.cpu===d.records) {
+		detail.push('全机 PPE 增量 '+bytes(d.total)+' · TCP '+bytes(d.tcp)+' · UDP '+bytes(d.udp)+
+			' · 未分类 '+bytes(d.skipped)+' · CX0 '+count(d.npu)+' 条 · CPU '+count(d.cpu)+' 条');
+		if (d.errors) detail.push('PPE 批处理异常，已回退 CPU');
+	}
 	const observed=valid(c?.observed) && c.observed<=4096 && valid(c.sampled) && valid(c.keepalive) &&
 		c.observed===c.keepalive+c.sampled && valid(c.wdma) && c.wdma<=c.observed;
 	if (observed) {

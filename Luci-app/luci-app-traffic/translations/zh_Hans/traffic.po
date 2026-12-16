@@ -925,3 +925,39 @@ msgstr "有效队列"
 
 msgid "Direction unavailable"
 msgstr "方向缺测"
+
+msgid "PPE deltas (system-wide)"
+msgstr "PPE 增量（全机）"
+
+msgid "PPE packets"
+msgstr "PPE 包数"
+
+msgid "CX0 / CPU records"
+msgstr "CX0 / CPU 记录数"
+
+msgid "Unclassified bytes"
+msgstr "未分类流量"
+
+msgid "No LAN attribution"
+msgstr "未归属 LAN 的流量"
+
+msgid "Bucket overflows"
+msgstr "分桶溢出次数"
+
+msgid "Failed batches"
+msgstr "异常回退批次"
+
+msgid "Rule bytes"
+msgstr "规则流量"
+
+msgid "Top LAN addresses"
+msgstr "LAN 地址流量前五"
+
+msgid "Unmatched"
+msgstr "未命中"
+
+msgid "MIB reads"
+msgstr "MIB 成功读取次数"
+
+msgid "LAN addresses"
+msgstr "已归属 LAN 地址数"

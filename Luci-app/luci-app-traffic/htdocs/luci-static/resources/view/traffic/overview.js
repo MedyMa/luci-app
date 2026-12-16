@@ -291,6 +291,8 @@ function mirrorQuality(s) {
 	if (s.reduced) reasons.push(_('Load protection'));
 	if (q && (q.ingress === 'limited' || q.ppe === 'limited' || (s.path_l2 && s.path_l2.wifi === 32) || (t && t.limit_rings)))
 		reasons.push(_('Window limit'));
+	if (t && Number.isInteger(t.stride) && t.stride > 1 && t.stride <= 256 && !(t.stride & (t.stride - 1)))
+		reasons.push('TDMA 1/' + t.stride);
 	if (t && (t.partial || t.rejected)) reasons.push(_('Interrupted or rejected'));
 	var limited = s.limited || s.reduced || s.socket_drops > 0 || (q && keys.some(function(k) { return q[k] === 'limited' || q[k] === 'throttled'; }));
 	var missingDirection = q && (q.tdma === 'valid' || q.tdma === 'limited') && wifiMirrorCoverage(s)[2] === null;
@@ -1452,6 +1454,8 @@ return view.extend({
 			setText(this.topsReturnsEl, '—');
 			this.mirrorFields.caption.textContent = _('Snapshot out of date');
 			setText(this.mirrorFields.status, '—');
+			setText(this.mirrorFields.deltaStatus, '—');
+			this.mirrorFields.deltaValues.forEach(function(v) { setText(v, '—'); });
 			this.mirrorFields.quality.forEach(function(v) { setText(v, '—'); });
 			setText(this.mirrorFields.hint, _('Samples may overlap and do not count toward traffic totals.'));
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
@@ -1515,6 +1519,35 @@ return view.extend({
 				[_('Active PPE slots'), ppe ? hw.poll_active_owned_slots : '—'],
 				[_('PPE read errors (cumulative)'), ppe ? hw.read_error : '—']);
 			if (ppe && (hw.paused || hw.quarantine)) caption += ' · ' + _('PPE accounting interrupted');
+			// One system-wide MIB window. These bytes already overlap CT and
+			// interface counters. Never extrapolate or merge into the ledger.
+			var batch = s.ppe_delta;
+			var nonnegative = function(n) { return Number.isSafeInteger(n) && n >= 0; };
+			var balanced = batch && ['total', 'ms', 'tcp', 'udp', 'records', 'skipped', 'unknown',
+				'npu', 'cpu', 'errors', 'clients', 'missed', 'packets', 'reads'].every(function(k) {
+					return nonnegative(batch[k]);
+				}) && batch.ms > 0 && batch.ms <= 5000 && batch.records <= 1024 && batch.reads > 0 && batch.reads >= batch.records + batch.missed &&
+				batch.cpu + batch.npu === batch.records && batch.clients <= batch.records &&
+				batch.tcp + batch.udp + batch.skipped === batch.total && batch.unknown <= batch.total - batch.skipped &&
+				Array.isArray(batch.top) && batch.top.length === Math.min(5, batch.clients) &&
+				batch.top.every(function(row) {
+					return Array.isArray(row) && row.length === 2 && typeof row[0] === 'string' &&
+						/^[a-f0-9:.]{2,45}$/i.test(row[0]) && nonnegative(row[1]);
+				}) && batch.top.reduce(function(n, row) { return n + row[1]; }, 0) <=
+					batch.total - batch.skipped - batch.unknown &&
+				(batch.rules === null || (Array.isArray(batch.rules) && batch.rules.length === 9 &&
+					batch.rules.every(nonnegative) && batch.rules.reduce(function(n, v) { return n + v; }, 0) ===
+					batch.total - batch.skipped));
+			var deltaLabels = ['TCP', 'UDP', _('PPE packets'), _('CX0 / CPU records'), _('Unclassified bytes'),
+				_('No LAN attribution'), _('Bucket overflows'), _('Failed batches'), _('MIB reads'), _('LAN addresses'), _('Rule bytes'), _('Top LAN addresses')];
+			var deltaValues = balanced ? [
+				fmtBytes(batch.tcp), fmtBytes(batch.udp), batch.packets, batch.npu + ' / ' + batch.cpu,
+				fmtBytes(batch.skipped), fmtBytes(batch.unknown), batch.missed, batch.errors, batch.reads, batch.clients,
+				batch.rules ? batch.rules.map(function(n, i) {
+					return n ? (i || _('Unmatched')) + ' · ' + fmtBytes(n) : '';
+				}).filter(Boolean).join(' / ') || '—' : '—',
+				batch.top.map(function(row) { return row[0] + ' · ' + fmtBytes(row[1]); }).join(' / ') || '—'
+			] : [];
 			var coverage = wifiMirrorCoverage(s), wifiStart = metrics.length;
 			[ _('WDMA observed at kernel ingress'), _('PPE Wi-Fi samples (excluding keepalives)'),
 			  _('TDMA observed from Wi-Fi'), _('TDMA observed toward Wi-Fi') ].forEach(function(label, i) {
@@ -1581,18 +1614,35 @@ return view.extend({
 					}
 					return el('div', { 'class': 'tf-tops-metric' }, content);
 				}
+				fields.deltaStatus = el('span', { 'class': 'tf-mirror-status' });
+				fields.deltaValues = [];
+				fields.delta = el('details', { 'class': 'tf-mirror-wifi tf-delta' }, [
+					el('summary', {}, [ _('PPE deltas (system-wide)'), fields.deltaStatus ]),
+					el('div', { 'class': 'tf-tops-metrics' }, deltaLabels.map(function(label, i) {
+						var value = el('b', { 'class': 'tf-tops-value' });
+						fields.deltaValues.push(value);
+						return el('div', { 'class': 'tf-tops-metric' + (i >= 10 ? ' tf-wide' : '') }, [
+							el('span', { 'class': 'tf-tops-label' }, [ label ]), value
+						]);
+					}))
+				]);
 				dom.content(card, [
 					el('div', { 'class': 'tf-tops-head tf-mirror-head' }, [
 						el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
 						anchor, fields.caption, hint
 					]),
 					el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(0, wifiStart).map(metric)),
+					fields.delta,
 					el('details', { 'class': 'tf-mirror-wifi' }, [
 						el('summary', {}, [ _('Wi-Fi path samples (system-wide)'), fields.status ]),
 						el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(wifiStart).map(metric))
 					])
 				]);
 			}
+			if (batch || ppe) fields.hasDelta = true;
+			fields.delta.style.display = fields.hasDelta ? '' : 'none';
+			setText(fields.deltaStatus, balanced ? fmtBytes(batch.total) + ' · ' + batch.ms + ' ms' : '—');
+			fields.deltaValues.forEach(function(v, i) { setText(v, balanced ? String(deltaValues[i]) : '—'); });
 			var quality = mirrorQuality(s);
 			setText(fields.status, quality[0]);
 			fields.quality.forEach(function(v, i) { setText(v, quality[2][i]); });
@@ -2872,6 +2922,8 @@ function injectCss() {
 		'.tf-page button.tf-mirror-help:hover,.tf-page button.tf-mirror-help[aria-expanded="true"]{color:var(--tf-down);background:var(--tf-chip);}',
 		'.tf-page button.tf-mirror-help:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
 		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
+		'.tf-page .tf-delta>summary::after{content:"";display:block;clear:both;}',
+		'.tf-page .tf-delta .tf-tops-metrics{margin-inline:0;}.tf-page .tf-delta .tf-wide{flex-basis:100%;}.tf-page .tf-wide .tf-tops-value{font-size:.88rem;overflow-wrap:anywhere;}',
 		'.tf-page .tf-mirror-wifi{border-top:1px solid var(--tf-card-brd);font-size:.85rem;}',
 		'.tf-page .tf-mirror-wifi>summary{padding:.7rem 0;cursor:pointer;font-weight:600;color:var(--tf-fg);}',
 		'.tf-page .tf-mirror-status{float:right;margin-left:.4rem;color:var(--tf-dim);font-size:.78rem;font-weight:500;}',
