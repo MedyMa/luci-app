@@ -429,12 +429,17 @@ def monitor_loop(key):
             cmd = [*prefix, BIN, 'mirror', row['name']]
             with ExitStack() as stack:
                 copies = rx = paths = None
+                rx_state = 'local'
                 if key != MIRROR:
                     copies = observe(stack, '/sys/kernel/debug/hnat/mirror_copies')
-                    # First sample establishes a trustworthy load reading.
-                    if (load is not None and load < 95000 and
-                            time.monotonic() - load_at < 5):
+                    # A fresh load reading is required for both optional windows.
+                    if load is None or time.monotonic() - load_at >= 5:
+                        rx_state = 'load_unknown'
+                    elif load >= 95000:
+                        rx_state = 'throttled'
+                    else:
                         rx = observe(stack, '/proc/npu/mirror-rx')
+                        rx_state = 'invalid' if rx is not None else 'unavailable'
                         paths = observe(stack, '/sys/kernel/debug/hnat/mirror_paths')
                 child = stack.enter_context(subprocess.Popen(
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
@@ -468,6 +473,7 @@ def monitor_loop(key):
             for field in ('tdma_rx', 'ppe_copies', 'path_l2'):
                 stats.pop(field, None)
             stats.update(hardware)
+            stats['rx_observer'] = 'sampled' if 'tdma_rx' in hardware else rx_state
             delta = returned(before, returns())
             if stopping:
                 break

@@ -82,6 +82,31 @@ class Restore(unittest.TestCase):
         self.assertEqual(row['stats']['classifier'], 'fallback')
         self.assertEqual(row['stats']['frames']-row['stats']['npu_frames'], 7)
 
+    def test_observer_windows(self):
+        # Observation is optional and uses the preceding load reading.
+        for load, state in ((0, 'unavailable'), (94999, 'unavailable'),
+                            (95000, 'throttled'), (None, 'load_unknown')):
+            with self.subTest(load=load):
+                self.r.update(live_load=lambda: load, npu_load=lambda: (load, 0),
+                              observe=Mock(return_value=None))
+                seen = []
+
+                def advance(duration):
+                    self.clock += duration
+                    if duration == 0.1:
+                        row = self.r['current_sample'](os.getpid())
+                        if not seen or row['time'] != seen[0]['time']:
+                            seen.append(row)
+                        if len(seen) == 2:
+                            raise StopIteration
+
+                self.r['time'].sleep = advance
+                with self.assertRaises(StopIteration):
+                    self.r['monitor_loop']('lan')
+                self.assertEqual([r['stats']['rx_observer'] for r in seen], ['load_unknown', state])
+                paths = [c.args[1] for c in self.r['observe'].call_args_list]
+                self.assertEqual(paths.count('/proc/npu/mirror-rx'), int(state == 'unavailable'))
+
     def test_first_sample_racing_launch(self):
         with patch.object(fcntl, 'flock', side_effect=[BlockingIOError(), None]) as lock:
             with self.assertRaises(StopIteration):

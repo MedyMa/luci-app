@@ -3,7 +3,7 @@
 	--accent:#5364db; --good:#108365; --blue:#237be5; --mint:#0b9e87; --red:#ce4658;
 	--shadow:0 5px 21px #203c650d,0 1px 3px #203c6506;
 	--pad:clamp(16px,2vw,26px);
-	display:grid; gap:18px; width:100%; max-width:1360px; margin:auto; container:dp / inline-size;
+	display:grid; align-content:start; gap:18px; width:100%; max-width:1360px; margin:auto; container:dp / inline-size;
 	color:var(--ink); font:400 15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,"PingFang SC","Noto Sans CJK SC",sans-serif;
 	font-variant-numeric:tabular-nums;
 }
@@ -188,20 +188,31 @@
 .dp-page .dp-summary>.dp-tip {margin-inline:var(--pad)}
 .dp-page .dp-sample {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 20px;font-size:13px;font-variant-numeric:tabular-nums}
 .dp-sample-head,.dp-sample-item {display:flex;align-items:baseline;justify-content:space-between;gap:4px;min-width:0}
-.dp-sample-head,.dp-sample-note {grid-column:1/-1}
+.dp-sample-head {grid-column:1/-1}
+.dp-sample-head>span:first-child {display:inline-flex;align-items:center}
+.dp-sample-head>span:first-child>span:first-child {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.dp-sample-head>span:last-child,.dp-sample-head .dp-help {flex:none}
+.dp-page .dp-sample-head .dp-tip {
+	position:absolute;left:calc(100% + 4px);top:50%;transform:translateY(-50%);z-index:3;
+	width:max-content;padding:3px 9px;margin:0;white-space:nowrap;pointer-events:none;
+	border-radius:8px;box-shadow:var(--shadow);font-size:inherit;
+}
+.dp-page .dp-sample-head .dp-tip.dp-above {top:auto;bottom:calc(100% + 3px);left:50%;transform:translateX(-50%)}
+.dp-page .dp-flow>.dp-tip {margin:0;white-space:pre-line;overflow-wrap:anywhere;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;height:min(16em,40vh);margin-top:6px}
+.dp-page .dp-help.dp-alert .dp-info {color:var(--red)}
 .dp-sample-head span:first-child {color:var(--accent);font-weight:600}
 .dp-sample-item span:last-child {color:var(--ink);font-weight:600;text-align:right;white-space:nowrap}
-.dp-sample-item:nth-last-child(-n+3) {padding-top:9px;border-top:1px solid var(--line)}
-.dp-sample-item:nth-last-child(3) span:last-child {color:var(--good)}
+.dp-sample-item:nth-last-child(-n+2) {padding-top:9px;border-top:1px solid var(--line)}
+.dp-sample-item:nth-last-child(2) span:last-child {color:var(--good)}
 @container dp (min-width:760px) {
 	.dp-page .dp-sample {grid-template-columns:repeat(4,minmax(0,1fr));column-gap:32px}
-	.dp-sample-item:nth-last-child(-n+5) {padding-top:9px;border-top:1px solid var(--line)}
+	.dp-sample-item:nth-last-child(-n+4) {padding-top:9px;border-top:1px solid var(--line)}
 }
 @container dp (max-width:375px) {
 	.dp-page .dp-detail>div {flex-direction:column;gap:0}
 	.dp-page .dp-sample {column-gap:14px;font-size:12px}
-	.dp-sample-item:nth-last-child(-n+3) {display:grid;gap:1px}
-	.dp-sample-item:nth-last-child(-n+3) span:last-child {text-align:left}
+	.dp-sample-item:nth-last-child(-n+2) {display:grid;gap:1px}
+	.dp-sample-item:nth-last-child(-n+2) span:last-child {text-align:left}
 }
 @container dp (max-width:310px) {
 	.dp-page .dp-sample-item {display:grid;gap:1px}
@@ -243,7 +254,7 @@
 }
 
 .dp-page .dp-services {display:grid;grid-template-columns:1.24fr 1fr 1fr;padding:0 4px}
-.dp-page .dp-fold,.dp-page .dp-warnings {color:var(--muted);font:inherit;font-size:13px;line-height:1.6;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.dp-page .dp-fold {color:var(--muted);font:inherit;font-size:13px;line-height:1.6;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .dp-page .dp-fold {padding:0 18px;container:service / inline-size}
 .dp-page .dp-fold+.dp-fold {border-left:1px solid var(--line)}
 .dp-page .dp-fold[open] {padding-bottom:16px}
@@ -259,7 +270,7 @@
 .dp-page .dp-flow-grid[hidden]+.dp-rules[hidden]+.dp-observation {border:none;margin:0;padding:0}
 .dp-reading {display:flex;flex-wrap:wrap;gap:0 6px;align-items:baseline;justify-content:space-between}
 .dp-reading b {color:var(--ink);font-weight:600;overflow-wrap:anywhere}
-.dp-page .dp-warnings {margin-top:4px}
+.dp-page .dp-observation {display:flex;align-items:center}
 @container dp (max-width:930px) {
 	.dp-page .dp-services {grid-template-columns:1fr;padding:0 16px}
 	.dp-page .dp-fold {padding-inline:0}

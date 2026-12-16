@@ -34,13 +34,15 @@ for (const method of ['status','monitor','start','stop','lookup','add','del'])
 
 const modes = {
 	normal: ['普通模式', '由系统处理网络流量，保留原有路由和硬件加速。'],
-	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0，开始采样后自动验证并分类帧头，失败时由 CPU 接替。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
+	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0 和 RX。采样时自动校验 CX0，失败时由 CPU 接替。负载有效且低于 95% 时开启 RX 观察。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
 	isolated: ['独立网口模式', '两个无 IP 的独立网口做二层转发，绕过路由和防火墙。掉链或心跳超时自动释放，恢复后需重新启动。'],
 	full: ['完整接管模式', '自研 ePMD 直接使用双 SFP+ 的 DMA 队列。只能用独立 RAM 镜像从串口冷启动，普通固件无法在线切换。']
 };
+let helpId=0;
 function help(title, description) {
-	const tip=E('span',{class:'dp-tip',role:'tooltip'},[text(description)]);
-	const button=E('button',{type:'button',class:'dp-info','aria-label':title,'aria-expanded':'false'},[icon('info')]);
+	const id='dp-tip-'+(++helpId);
+	const tip=E('span',{id,class:'dp-tip',role:'tooltip'},[text(description)]);
+	const button=E('button',{type:'button',class:'dp-info','aria-label':title,'aria-describedby':id,'aria-expanded':'false'},[icon('info')]);
 	const host=E('span',{class:'dp-help'},[button]);
 	let pinned=false;
 	const show=on=>{
@@ -55,7 +57,7 @@ function help(title, description) {
 	button.addEventListener('blur',close);
 	button.addEventListener('keydown',e=>{if(e.key==='Escape') close();});
 	show(false);
-	return {host, tip, set:msg=>{tip.textContent=msg;button.setAttribute('aria-label',title+'。'+msg);}};
+	return {host,tip,close,set:msg=>{if(tip.textContent!==msg) tip.textContent=msg;}};
 }
 const names = ['dpdklab0', 'dpdklab1'];
 const paths = {
@@ -138,7 +140,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r24'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r28'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -177,8 +179,9 @@ return view.extend({
 		const sampleTitle=label('—'), sampleTime=label('—');
 		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
 		const sampleValues=sampleLabels.map(()=>label('—'));
-		const metrics=div('dp-flow-grid'), rules=div('dp-rules'), flowNote=div('dp-observation');
-		const warnings=div('dp-warnings dp-sample-note');
+		const metrics=div('dp-flow-grid'), rules=div('dp-rules');
+		const quality=help('截断帧数','等待采样'), pathsHelp=help('硬件路径','等待采样');
+		const hardware=div('dp-observation',[label('硬件路径'),pathsHelp.host]);
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
 		const guardText=div(''), eipText=div('');
 		function panel(name,title,status,children) {
@@ -187,10 +190,12 @@ return view.extend({
 			]);
 		}
 		const services=div('dp-card dp-services',[
-			panel('flow','五元组分类与耗时',flowState,[metrics,rules,flowNote]),
+			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip]),
 			panel('eip','EIP-197',eipState,[eipText]),
 			panel('guard','PassWall',guardState,[guardText])
 		]);
+		const flowPanel=services.firstElementChild;
+		flowPanel.addEventListener('toggle',()=>{if (!flowPanel.open) pathsHelp.close();});
 		// Polling only changes text. Keep the disclosure, focus and grid cells.
 		function metricGrid(node,titles) {
 			const cells=titles.map(title=>{
@@ -199,10 +204,9 @@ return view.extend({
 				return value;
 			});
 			return values=>{
-				node.hidden=!values.length;
+				node.hidden=!values;
 				cells.forEach((cell,i)=>{
-					cell.parentNode.hidden=i>=values.length;
-					setText(cell,values[i] ?? '—');
+					setText(cell,values?.[i] ?? '—');
 				});
 			};
 		}
@@ -222,12 +226,22 @@ return view.extend({
 			}
 			setText(eipText,lines.join('\n'));
 		}
+		quality.host.append(quality.tip);
 		const stats=div('dp-sample',[
-			div('dp-sample-head',[sampleTitle,sampleTime]),
+			div('dp-sample-head',[E('span',{},[sampleTitle,quality.host]),sampleTime]),
 			...sampleLabels.map((title,i)=>
-				div('dp-sample-item',[label(title),sampleValues[i]])),
-			warnings
+				div('dp-sample-item',[label(title),sampleValues[i]]))
 		]);
+		// Keep the sampling interval readable on narrow screens and long interface names.
+		const fitQuality=()=>{
+			if (quality.tip.hidden || !stats.isConnected) return;
+			const button=quality.host.getBoundingClientRect();
+			const room=sampleTime.getBoundingClientRect().left-button.right;
+			quality.tip.classList.toggle('dp-above',quality.tip.offsetWidth+10>room);
+		};
+		const fitObserver=new ResizeObserver(fitQuality);
+		for (const node of [quality.tip,quality.host.parentNode,sampleTime,stats])
+			fitObserver.observe(node);
 		stats.hidden=true;
 		function setText(node,value) {
 			if (node.textContent!==value) node.textContent=value;
@@ -389,7 +403,10 @@ return view.extend({
 			}
 			const keys=(online?names:['lan','wan','dpdkmirror0']).filter(k=>all[k]);
 			const last=source.value;
-			const selected=monitoring?c.monitor?.source:(last||c.saved_source);
+			// Do not reset a known interface or its rate graph during a sample gap.
+			const samePort=state.mode==='monitor' && all[last] && all[last].index===state.ports?.[last]?.index &&
+				all[last].name===state.ports?.[last]?.name;
+			const selected=monitoring?(c.monitor?.source || (samePort?last:'')):(last||c.saved_source);
 			const signature=JSON.stringify(keys.map(k=>[k,all[k].name]));
 			if (c.ports && source.dataset.signature!==signature) {
 				source.replaceChildren(...keys.map(k=>E('option',{value:k},k===all[k].name?k:k.toUpperCase()+' · '+all[k].name)));
@@ -420,7 +437,7 @@ return view.extend({
 			{
 				const m=c.ok && monitoring && p ? c.monitor?.stats : null;
 				const n=m?.npu_frames, classified=valid(n) && valid(m?.frames) && n<=m.frames;
-				setText(sampleTitle,m?p.name:'—');
+				setText(sampleTitle,p && monitoring?p.name:'—');
 				setText(sampleTime,valid(m?.duration_ms)?m.duration_ms+' ms':'等待采样');
 				const values=[m?.frames,bytes(m?.bytes),m?.ipv4,m?.ipv6,m?.arp,m?.tagged,
 					classified?n:null,classified?m.frames-n:null];
@@ -428,12 +445,13 @@ return view.extend({
 				const delta=m?.tops_returns, notes=[];
 				const flow=m?.flow, detail=[];
 				if (flow?.invalid) notes.push('五元组规则无效');
+				const grid=!stats.hidden ? [] : null;
 				const active=flow?.enabled && [flow.packets,flow.verified,flow.hits].every(valid);
 				const us=n=>valid(n) && valid(flow.batches) && flow.batches ? (n/flow.batches/1000).toFixed(2)+' μs' : '—';
 				showMetrics(active ? [flow.packets,flow.hits,flow.verified,flow.throttled]
-					.map(n=>valid(n)?num(n)+' 帧':'—').concat(us(flow.cpu_ns),us(flow.ioctl_ns)) : []);
+					.map(n=>valid(n)?num(n)+' 帧':'—').concat(us(flow.cpu_ns),us(flow.ioctl_ns)) : grid);
 				showRules(active && Array.isArray(flow.matches) ?
-					flow.matches.slice(0,8).map(n=>valid(n)?num(n):'—') : []);
+					flow.matches.slice(0,8).map(n=>valid(n)?num(n):'—') : grid);
 				if (active && flow.errors) notes.push('五元组校验异常，已转 CPU');
 				const status=!c.ok?'—':!monitoring?'未采样':!m?'等待采样':flow?.invalid?'规则无效':flow?.enabled===false?'未启用':
 					!active?'暂无数据':flow.errors?'已转 CPU':num(flow.packets)+' 帧';
@@ -460,7 +478,7 @@ return view.extend({
 				if (valid(rx?.attempts)) {
 					detail.push(rx.attempts ? '全机 TDMA 接收抽样 '+num(rx.frames)+' 帧 · '+bytes(rx.bytes)+
 						' · QDMA 端口 '+num(rx.qdma)+' · Wi-Fi 端口 '+num(rx.wdma)+
-						' · 跳过异常 '+num(rx.rejected) : 'TDMA 本轮未观察到接收任务');
+						' · 跳过异常 '+num(rx.rejected) : 'RX 观察已启用 · 本轮未观察到 TDMA 接收任务');
 				}
 				if (valid(rx?.wifi_bytes) && rx.attempts) {
 					detail.push('NPU 直接抽样 Wi-Fi 路径 '+num(rx.wdma)+' 帧 · '+bytes(rx.wifi_bytes)+
@@ -473,7 +491,11 @@ return view.extend({
 					detail.push((rx.limit_rings ? num(rx.limit_rings)+' 个队列达到采样上限 · ' : '')+
 						'本轮可能漏采，主链路丢包需单独核对');
 				}
-				if (m && !rx && (clones || paths)) detail.push('TDMA 直采 · 本轮无数据');
+				if (m && !rx && m.rx_observer!=='local') {
+					const reason={load_unknown:'等待有效负载',throttled:'负载达到 95%，暂停观察',
+						unavailable:'观察器未就绪或忙',invalid:'本轮数据无效'};
+					detail.push('TDMA RX · '+(reason[m.rx_observer]||'本轮无数据'));
+				}
 				if (clones || rx || paths) detail.push('仅统计可见样本，各来源可能重叠，均不计入接口流量');
 				const hw=c.ppe;
 				if (m && valid(hw?.mib_read_bytes) && valid(hw.ct_written_bytes) && valid(hw.poll_active_owned_slots)) {
@@ -482,16 +504,16 @@ return view.extend({
 					if (valid(hw.unowned_bytes)) detail.push('累计未归属 '+bytes(hw.unowned_bytes));
 					if (hw.paused || hw.quarantine) notes.push('部分 PPE 统计暂停或隔离');
 				}
-				flowNote.hidden=!detail.length;
-				setText(flowNote,detail.join('\n'));
+				quality.set(!c.ok?'状态读取失败':!m?'等待采样':valid(m.truncated)?'截断 '+num(m.truncated)+' 帧':'截断 —');
 				if (m?.socket_drops>0) notes.push('采样丢帧 '+num(m.socket_drops));
-				if (m?.truncated>0) notes.push('截断 '+num(m.truncated)+' 帧');
 				if (m?.limited) notes.push('已达上限');
 				if (m?.reduced) notes.push('NPU 高负载，降低采样频率');
 				if (valid(delta?.frames) && valid(delta?.bytes))
 					notes.push('同期 TOPS 隧道回送 '+num(delta.frames)+' 帧 · '+bytes(delta.bytes));
-				setText(warnings,notes.join(' · '));
-				warnings.hidden=!notes.length;
+				pathsHelp.set(notes.concat(detail).join('\n') || '暂无硬件路径数据');
+				pathsHelp.host.classList.toggle('dp-alert',!!(m?.socket_drops || m?.reduced ||
+					m?.limited || flow?.invalid || flow?.errors || hw?.paused || hw?.quarantine));
+				if (stats.hidden) quality.close();
 			}
 			updated.textContent=c.ok?'更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}):'刷新失败';
 			for (let i=0;i<2;i++) totals[i].textContent=rate(history[history.length-1]?.v[i]);
