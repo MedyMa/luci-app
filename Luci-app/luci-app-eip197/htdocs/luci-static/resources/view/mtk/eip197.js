@@ -100,7 +100,7 @@ return view.extend({
 			return wrap;
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r5'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r6'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','只控制受管 AES-GCM 和专用 TLS 发送接口。按需加载，仅本次开机有效，不改变通用加密、纯硬件接口或 IPsec 策略。')])
