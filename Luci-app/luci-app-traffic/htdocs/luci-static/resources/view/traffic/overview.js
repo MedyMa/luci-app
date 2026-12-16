@@ -305,6 +305,8 @@ function mirrorQuality(s) {
 	if (q && t && Number.isInteger(t.valid_rings) && t.valid_rings >= 0 && t.valid_rings <= 4 &&
 	    Number.isInteger(t.attempted_rings) && t.attempted_rings >= t.valid_rings && t.attempted_rings <= 4)
 		parts[3] += ' · ' + _('Valid queues') + ' ' + t.valid_rings + '/4';
+	if (q && t && Number.isInteger(t.moved_rings) && t.moved_rings >= 0 && t.moved_rings <= 4)
+		reasons.push(_('TDMA queues with index changes') + ' ' + t.moved_rings + '/4');
 	var info = q ? labels.map(function(label, i) { return label + ' ' + parts[i]; }) : [];
 	return [status, info.concat(reasons).join(' · '), [parts[0], parts[2], parts[3], parts[3]]];
 }
@@ -1525,7 +1527,10 @@ return view.extend({
 				[_('PPE conntrack writeback (cumulative)'), ppe ? fmtBytes(hw.ct_written_bytes) : '—'],
 				[_('Unattributed PPE bytes (cumulative)'), ppe ? fmtBytes(hw.unowned_bytes) : '—'],
 				[_('PPE unknown loss events'), ppe ? hw.unknown_loss_events : '—'],
-				[_('Active PPE slots'), ppe ? hw.poll_active_owned_slots : '—'],
+				[_('Active conntrack slots'), ppe ? hw.poll_active_owned_slots : '—'],
+				[_('Bridged PPE bytes (cumulative)'), ppe && Number.isSafeInteger(hw.bridge_bytes) &&
+					hw.bridge_bytes >= 0 && hw.bridge_bytes <= hw.mib_read_bytes - hw.ct_written_bytes - hw.unowned_bytes ? fmtBytes(hw.bridge_bytes) : '—'],
+				[_('Active bridge slots'), ppe && Number.isSafeInteger(hw.bridge_active) && hw.bridge_active >= 0 ? hw.bridge_active : '—'],
 				[_('PPE read errors (cumulative)'), ppe ? hw.read_error : '—']);
 			if (ppe && (hw.paused || hw.quarantine)) caption += ' · ' + _('PPE accounting interrupted');
 			// One system-wide MIB window. These bytes already overlap CT and

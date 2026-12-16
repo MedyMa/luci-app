@@ -28,7 +28,7 @@ async function readStatus() {
 	}
 	return s;
 }
-for (const method of ['status','monitor','start','stop','lookup','add','del'])
+for (const method of ['status','monitor','start','stop','lookup','add','del','probe'])
 	api[method] = rpc.declare({
 		object: 'luci.dpdk', method, reject: true, nobatch: method !== 'status',
 		params: method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
@@ -126,6 +126,8 @@ function hardwarePathLines(m) {
 		d.tcp+d.udp+d.skipped===d.total && valid(d.npu) && valid(d.cpu) && d.npu+d.cpu===d.records) {
 		detail.push('全机 PPE 增量 '+bytes(d.total)+' · TCP '+bytes(d.tcp)+' · UDP '+bytes(d.udp)+
 			' · 未分类 '+bytes(d.skipped)+' · CX0 '+count(d.npu)+' 条 · CPU '+count(d.cpu)+' 条');
+		if (valid(d.bridge_bytes) && d.bridge_bytes<=d.total-d.skipped)
+			detail.push('其中桥接 '+bytes(d.bridge_bytes));
 		if (d.rules_error) detail.push('PPE 规则读取失败或格式无效');
 		if (d.cx0_disabled) detail.push('PPE 汇总校验失败，本次监测已停用 CX0 汇总');
 		else if (d.errors) detail.push('PPE 批处理异常，已回退 CPU');
@@ -149,6 +151,8 @@ function hardwarePathLines(m) {
 		detail.push('PPE 副本中的 Wi-Fi 样本 —');
 	}
 	if (valid(r?.attempts) && (!m.rx_observer || ['sampled','idle','incomplete'].includes(m.rx_observer))) {
+		if (valid(r.moved_rings) && r.moved_rings<=4)
+			detail.push('TDMA 指针有变化的队列 '+count(r.moved_rings)+'/4');
 		if (valid(r.attempted_rings) && r.attempted_rings<=4 && valid(r.valid_rings) && r.valid_rings<=r.attempted_rings)
 			detail.push('TDMA 队列 · 已检查 '+r.attempted_rings+'/4 · 有效 '+r.valid_rings+'/4');
 		const rings=r.valid_rings===undefined && r.attempted_rings===undefined ||
@@ -162,7 +166,7 @@ function hardwarePathLines(m) {
 			' · QDMA '+count(r.qdma)+' · WDMA '+count(r.wdma)+' · 跳过异常 '+count(r.rejected) :
 			r.attempts ?
 			'TDMA 接收队列观察 — · 无有效样本 · 跳过异常 '+count(r.rejected) :
-			'TDMA 接收队列观察 · 本轮无观察机会');
+			r.moved_rings ? 'TDMA 队列有活动，未取得有效样本' : 'TDMA 接收队列观察 · 本轮无观察机会');
 		if (measured && valid(r.wifi_bytes) && valid(r.wdma) && r.wdma<=r.frames &&
 		    [r.from_wdma,r.to_wdma,r.both].every(valid) && r.both<=Math.min(r.from_wdma,r.to_wdma) &&
 		    r.from_wdma+r.to_wdma-r.both===r.wdma) {
@@ -183,6 +187,21 @@ function hardwarePathLines(m) {
 		detail.push('TDMA 接收队列观察 · '+(reason[m.rx_observer]||'本轮无数据'));
 	}
 	return detail;
+}
+
+function probeText(ps) {
+	const gates={unsupported:'需配套驱动及采样服务',blocked:'暂停，需检查驱动',busy:'等待冷却',
+		ready:'可单次采样',waiting:'等待有效负载和 RX',off:'未启用'};
+	const states={queued:'已申请',running:'采样中',expired:'请求已过期',waiting:'条件不满足，已跳过',
+		refused:'驱动未接受请求',unknown:'结果缺测，请检查驱动',miss:'未选中新流',
+		pending:'清理待核验',cleared:'采样位已清除',changed:'绑定已变化',unsafe:'清理异常，已锁定'};
+	const r=ps?.last, fields=['PPE · '+(gates[ps?.gate]||'等待采样')];
+	if (r && states[r.state]) {
+		fields.push((['queued','running'].includes(r.state)?'':'上次 · ')+states[r.state]);
+		if (valid(r.ppe) && valid(r.copies)) fields.push('PPE'+r.ppe+' 回执 '+num(r.copies));
+		if (valid(r.tdma) && valid(r.wdma)) fields.push('同轮 TDMA '+num(r.tdma)+' 帧（无线 '+num(r.wdma)+'）');
+	}
+	return fields.join(' · ');
 }
 
 function rate(n) {
@@ -227,7 +246,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r31'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r35'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -271,6 +290,11 @@ return view.extend({
 		const quality=help('截断帧数','等待采样'), pathsHelp=help('硬件路径','等待采样');
 		const observationLabel=label('硬件路径 · 仅抽样');
 		const hardware=div('dp-observation',[observationLabel,pathsHelp.host]);
+		const probeState=label('—'), probeFeedback=div('dp-feedback');
+		probeFeedback.setAttribute('role','status');
+		const probeBox=div('dp-probe',[probeState,
+			action('probe','单次采样',probeFeedback,null,'',
+				'只在下一轮短时抽选一条合格的新路由流，不更改转发端口。硬件副本路径尚待实机核验，确认执行？')]);
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
 		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
@@ -279,7 +303,7 @@ return view.extend({
 			]);
 		}
 		const services=div('dp-card dp-services',[
-			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip]),
+			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip,probeBox,probeFeedback]),
 			panel('eip','EIP-197',eipState,[eipModules,eipCounters]),
 			panel('guard','PassWall',guardState,[guardText])
 		]);
@@ -578,7 +602,11 @@ return view.extend({
 				const hw=c.ppe;
 				if (m && valid(hw?.mib_read_bytes) && valid(hw.ct_written_bytes) && valid(hw.poll_active_owned_slots)) {
 					detail.push('PPE 累计读取 '+bytes(hw.mib_read_bytes)+' · 写回连接跟踪 '+bytes(hw.ct_written_bytes)+
-						' · 活跃槽位 '+num(hw.poll_active_owned_slots)+'（不叠加到采样流量）');
+						' · 连接跟踪槽位 '+num(hw.poll_active_owned_slots)+'（不叠加到采样流量）');
+					if (valid(hw.bridge_bytes) && valid(hw.bridge_active))
+						detail.push('累计桥接 '+bytes(hw.bridge_bytes)+' · 桥接槽位 '+num(hw.bridge_active));
+					if (hw.bridge_stale || hw.bridge_nomem)
+						detail.push('桥接绑定失效 '+(valid(hw.bridge_stale)?num(hw.bridge_stale):'—')+' · 分配失败 '+(valid(hw.bridge_nomem)?num(hw.bridge_nomem):'—'));
 					if (valid(hw.unowned_bytes)) detail.push('累计未归属 '+bytes(hw.unowned_bytes));
 					if (hw.paused || hw.quarantine) notes.push('部分 PPE 统计暂停或隔离');
 				}
@@ -633,7 +661,15 @@ return view.extend({
 			}
 			filterPanel.hidden=!filter;
 			npu.textContent=c.npu==='full'?'表已满':'有空位';
-			allowed={monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
+			probeBox.hidden=probeFeedback.hidden=!monitoring || c.monitor?.source==='dpdkmirror0';
+			setText(probeState,probeText(c.monitor ? c.probe : null));
+			if ((c.probe?.last || !monitoring) && probeFeedback.dataset.queued) {
+				delete probeFeedback.dataset.queued;
+				probeFeedback.textContent='';
+			}
+			allowed={probe:monitoring && !!c.monitor && c.probe?.gate==='ready' &&
+				c.hnat && !c.pair_active && !blocks.includes('DMA'),
+				monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
 				start:c.mode==='normal'&&!c.hnat&&!blocks.length&&c.engine&&c.isolated&&c.uio&&pairReady,
 				stop:['monitor','isolated','conflict'].includes(c.mode)||(c.mode==='normal'&&!!c.saved_source),lookup:filter,add:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU'),
 				del:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU')};
@@ -674,11 +710,16 @@ return view.extend({
 				busy=true;serial++;renderMode();
 				for (const b of Object.values(buttons)) b.disabled=true;
 				mac.disabled=port.disabled=true;
+				delete target.dataset.queued;
 				target.textContent='正在执行…';
 				try {
 					const r=await api[key](...args);
 					if (!r?.ok) throw new Error(r?.error);
 					switch(key) {
+					case 'probe':
+						target.dataset.queued='1';
+						target.textContent='已申请，等待下一轮';
+						break;
 					case 'lookup': target.textContent=args[0]+' · '+r.result;break;
 					case 'add': case 'del':
 						target.textContent=(key==='add'?'已添加':'已删除')+'并回读驱动表 · '+args[0]+' · 位 '+args[1];break;
@@ -692,6 +733,7 @@ return view.extend({
 					}
 				} catch(e) {
 					target.textContent=e.message==='busy'?'已有操作正在执行，请稍后再试。':e.message==='timeout'?'请求超时，请刷新核对状态。':
+						key==='probe'?'未能申请，请核对旁路、负载和驱动状态。':
 						key==='lookup'?'未找到条目或查询失败。':'操作失败，请检查接口、权限和系统日志。';
 				} finally {busy=false;await refresh();}
 			};

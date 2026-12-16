@@ -293,3 +293,9 @@
 @container service (min-width:620px) {
 	.dp-page .dp-eip .dp-flow-grid {grid-template-columns:repeat(4,minmax(0,1fr))}
 }
+
+.dp-page .dp-probe {display:flex;align-items:center;justify-content:space-between;gap:8px;
+ border-top:1px solid var(--line);margin-top:10px;padding-top:10px}
+.dp-page .dp-probe>span {min-width:0;overflow-wrap:anywhere;line-height:1.55}
+.dp-page .dp-probe button {flex:none;white-space:nowrap;font-size:inherit;min-height:32px;padding:5px 10px}
+.dp-page .dp-probe+.dp-feedback:empty {display:none}
