@@ -284,3 +284,12 @@
 	.dp-page .dp-flow-grid {grid-template-columns:repeat(3,minmax(0,1fr))}
 	.dp-page .dp-rules {grid-template-columns:repeat(4,minmax(0,1fr))}
 }
+@container service (min-width:340px) {
+	.dp-eip .dp-flow-grid .dp-reading {flex-direction:row}
+}
+@container service (width < 340px) {
+	.dp-eip .dp-rules .dp-reading {flex-direction:column}
+}
+@container service (min-width:620px) {
+	.dp-page .dp-eip .dp-flow-grid {grid-template-columns:repeat(4,minmax(0,1fr))}
+}

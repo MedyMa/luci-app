@@ -216,7 +216,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r30'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r31'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -261,7 +261,7 @@ return view.extend({
 		const observationLabel=label('硬件路径 · 仅抽样');
 		const hardware=div('dp-observation',[observationLabel,pathsHelp.host]);
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
-		const guardText=div(''), eipText=div('');
+		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
 			return E('details',{'class':'dp-fold dp-'+name},[
 				E('summary',{},[label(title),status]),...children
@@ -269,7 +269,7 @@ return view.extend({
 		}
 		const services=div('dp-card dp-services',[
 			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip]),
-			panel('eip','EIP-197',eipState,[eipText]),
+			panel('eip','EIP-197',eipState,[eipModules,eipCounters]),
 			panel('guard','PassWall',guardState,[guardText])
 		]);
 		const flowPanel=services.firstElementChild;
@@ -290,19 +290,21 @@ return view.extend({
 		}
 		const showMetrics=metricGrid(metrics,['解析帧数','缓存及批内复用','CX0 校验','限流转 CPU','每批 CPU 匹配','每批 CX0 往返']);
 		const showRules=metricGrid(rules,Array.from({length:8},(_,i)=>'规则 '+(i+1)+' 命中'));
+		const showModules=metricGrid(eipModules,['AF_ALG AEAD','Inline','已配置 SA','待更新 SA']);
+		const showCounters=metricGrid(eipCounters,['Lookaside','有效载荷','加密成功','解密成功',
+			'待处理','队列拒绝','认证失败','硬件或自检错误']);
 		function showEip(info) {
 			const states={off:'已关闭',testing:'自检中',ready:'就绪',failed:'故障停用',
 				reset:'复位后停用',quarantine:'队列已隔离，需重启'};
-			const mode=!info?'—':!info.loaded?'驱动未加载':'AES-GCM · '+(states[info.state]||'—');
-			setText(eipState,mode);
-			const lines=['AF_ALG AEAD · '+(!info?'—':info.af_alg?'已加载':'未检测到')];
-			if (info?.loaded) {
-				lines.push(info.sa==null?'Inline · 已加载':'Inline · '+num(info.sa)+' 个已配置 SA · '+num(info.stale)+' 个待更新');
-				if (info.state) lines.push('Lookaside · 加密 '+num(info.enc)+' · 解密 '+num(info.dec)+' · '+bytes(info.bytes),
-					'待处理 '+num(info.pending)+' · 队列拒绝 '+num(info.rejected),
-					'认证失败 '+num(info.bad_tag)+' · 硬件或自检错误 '+num(info.faults));
-			}
-			setText(eipText,lines.join('\n'));
+			const loaded=info?.loaded===true;
+			const state=loaded && typeof info.state==='string' && Object.hasOwn(states,info.state) && states[info.state];
+			const count=n=>valid(n)?num(n):'—';
+			setText(eipState,info?.loaded===false?'驱动未加载':loaded?'AES-GCM · '+(state||'—'):'—');
+			showModules([info?.af_alg===true?'已加载':info?.af_alg===false?'未检测到':'—',
+				loaded?'已加载':info?.loaded===false?'未加载':'—',
+				loaded?count(info.sa):'—',loaded?count(info.stale):'—']);
+			showCounters(state ? [state,bytes(info.bytes),count(info.enc),count(info.dec),
+				count(info.pending),count(info.rejected),count(info.bad_tag),count(info.faults)] : null);
 		}
 		quality.host.append(quality.tip);
 		const stats=div('dp-sample',[
