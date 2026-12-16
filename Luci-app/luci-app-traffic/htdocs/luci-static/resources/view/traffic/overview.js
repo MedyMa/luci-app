@@ -1229,6 +1229,8 @@ return view.extend({
 		this.topsCardEl = el('div', { 'class': 'tf-card tf-tops-card',
 			'role': 'region', 'aria-label': _('NPU / TOPS') });
 		this.topsCardEl.style.display = 'none';
+		// The 2s mirror poll owns this value; keep the node across 5s TOPS redraws.
+		this.topsReturnsEl = el('span', {}, [ '—' ]);
 		if (this.mirrorFields) this.mirrorFields.closeHint();
 		this.mirrorCard = el('div', { 'class': 'tf-card tf-tops-card' });
 		this.mirrorCard.style.display = 'none';
@@ -1391,6 +1393,7 @@ return view.extend({
 		// Only an explicit stop or sustained unavailability collapses it.
 		var stale = L.bind(function() {
 			if (this.mirrorCard !== card || !this.mirrorFields) return;
+			setText(this.topsReturnsEl, '—');
 			this.mirrorFields.caption.textContent = _('Snapshot out of date');
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
 		}, this);
@@ -1398,6 +1401,7 @@ return view.extend({
 			if (this.mirrorCard !== card) return;
 			clearTimeout(this.mirrorExpiry);
 			clearTimeout(this.mirrorRemoval);
+			setText(this.topsReturnsEl, '—');
 			if (this.mirrorFields) this.mirrorFields.closeHint();
 			card.style.display = 'none';
 		}, this);
@@ -1454,7 +1458,7 @@ return view.extend({
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
-			metrics.push([_('TOPS tunnel returns to CPU'), returns ? d.frames + ' · ' + fmtBytes(d.bytes) : '—']);
+			setText(this.topsReturnsEl, returns ? d.frames + ' · ' + fmtBytes(d.bytes) : '—');
 			if (s.reduced === true) caption += ' · ' + _('High NPU load, slower sampling');
 
 			var fields = this.mirrorFields;
@@ -1566,13 +1570,14 @@ return view.extend({
 			var v = /^version:\s*([0-9]+(?:\.[0-9]+){1,3})\s*$/.exec(line);
 			if (role && v && v[1].length <= 32) { versions.push(role + ' ' + v[1]); role = ''; }
 		});
-		var content = [ header, el('div', { 'class': 'tf-tops-metrics' }, [
+		var content = [ header, el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
 			metric(_('Firmware'), firmware, versions.length ? versions.join(' · ') : m.platform),
 			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : npuPercent(Math.round(m.utilization * 1000)),
 				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + npuPercent(Math.round(c.percent * 1000)); }).join(' · ') :
 				stale || m.utilization == null ? _('Utilization unavailable') : _('Average busy time of five NPU cores')),
 			metric(_('Synchronized tunnels'), m.complete ? String(m.synced) : '—',
-				_('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types)
+				_('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types),
+			metric(_('TOPS tunnel returns to CPU'), this.topsReturnsEl, _('During the latest DPDK sample'))
 		]) ];
 		if (!stale && m.ready && m.complete && m.entries.length && m.diagnosis.flowAvailable) {
 			content.push(el('div', { 'class': 'tf-tops-metrics' }, [1, 2].map(function(path) {
@@ -2794,6 +2799,8 @@ function injectCss() {
 		'.tf-page .tf-tops-metrics{display:flex;flex-wrap:wrap;margin:0 -.35rem .8rem;}',
 		'.tf-page .tf-tops-metric{flex:1 1 9rem;min-width:0;margin:.25rem .35rem;',
 		'padding:.8rem .9rem;border:1px solid var(--tf-line);border-radius:11px;}',
+		'.tf-page .tf-tops-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));overflow-wrap:anywhere;}',
+		'@media(max-width:72rem){.tf-page .tf-tops-summary{grid-template-columns:repeat(2,minmax(0,1fr));}}',
 		'.tf-page .tf-tops-label{display:block;font-size:.76rem;color:var(--tf-dim);}',
 		'.tf-page .tf-tops-value{display:block;font-size:1.2rem;font-weight:600;line-height:1.6;}',
 		'.tf-page .tf-tops-note{display:block;line-height:1.5;}',
@@ -2818,6 +2825,7 @@ function injectCss() {
 		'.tf-page .tf-tops-details summary{cursor:pointer;font-weight:500;color:var(--tf-fg);}',
 		'.tf-page .tf-tops-details p{margin:.6rem 0 0;font-size:inherit;line-height:1.6;}',
 		'@media(max-width:39rem){.tf-page .tf-tops-metrics{margin-left:0;margin-right:0;}',
+		'.tf-page .tf-tops-summary{grid-template-columns:minmax(0,1fr);}',
 		'.tf-page .tf-tops-metric{flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;margin:.2rem 0;',
 		'padding:.65rem .75rem;}.tf-page .tf-tops-label{flex:1 1 55%;}.tf-page .tf-tops-value{font-size:1rem;}',
 		'.tf-page .tf-tops-note{flex-basis:100%;margin-top:.15rem;}',

@@ -815,6 +815,9 @@ msgstr "仅统计采样时内核可见的帧。丢帧和截断指采样副本，
 msgid "TOPS tunnel returns to CPU"
 msgstr "TOPS 隧道回送 CPU（帧 · 流量）"
 
+msgid "During the latest DPDK sample"
+msgstr "最近一次 DPDK 采样期间"
+
 msgid "High NPU load, slower sampling"
 msgstr "NPU 高负载，降低采样频率"
 
