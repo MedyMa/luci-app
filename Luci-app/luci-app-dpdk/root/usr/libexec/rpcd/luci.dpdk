@@ -18,6 +18,9 @@ IP = '/usr/libexec/ip-full'
 LAB = ('dpdklab0', 'dpdklab1')
 MIRROR = 'dpdkmirror0'
 SAMPLE = '/var/run/dpdk-sample.json'
+PREFERENCE = '/etc/dpdk-monitor'
+LOCK = '/var/lock/dpdk.lock'
+RESTORE_WAIT = 60
 METHODS = {key: {} for key in ('status', 'snapshot', 'start', 'stop')}
 METHODS['monitor'] = {'source': ''}
 METHODS['lookup'] = {'mac': ''}
@@ -40,7 +43,7 @@ def service():
         raise ValueError
     instances = entry.get('instances', {})
     if not isinstance(instances, dict) or any(
-            name not in ('lab', 'monitor') or not isinstance(info, dict) or
+            name not in ('lab', 'monitor', 'restore') or not isinstance(info, dict) or
             type(info.get('running')) is not bool for name, info in instances.items()):
         raise ValueError
     lab = instances.get('lab', {}).get('running') is True
@@ -125,7 +128,7 @@ def get_source(key):
     if key not in ('lan', 'wan', MIRROR):
         raise ValueError
     row = (ports(True) if key == MIRROR else interfaces()).get(key)
-    if not row or not row['sample'] or not row['index']:
+    if not row or not row['sample'] or type(row['index']) is not int or row['index'] <= 0:
         raise ValueError
     return row
 
@@ -349,6 +352,57 @@ def observe(stack, path):
         return None
 
 
+def saved_source():
+    # Never evaluate a backup as shell, or trust a saved device name/index.
+    try:
+        fd = os.open(PREFERENCE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as f:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                return {b'lan\n': 'lan', b'wan\n': 'wan'}.get(f.read(5))
+    except OSError:
+        pass
+    return None
+
+
+def remember(key):
+    if key not in ('lan', 'wan') or saved_source() == key:
+        return
+    # In-place package upgrades can skip rc.common enable. r25 had no START.
+    run(INIT, 'enable')
+    tmp = PREFERENCE + '.' + os.urandom(8).hex()
+    with open(tmp, 'xb') as f:
+        try:
+            f.write((key + '\n').encode('ascii'))
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, PREFERENCE)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+
+
+def restore():
+    key = saved_source()
+    if not key:
+        return
+    # Do not hold the RPC lock while waiting for netifd. A manual stop
+    # during this window cancels the request before a sampler is launched.
+    end = time.monotonic() + RESTORE_WAIT
+    while time.monotonic() < end and saved_source() == key:
+        try:
+            get_source(key)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            time.sleep(1)
+            continue
+        with open(LOCK, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if time.monotonic() < end and saved_source() == key:
+                call('monitor', {'source': key})
+        return
+
+
 def monitor_loop(key):
     import signal
     stopping = False
@@ -362,6 +416,7 @@ def monitor_loop(key):
     load = load_at = None
     tmp = SAMPLE + '.' + str(os.getpid())
     row = get_source(key)
+    first = True
     prefix = [IP, 'netns', 'exec', 'dpdklab'] if key == MIRROR else []
     try:
         while not stopping:
@@ -461,7 +516,31 @@ def monitor_loop(key):
                         name=row['name'], index=row['index'], stats=stats)
             with open(tmp, 'w') as f:
                 json.dump(data, f)
-            os.replace(tmp, SAMPLE)
+            if first and key != MIRROR:
+                # Never let a late/cancelled worker re-arm a stopped service.
+                with open(LOCK, 'a') as lock:
+                    # A short, full ring can complete before the launch RPC
+                    # drops its lock. Bound the wait and yield to stop.
+                    for _ in range(20):
+                        if stopping:
+                            return
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            time.sleep(0.05)
+                    else:
+                        return
+                    current = get_source(key)
+                    if (service() != ('monitor', os.getpid()) or stopping or
+                            (current['name'], current['index']) != (row['name'], row['index']) or
+                            pair_active() or dma_reserved() or os.stat(tmp).st_size > 4096):
+                        return
+                    os.replace(tmp, SAMPLE)
+                    remember(key)
+                first = False
+            else:
+                os.replace(tmp, SAMPLE)
             pause = 30 if slow or stats.get("limited") else 10
             for _ in range(pause):
                 if stopping:
@@ -642,7 +721,7 @@ def status():
     if active and mode != 'isolated':
         blocks.append('UIO')
         mode = 'conflict'
-    return dict(mode=mode, monitor=record, ppe=ppe_snapshot() if record else None, pair_active=active, passwall=passwall_status(), eip=eip_status(),
+    return dict(mode=mode, saved_source=saved_source(), monitor=record, ppe=ppe_snapshot() if record else None, pair_active=active, passwall=passwall_status(), eip=eip_status(),
                 dma_reserved=reserved, dma_registered=dma,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
                 sampled=int(time.monotonic() * 1000),
@@ -664,6 +743,8 @@ def call(action, data):
             if s['mode'] != 'normal' or not s['engine'] or 'DMA' in s['conflicts']:
                 raise ValueError
             key = data['source']
+            if key == MIRROR and s['saved_source']:
+                raise ValueError
             get_source(key)
             try:
                 os.unlink(SAMPLE)
@@ -672,7 +753,7 @@ def call(action, data):
             run(INIT, 'start', 'monitor', key)
         elif action == 'start':
             s = status()
-            if s.get('conflicts', ['unknown']) or s['hnat'] or s['mode'] != 'normal' or not (s['engine'] and s['uio'] and s['isolated']):
+            if s['saved_source'] or s.get('conflicts', ['unknown']) or s['hnat'] or s['mode'] != 'normal' or not (s['engine'] and s['uio'] and s['isolated']):
                 raise ValueError
             if not s['ports'] or not all(s['ports'].get(k, {}).get('ready') for k in LAB):
                 raise ValueError
@@ -694,13 +775,17 @@ def call(action, data):
             except (OSError, ValueError, subprocess.SubprocessError):
                 run(INIT, 'stop')
                 raise
-        else:
+        elif service()[0] != 'normal' or pair_active():
             run(INIT, 'stop')
         if action == 'monitor':
             return {'ready': 'pending'}
         time.sleep(0.1)
         for _ in range(8):
             if service()[0] == 'normal' and not pair_active():
+                try:
+                    os.unlink(PREFERENCE)
+                except FileNotFoundError:
+                    pass
                 return {}
             time.sleep(0.15)
         raise ValueError
@@ -731,7 +816,7 @@ def main():
             data.pop("ubus_rpc_session", None)
         if sys.argv[2] in ('status', 'snapshot'):
             return dict(ok=True, **call(sys.argv[2], data))
-        with open('/var/lock/dpdk.lock', 'a') as lock:
+        with open(LOCK, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return dict(ok=True, **call(sys.argv[2], data))
     except BlockingIOError:
@@ -743,7 +828,9 @@ def main():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == 'monitor':
+    if sys.argv[1:] == ['restore']:
+        restore()
+    elif len(sys.argv) == 3 and sys.argv[1] == 'monitor':
         monitor_loop(sys.argv[2])
     else:
         print(json.dumps(main()))

@@ -34,7 +34,7 @@ for (const method of ['status','monitor','start','stop','lookup','add','del'])
 
 const modes = {
 	normal: ['普通模式', '由系统处理网络流量，保留原有路由和硬件加速。'],
-	monitor: ['旁路监测模式', '只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0，开始采样后自动验证并分类帧头，失败时由 CPU 接替。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
+	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0，开始采样后自动验证并分类帧头，失败时由 CPU 接替。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
 	isolated: ['独立网口模式', '两个无 IP 的独立网口做二层转发，绕过路由和防火墙。掉链或心跳超时自动释放，恢复后需重新启动。'],
 	full: ['完整接管模式', '自研 ePMD 直接使用双 SFP+ 的 DMA 队列。只能用独立 RAM 镜像从串口冷启动，普通固件无法在线切换。']
 };
@@ -305,13 +305,14 @@ return view.extend({
 			const target=select.value;
 			const unknown=!state.ok || !['normal','isolated','monitor','conflict'].includes(state.mode);
 			const full=target==='full';
-			const running=!!allowed.stop;
+			const running=!!allowed.stop && state.mode!=='normal';
+			const cancel=!running && !!allowed.stop && target==='normal';
 			// Browsing a different mode must never stop the active service.
-			const stop=running && (target==='normal'||target===state.mode);
+			const stop=cancel || (running && (target==='normal'||target===state.mode));
 			const key=full?'':stop?'stop':target==='isolated'?'start':target==='monitor'?'monitor':'';
 			const reason=full?'':unknown?'无法读取服务状态，请刷新重试。':!writable?'只有管理权限可以切换模式。':
 				running&&!stop?'切换前，请先选择普通模式并停止当前服务。':
-				stop||!key?'':!state.engine?'转发程序不可用。':
+				stop||!key?'':state.saved_source&&(key==='start'||source.value==='dpdkmirror0')?'请先在普通模式取消自动恢复。':!state.engine?'转发程序不可用。':
 				key==='monitor'&&!allowed.monitor?'请选择已连接的以太网接口，并检查 DMA 所有权。':
 				key==='start'&&state.conflicts?.length?'资源冲突，当前启用了 '+state.conflicts.join('、')+'。':
 				key==='start'&&!state.uio?'需要匹配的双口 UIO 驱动。':
@@ -331,7 +332,7 @@ return view.extend({
 				apply.removeAttribute('aria-controls');
 			}
 			setText(apply,busy?'处理中':full?(guide.hidden?'启动指引':'收起指引'):unknown?'状态未知':!writable?'只读':
-				stop?'恢复普通模式':running?'请先停止':target==='normal'?'已应用':reason?'未就绪':
+				cancel?'取消自动恢复':stop?'恢复普通模式':running?'请先停止':target==='normal'?'已应用':reason?'未就绪':
 				key==='monitor'?'启动监测':'启动转发');
 		}
 		function draw() {
@@ -388,7 +389,7 @@ return view.extend({
 			}
 			const keys=(online?names:['lan','wan','dpdkmirror0']).filter(k=>all[k]);
 			const last=source.value;
-			const selected=monitoring?c.monitor?.source:last;
+			const selected=monitoring?c.monitor?.source:(last||c.saved_source);
 			const signature=JSON.stringify(keys.map(k=>[k,all[k].name]));
 			if (c.ports && source.dataset.signature!==signature) {
 				source.replaceChildren(...keys.map(k=>E('option',{value:k},k===all[k].name?k:k.toUpperCase()+' · '+all[k].name)));
@@ -408,7 +409,7 @@ return view.extend({
 			}
 			if (headline.textContent!==current) headline.textContent=current;
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
-			badge.textContent=!known?'':online?(active?'双口已接入':'检查链路后重启转发'):monitoring?(c.monitor?'采样中':'等待中'):'';
+			badge.textContent=!known?'':online?(active?'双口已接入':'检查链路后重启转发'):monitoring?(c.monitor?'采样中':'等待中'):c.saved_source?'下次启动恢复 '+c.saved_source.toUpperCase()+' 监测':'';
 			if (c.mode==='conflict' && !dirty) select.value='normal';
 			if (known && (!dirty || select.value===c.mode)) {
 				if (select.value!==c.mode) select.value=c.mode;
@@ -534,7 +535,7 @@ return view.extend({
 			npu.textContent=c.npu==='full'?'表已满':'有空位';
 			allowed={monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
 				start:c.mode==='normal'&&!c.hnat&&!blocks.length&&c.engine&&c.isolated&&c.uio&&pairReady,
-				stop:['monitor','isolated','conflict'].includes(c.mode),lookup:filter,add:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU'),
+				stop:['monitor','isolated','conflict'].includes(c.mode)||(c.mode==='normal'&&!!c.saved_source),lookup:filter,add:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU'),
 				del:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU')};
 			for (const [k,b] of Object.entries(buttons))
 				b.disabled=busy||!c.ok||!allowed[k]||(!writable&&k!=='lookup');
@@ -568,7 +569,8 @@ return view.extend({
 					args.push(addr);
 					if (key!=='lookup') args.push(Number(port.value));
 				}
-				if (confirm && !window.confirm(confirm+(args.length?'\n'+args.join(' · 逻辑位 '):''))) return;
+				const question=key==='stop'&&state.mode==='normal'?'确认取消开机自动恢复旁路监测？':confirm;
+				if (question && !window.confirm(question+(args.length?'\n'+args.join(' · 逻辑位 '):''))) return;
 				busy=true;serial++;renderMode();
 				for (const b of Object.values(buttons)) b.disabled=true;
 				mac.disabled=port.disabled=true;
