@@ -47,8 +47,8 @@ return view.extend({
 		const txMode=E('select',{'aria-label':'Trojan 发送策略'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
 		const graph = div('ei-graph');
-		const root = div('ei-page',[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r2'}),
+		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r3'}),
 			div('ei-card ei-top',[
 				div('ei-row',[div('ei-id',[div('ei-chip','AES'),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988  ·  AES-GCM')])]),field('actual','span')]),
 				div('ei-controls',[mode,apply]),note,
