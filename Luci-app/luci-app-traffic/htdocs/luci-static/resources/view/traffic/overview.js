@@ -251,6 +251,62 @@ function rememberNames(s) {
 /* A row is only worth drawing when something was actually measured. */
 function hasTraffic(item) { return (item.down + item.up) > 0; }
 
+/* Observers have independent scopes and cannot be summed as Wi-Fi traffic.
+ * Keep an absent or inconsistent optional group distinct from a measured zero. */
+function wifiMirrorCoverage(s) {
+	var valid = function(n, max) { return Number.isSafeInteger(n) && n >= 0 && n <= max; };
+	var q = s.mirror_observation;
+	var usable = function(k) { return !q || q[k] === 'valid' || q[k] === 'limited'; };
+	var p = usable('ingress') && s.path_l2, c = usable('ppe') && s.ppe_copies;
+	var t = usable('tdma') && (!s.rx_observer || s.rx_observer === 'sampled') && s.tdma_rx;
+	var ingress = p && valid(p.frames, 128) && valid(p.wdma, p.frames) ? p.wdma : null;
+	// The path reader also returns an empty Wi-Fi slot when the copy
+	// reader was busy. Require independent evidence of its window.
+	var observed = c && valid(c.observed, 4096) && valid(c.sampled, c.observed) &&
+		valid(c.keepalive, c.observed) && c.observed === c.keepalive + c.sampled && valid(c.wdma, c.observed);
+	var ppe = usable('wifi') && observed && ingress !== null && valid(p.wifi, Math.min(32, c.wdma)) &&
+		p.frames + p.wifi <= 128 && valid(p.wifi_sampled, Math.min(p.wifi, c.sampled)) &&
+		p.wifi - p.wifi_sampled <= c.keepalive ? p.wifi_sampled : null;
+	var tdma = t && ((t.valid_rings === undefined && t.attempted_rings === undefined) ||
+		(valid(t.attempted_rings, Math.min(4, t.attempts)) && valid(t.valid_rings, t.attempted_rings) && t.valid_rings > 0)) &&
+		valid(t.attempts, 2048) && t.attempts > 0 && valid(t.frames, t.attempts) &&
+		valid(t.rejected, t.attempts - t.frames) && (t.frames > 0 || !(t.rejected || t.partial)) &&
+		valid(t.wdma, t.frames) && valid(t.from_wdma, t.wdma) && valid(t.to_wdma, t.wdma) &&
+		valid(t.both, Math.min(t.from_wdma, t.to_wdma)) &&
+		t.from_wdma + t.to_wdma - t.both === t.wdma;
+	return [ ingress, ppe, tdma ? t.from_wdma : null, tdma ? t.to_wdma : null ];
+}
+
+// These are observation windows, not a ratio of captured traffic.
+function mirrorQuality(s) {
+	var q = s.mirror_observation, t = s.tdma_rx;
+	var states = { valid: _('Valid window'), limited: _('Limited'), idle: _('No attempts'),
+		incomplete: _('No valid samples'), invalid: _('Invalid window'), unavailable: _('Unavailable'),
+		local: _('Disabled'), throttled: _('Load protection'), load_unknown: _('Awaiting load') };
+	var labels = [ _('Ingress'), 'PPE', _('Wi-Fi copies'), 'TDMA' ];
+	var keys = ['ingress', 'ppe', 'wifi', 'tdma'];
+	var reasons = [];
+	if (s.limited) reasons.push(_('Sample limit reached'));
+	if (s.socket_drops > 0) reasons.push(_('Capture socket drops'));
+	if (s.reduced) reasons.push(_('Load protection'));
+	if (q && (q.ingress === 'limited' || q.ppe === 'limited' || (s.path_l2 && s.path_l2.wifi === 32) || (t && t.limit_rings)))
+		reasons.push(_('Window limit'));
+	if (t && (t.partial || t.rejected)) reasons.push(_('Interrupted or rejected'));
+	var limited = s.limited || s.reduced || s.socket_drops > 0 || (q && keys.some(function(k) { return q[k] === 'limited' || q[k] === 'throttled'; }));
+	var missingDirection = q && (q.tdma === 'valid' || q.tdma === 'limited') && wifiMirrorCoverage(s)[2] === null;
+	var gaps = q && (missingDirection || keys.some(function(k) { return q[k] !== 'valid' && q[k] !== 'limited'; }));
+	var status = gaps ? _('Observer gaps') : limited ? _('Limited sampling') : !q ? _('Samples only') : _('Valid window');
+	var parts = keys.map(function(k) {
+		return q && Object.prototype.hasOwnProperty.call(states, q[k]) ? states[q[k]] : '—';
+	});
+	if (missingDirection) parts[3] = _('Direction unavailable');
+	if (q && t && Number.isInteger(t.valid_rings) && t.valid_rings >= 0 && t.valid_rings <= 4 &&
+	    Number.isInteger(t.attempted_rings) && t.attempted_rings >= t.valid_rings && t.attempted_rings <= 4)
+		parts[3] += ' · ' + _('Valid queues') + ' ' + t.valid_rings + '/4';
+	var info = q ? labels.map(function(label, i) { return label + ' ' + parts[i]; }) : [];
+	return [status, info.concat(reasons).join(' · '), [parts[0], parts[2], parts[3], parts[3]]];
+}
+
 function fmtBytes(n) {
 	n = Number(n) || 0;
 	var units = [ 'B', 'KiB', 'MiB', 'GiB', 'TiB' ], i = 0;
@@ -1395,6 +1451,9 @@ return view.extend({
 			if (this.mirrorCard !== card || !this.mirrorFields) return;
 			setText(this.topsReturnsEl, '—');
 			this.mirrorFields.caption.textContent = _('Snapshot out of date');
+			setText(this.mirrorFields.status, '—');
+			this.mirrorFields.quality.forEach(function(v) { setText(v, '—'); });
+			setText(this.mirrorFields.hint, _('Samples may overlap and do not count toward traffic totals.'));
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
 		}, this);
 		var stop = L.bind(function() {
@@ -1412,12 +1471,13 @@ return view.extend({
 			var age = r && r.age_ms + performance.now() - started;
 			if (!s || r.ok !== true || !['lan', 'wan', 'dpdkmirror0'].includes(r.source) ||
 			    typeof r.name !== 'string' || !/^[\w.-]{1,15}$/.test(r.name) ||
-			    !Number.isInteger(r.age_ms) || r.age_ms < 0 || age >= 8000 ||
+			    !Number.isInteger(r.age_ms) || r.age_ms < 0 ||
 			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {
 				    return Number.isSafeInteger(s[k]) && s[k] >= 0;
 			    }) || s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
 			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) return;
 
+			if (age >= 8000) return stale();
 			var caption = r.name + ' · ' + s.duration_ms + ' ms' +
 				(s.limited ? ' · ' + _('Sample limit reached') : '');
 			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
@@ -1455,6 +1515,11 @@ return view.extend({
 				[_('Active PPE slots'), ppe ? hw.poll_active_owned_slots : '—'],
 				[_('PPE read errors (cumulative)'), ppe ? hw.read_error : '—']);
 			if (ppe && (hw.paused || hw.quarantine)) caption += ' · ' + _('PPE accounting interrupted');
+			var coverage = wifiMirrorCoverage(s), wifiStart = metrics.length;
+			[ _('WDMA observed at kernel ingress'), _('PPE Wi-Fi samples (excluding keepalives)'),
+			  _('TDMA observed from Wi-Fi'), _('TDMA observed toward Wi-Fi') ].forEach(function(label, i) {
+				metrics.push([label, coverage[i] === null ? '—' : coverage[i]]);
+			});
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
@@ -1464,23 +1529,27 @@ return view.extend({
 			var fields = this.mirrorFields;
 			if (!fields || fields.card !== card) {
 				fields = this.mirrorFields = { card: card, values: [],
+					status: el('span', { 'class': 'tf-mirror-status' }),
+					quality: [],
 					caption: el('span', { 'class': 'tf-tops-subtitle' }) };
-				var hint = el('span', { 'class': 'tf-mirror-tip', id: 'tf-mirror-tip', role: 'tooltip' },
-					[ _('Only frames visible during sampling. Drops and truncation refer to captured copies. VLAN may overlap other counts. Excluded from WAN and application totals.') ]);
+				var hint = fields.hint = el('span', { 'class': 'tf-mirror-tip', id: 'tf-mirror-tip', role: 'tooltip' },
+					[ _('Samples may overlap and do not count toward traffic totals.') ]);
 				var help = el('button', { 'class': 'tf-mirror-help', type: 'button', 'aria-describedby': 'tf-mirror-tip',
 					'aria-label': _('DPDK passive sample'), 'aria-expanded': 'false' }, [ 'ⓘ' ]);
-				var anchor = el('span', { 'class': 'tf-mirror-anchor' }, [ help, hint ]);
+				var anchor = el('span', { 'class': 'tf-mirror-anchor' }, [ help ]);
 				var pinned = false;
-				// Both offsets are relative to the header, not the page or a scrolling LuCI panel.
+				// Keep the hint above the sampling grid. When the card is at
+				// the top of the viewport, use a separate line in its header.
 				function placeHint() {
-					var rect = help.getBoundingClientRect(), above = rect.top - 8, below = window.innerHeight - rect.bottom - 8;
-					hint.style.maxHeight = Math.max(0, above, below) + 'px';
+					if (hint.hidden) return;
+					var header = anchor.parentNode;
+					var above = header.getBoundingClientRect().top >= hint.offsetHeight + 12;
+					hint.classList.toggle('tf-above', above);
 					var left = help.offsetLeft + (help.offsetWidth - hint.offsetWidth) / 2;
-					hint.style.left = Math.max(0, Math.min(left, anchor.parentNode.clientWidth - hint.offsetWidth)) + 'px';
-					hint.style.top = help.offsetTop + (hint.offsetHeight > below && above > below ? -hint.offsetHeight : help.offsetHeight) + 'px';
+					hint.style.left = above ? Math.max(0, Math.min(left, header.clientWidth - hint.offsetWidth)) + 'px' : '';
 				}
 				function dismiss(e) {
-					if (e.key === 'Escape' || (e.type === 'pointerdown' && !anchor.contains(e.target))) closeHint();
+					if (e.key === 'Escape' || (e.type === 'pointerdown' && !anchor.contains(e.target) && !hint.contains(e.target))) closeHint();
 				}
 				function showHint(on) {
 					hint.hidden = !on;
@@ -1494,32 +1563,48 @@ return view.extend({
 				}
 				function closeHint() { pinned = false; showHint(false); }
 				fields.closeHint = closeHint;
+				fields.placeHint = placeHint;
 				hint.hidden = true;
 				anchor.addEventListener('pointerenter', function(e) { if (e.pointerType === 'mouse') showHint(true); });
 				anchor.addEventListener('pointerleave', function() { if (!pinned) showHint(false); });
 				help.addEventListener('focus', function() { showHint(true); });
 				help.addEventListener('click', function() { help.focus({ preventScroll: true }); pinned = !pinned; showHint(pinned); });
 				help.addEventListener('blur', closeHint);
+				function metric(pair) {
+					var value = el('b', { 'class': 'tf-tops-value' });
+					fields.values.push(value);
+					var content = [ el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value ];
+					if (fields.values.length > wifiStart) {
+						var status = el('span', { 'class': 'tf-mirror-quality' });
+						fields.quality.push(status);
+						content.push(status);
+					}
+					return el('div', { 'class': 'tf-tops-metric' }, content);
+				}
 				dom.content(card, [
 					el('div', { 'class': 'tf-tops-head tf-mirror-head' }, [
 						el('div', { 'class': 'tf-tops-title', role: 'heading', 'aria-level': '3' }, [ _('DPDK passive sample') ]),
-						anchor, fields.caption
+						anchor, fields.caption, hint
 					]),
-					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(function(pair) {
-						var value = el('b', { 'class': 'tf-tops-value' });
-						fields.values.push(value);
-						return el('div', { 'class': 'tf-tops-metric' }, [
-							el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value
-						]);
-					}))
+					el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(0, wifiStart).map(metric)),
+					el('details', { 'class': 'tf-mirror-wifi' }, [
+						el('summary', {}, [ _('Wi-Fi path samples (system-wide)'), fields.status ]),
+						el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(wifiStart).map(metric))
+					])
 				]);
 			}
+			var quality = mirrorQuality(s);
+			setText(fields.status, quality[0]);
+			fields.quality.forEach(function(v, i) { setText(v, quality[2][i]); });
+			setText(fields.hint, (quality[1] ? quality[1] + ' · ' : '') +
+				_('Samples may overlap and do not count toward traffic totals.'));
 			if (fields.caption.textContent !== caption) fields.caption.textContent = caption;
 			metrics.forEach(function(pair, i) {
 				var text = String(pair[1]);
 				if (fields.values[i].textContent !== text) fields.values[i].textContent = text;
 			});
 			if (card.style.display === 'none') card.style.display = '';
+			fields.placeHint();
 			clearTimeout(this.mirrorExpiry);
 			clearTimeout(this.mirrorRemoval);
 			this.mirrorExpiry = setTimeout(stale, 8000 - age);
@@ -2787,7 +2872,14 @@ function injectCss() {
 		'.tf-page button.tf-mirror-help:hover,.tf-page button.tf-mirror-help[aria-expanded="true"]{color:var(--tf-down);background:var(--tf-chip);}',
 		'.tf-page button.tf-mirror-help:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
 		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
-		'.tf-page .tf-mirror-tip{position:absolute;z-index:30;width:23rem;max-width:100%;overflow:auto;overflow-wrap:anywhere;white-space:normal;',
+		'.tf-page .tf-mirror-wifi{border-top:1px solid var(--tf-card-brd);font-size:.85rem;}',
+		'.tf-page .tf-mirror-wifi>summary{padding:.7rem 0;cursor:pointer;font-weight:600;color:var(--tf-fg);}',
+		'.tf-page .tf-mirror-status{float:right;margin-left:.4rem;color:var(--tf-dim);font-size:.78rem;font-weight:500;}',
+		'.tf-page .tf-mirror-quality{display:block;color:var(--tf-dim);font-size:.76rem;line-height:1.5;min-height:1.5em;overflow-wrap:anywhere;}',
+		'@media(max-width:39rem){.tf-page .tf-mirror-quality{flex-basis:100%;}}',
+		'.tf-page .tf-mirror-wifi>summary:focus-visible{outline:2px solid var(--tf-down);}',
+		'.tf-page .tf-mirror-tip.tf-above{position:absolute;bottom:calc(100% + 6px);z-index:30;}',
+		'.tf-page .tf-mirror-tip{flex:none;width:23rem;box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;white-space:normal;',
 		'background:var(--tf-menu);color:var(--tf-fg);font-size:.82rem;line-height:1.6;padding:.6rem .8rem;',
 		'border:1px solid var(--tf-line);border-radius:.7rem;box-shadow:var(--tf-shadow);}',
 		'.tf-page .tf-tops-title{font-size:1.05rem;font-weight:650;line-height:1.5;}',

@@ -645,3 +645,9 @@ Not installed, but shipped in the repository for regeneration and verification:
 | `tools/build-catalog.js` | rebuild both catalogues and the icon set from upstream |
 | `tools/collector-selftest.sh` | offline regression: every attribution path, the box's own addresses, the state schema |
 | `tools/page-render-selftest.js` | offline rendering check (SVG namespace, chart, status strip) |
+
+### Wi-Fi 镜像观察
+
+DPDK 旁路采样卡片默认折叠无线统计。展开后可分别查看内核入口、已有 PPE 采样副本和 TDMA 的 WDMA 来源与目的帧数。有效空窗口显示 0，缺测或过期显示 —。这些观察值可能重叠，不计入 WAN、应用或站点流量。刷新保留展开状态。
+
+r23 在折叠栏显示观察状态。展开后每项显示其窗口状态，悬浮或点击信息按钮可查看限制原因。TDMA 的有效队列数仅代表本轮有可靠观测的队列，不能用于估算流量覆盖率。旧版数据缺少方向时不会将其补零。可在源码目录使用 Node.js 运行 `node tools/mirror-selftest.cjs`，存在同级 DPDK 源码时会调用 Python 3 加载其 RPC 解析器核对两页。

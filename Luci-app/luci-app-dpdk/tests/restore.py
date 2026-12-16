@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 import fcntl
 import json
+from io import StringIO
 import os
 import runpy
 import signal
@@ -106,6 +107,36 @@ class Restore(unittest.TestCase):
                 self.assertEqual([r['stats']['rx_observer'] for r in seen], ['load_unknown', state])
                 paths = [c.args[1] for c in self.r['observe'].call_args_list]
                 self.assertEqual(paths.count('/proc/npu/mirror-rx'), int(state == 'unavailable'))
+
+    def test_rx_window_round_trip(self):
+        # The first sample has no load history. Subsequent windows are
+        # independently observed, including idle and incomplete snapshots.
+        self.r.update(live_load=lambda: 0, npu_load=lambda: (0, 15), ppe_snapshot=lambda: None)
+        rows = iter(['0' + ' 0' * 11, '0 1 0 0 0 0 0 0 0 0 1 1',
+                     '0 1 0 0 0 0 0 0 0 0 0 1', '0 2 1 64 0 1 1 0 0 0 0 2'])
+        def observer(stack, path):
+            if path.endswith('mirror-rx'):
+                data = [next(rows)] + [str(i) + ' 0' * 11 for i in (1, 2, 3)]
+                return StringIO('# tdma-rx-v1 ' + self.r['RX_FIELDS'] + '\n' + '\n'.join(data) + '\n')
+        snapshots = {}
+        def advance(duration):
+            self.clock += duration
+            row = self.r['current_sample'](os.getpid())
+            self.assertEqual(row['stats'], self.r['snapshot']()['stats'])
+            snapshots[row['time']] = row['stats']
+            if len(snapshots) == 5:
+                raise StopIteration
+        self.r['observe'] = observer
+        self.r['time'].sleep = advance
+        with self.assertRaises(StopIteration):
+            self.r['monitor_loop']('lan')
+        self.assertEqual([s['rx_observer'] for s in snapshots.values()],
+                         ['load_unknown', 'idle', 'incomplete', 'sampled', 'sampled'])
+        self.assertEqual([s['mirror_observation']['tdma'] for s in snapshots.values()],
+                         ['load_unknown', 'idle', 'incomplete', 'limited', 'limited'])
+        self.assertEqual(self.r['snapshot']()['stats']['tdma_rx']['frames'], 1)
+        self.clock += 8
+        self.assertNotIn('stats', self.r['snapshot']())
 
     def test_first_sample_racing_launch(self):
         with patch.object(fcntl, 'flock', side_effect=[BlockingIOError(), None]) as lock:

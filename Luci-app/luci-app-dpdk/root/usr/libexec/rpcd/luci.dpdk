@@ -293,7 +293,7 @@ def hardware_counts(copies, rx, paths=None):
             pass
     if rx is not None:
         try:
-            totals = {}
+            totals = dict(attempted_rings=0, valid_rings=0)
             for i, r in enumerate(observer_rows(rx, 'tdma-rx', RX_FIELDS, 4, WIFI_RX, RX_QUALITY)):
                 n = r['frames']
                 if (r['ring'] != i or not n + r['rejected'] <= r['attempts'] <= 512 or
@@ -316,8 +316,16 @@ def hardware_counts(copies, rx, paths=None):
                 if 'peak_pending' in r:
                     if (r['peak_pending'] > 51 or (n and not r['peak_pending']) or
                             not r['rejected'] <= r['partial'] <= r['attempts'] or
-                            (not r['attempts'] and (r['cycles'] or r['peak_pending']))):
+                            (not r['attempts'] and r['peak_pending'])):
                         raise ValueError
+                # A generation mismatch is returned as an all-zero ring.
+                # Count only rings with frames or a clean empty observation.
+                if not r['attempts'] and r['cycles']:
+                    raise ValueError
+                if r['attempts']:
+                    totals['attempted_rings'] += 1
+                    if n or not (r['rejected'] or r.get('partial')):
+                        totals['valid_rings'] += 1
                 totals['limit_rings'] = totals.get('limit_rings', 0) + (r['attempts'] == 512)
                 for k, value in r.items():
                     if k == 'peak_pending':
@@ -343,6 +351,41 @@ def hardware_counts(copies, rx, paths=None):
         except (OSError, ValueError):
             pass
     return result
+
+
+def observation(hardware, copies, paths, rx_state):
+    # A zero-filled Wi-Fi slot does not establish that the PPE reader ran.
+    c = hardware.get('ppe_copies')
+    p = hardware.get('path_l2')
+    t = hardware.get('tdma_rx')
+    ingress = 'unavailable' if paths is None else 'invalid'
+    if p:
+        ingress = 'limited' if p['frames'] + p.get('wifi', 0) == 128 else 'valid'
+    ppe = 'unavailable' if copies is None else 'invalid'
+    if c:
+        ppe = 'limited' if c['observed'] == 4096 else 'valid'
+    wifi = 'unavailable'
+    if c and p and 'wifi' in p:
+        w = p['wifi']
+        if (w > c['wdma'] or p['wifi_sampled'] > c['sampled'] or
+                w - p['wifi_sampled'] > c['keepalive'] or
+                p['wifi_ipv4'] > c['ipv4'] or w - p['wifi_ipv4'] > c['ipv6']):
+            wifi = 'invalid'
+        elif w == 32 or ppe == 'limited' or w < c['wdma'] or c['unmatched']:
+            wifi = 'limited'
+        else:
+            wifi = 'valid'
+    tdma = rx_state
+    if t:
+        if not t['attempted_rings']:
+            tdma = 'idle'
+        elif not t['frames'] and (t['rejected'] or t.get('partial')):
+            tdma = 'incomplete'
+        elif t['limit_rings'] or t['rejected'] or t.get('partial') or t['valid_rings'] < 4:
+            tdma = 'limited'
+        else:
+            tdma = 'valid'
+    return dict(ingress=ingress, ppe=ppe, wifi=wifi, tdma=tdma)
 
 
 def observe(stack, path):
@@ -473,7 +516,10 @@ def monitor_loop(key):
             for field in ('tdma_rx', 'ppe_copies', 'path_l2'):
                 stats.pop(field, None)
             stats.update(hardware)
-            stats['rx_observer'] = 'sampled' if 'tdma_rx' in hardware else rx_state
+            quality = observation(hardware, copies, paths, rx_state)
+            stats['mirror_observation'] = quality
+            stats['rx_observer'] = ('sampled' if quality['tdma'] in ('valid', 'limited')
+                                    else quality['tdma'])
             delta = returned(before, returns())
             if stopping:
                 break
@@ -521,7 +567,7 @@ def monitor_loop(key):
             data = dict(pid=os.getpid(), time=int(time.monotonic()*1000), source=key,
                         name=row['name'], index=row['index'], stats=stats)
             with open(tmp, 'w') as f:
-                json.dump(data, f)
+                json.dump(data, f, separators=(',', ':'))
             if first and key != MIRROR:
                 # Never let a late/cancelled worker re-arm a stopped service.
                 with open(LOCK, 'a') as lock:

@@ -16,7 +16,9 @@ function npuPercent(milli) {
 }
 
 async function readStatus() {
+	const started=performance.now();
 	const s=await api.status().catch(()=>null);
+	if (s?.monitor) s.sampleStarted=started;
 	if (s?.ok && s.mode==='normal') {
 		s.npu_milli=null;
 		const u=await getUsage().catch(()=>null);
@@ -98,6 +100,80 @@ function bytes(n) {
 	while (n >= 1024 && unit < 5) { n /= 1024; unit++; }
 	return num(n) + ' ' + ['B','KiB','MiB','GiB','TiB','PiB'][unit];
 }
+function hardwarePathLines(m) {
+	const detail=[];
+	if (!m) return detail;
+	const count=n=>valid(n)?num(n):'—';
+	const remaining=(n,v)=>valid(n)&&valid(v)&&v<=n?count(n-v):'—';
+	const directions=r=>'来源 WDMA '+count(r.from_wdma)+' · 目的 WDMA '+count(r.to_wdma)+
+		' · 双端 WDMA '+count(r.both);
+	const q=m.mirror_observation;
+	const usable=k=>!q || ['valid','limited'].includes(q[k]);
+	const p=usable('ingress') && m.path_l2, c=usable('ppe') && m.ppe_copies, r=m.tdma_rx;
+	const status={valid:'有效',limited:'受限',unavailable:'缺测',invalid:'无效',
+		idle:'无观察机会',incomplete:'无有效样本',local:'未启用',throttled:'负载保护',load_unknown:'等待负载'};
+	if (q) detail.push('入口 '+(status[q.ingress]||'—')+' · PPE '+(status[q.ppe]||'—')+
+		' · 无线副本 '+(status[q.wifi]||'—')+' · TDMA '+(status[q.tdma]||'—'));
+	if (valid(p?.frames)) {
+		detail.push('内核可见入口 '+count(p.frames)+' 帧 · QDMA '+count(p.qdma)+
+			' · WDMA '+count(p.wdma)+' · CX0 校验 '+count(p.verified)+
+			' · 仅 CPU '+remaining(p.frames,p.verified));
+	}
+	const observed=valid(c?.observed) && c.observed<=4096 && valid(c.sampled) && valid(c.keepalive) &&
+		c.observed===c.keepalive+c.sampled && valid(c.wdma) && c.wdma<=c.observed;
+	if (observed) {
+		detail.push('PPE 已有副本 '+count(c.observed)+' 帧 · 保活 '+count(c.keepalive)+
+			' · 采样 '+count(c.sampled)+' · QDMA 路径 '+count(c.qdma)+
+			' · WDMA 路径 '+count(c.wdma)+' · 重叠 '+count(c.both)+' · 未归属 '+count(c.unmatched));
+	}
+	// A path window can be open without a PPE copy observer. Its zeroed
+	// Wi-Fi counters in that case are not measurements.
+	const wifi=usable('wifi') && observed && valid(p?.wifi) && p.wifi<=32 && p.wifi<=c.wdma &&
+		valid(p.frames) && valid(p.wdma) && p.wdma<=p.frames && p.frames+p.wifi<=128 && valid(p.wifi_sampled) &&
+		p.wifi_sampled<=Math.min(p.wifi,c.sampled) && p.wifi-p.wifi_sampled<=c.keepalive;
+	if (wifi) {
+		detail.push('PPE 副本中的 Wi-Fi 样本 '+count(p.wifi)+' 帧 · 其中采样副本 '+count(p.wifi_sampled)+
+			' · CX0 校验 '+count(p.wifi_verified)+' · 仅 CPU '+remaining(p.wifi,p.wifi_verified),directions(p));
+	} else if (p || c || q) {
+		detail.push('PPE 副本中的 Wi-Fi 样本 —');
+	}
+	if (valid(r?.attempts) && (!m.rx_observer || ['sampled','idle','incomplete'].includes(m.rx_observer))) {
+		if (valid(r.attempted_rings) && r.attempted_rings<=4 && valid(r.valid_rings) && r.valid_rings<=r.attempted_rings)
+			detail.push('TDMA 队列 · 已检查 '+r.attempted_rings+'/4 · 有效 '+r.valid_rings+'/4');
+		const rings=r.valid_rings===undefined && r.attempted_rings===undefined ||
+			valid(r.valid_rings) && r.valid_rings>0 && valid(r.attempted_rings) &&
+			r.valid_rings<=r.attempted_rings && r.attempted_rings<=Math.min(4,r.attempts);
+		const measured=usable('tdma') && rings && (!m.rx_observer || m.rx_observer==='sampled') &&
+			r.attempts>0 && r.attempts<=2048 && valid(r.frames) &&
+			valid(r.rejected) && r.frames+r.rejected<=r.attempts &&
+			(r.frames>0 || !(r.rejected || r.partial));
+		detail.push(measured ? 'TDMA 接收队列观察 '+count(r.frames)+' 帧 · '+bytes(r.bytes)+
+			' · QDMA '+count(r.qdma)+' · WDMA '+count(r.wdma)+' · 跳过异常 '+count(r.rejected) :
+			r.attempts ?
+			'TDMA 接收队列观察 — · 无有效样本 · 跳过异常 '+count(r.rejected) :
+			'TDMA 接收队列观察 · 本轮无观察机会');
+		if (measured && valid(r.wifi_bytes) && valid(r.wdma) && r.wdma<=r.frames &&
+		    [r.from_wdma,r.to_wdma,r.both].every(valid) && r.both<=Math.min(r.from_wdma,r.to_wdma) &&
+		    r.from_wdma+r.to_wdma-r.both===r.wdma) {
+			detail.push('TDMA 中的 Wi-Fi 路径 '+count(r.wdma)+' 帧 · '+bytes(r.wifi_bytes)+
+				' · IPv4 '+count(r.wifi_ipv4)+' · IPv6 '+count(r.wifi_ipv6)+
+				' · ARP '+count(r.wifi_arp)+' · VLAN '+count(r.wifi_vlan),directions(r));
+		} else if (measured) {
+			detail.push('TDMA 无线方向 —');
+		}
+		if (r.attempts && valid(r.peak_pending))
+			detail.push('单环最大待收 '+count(r.peak_pending)+' / 51 · 提前结束 '+count(r.partial)+' 次');
+		if (r.limit_rings || r.partial || r.rejected)
+			detail.push((r.limit_rings ? count(r.limit_rings)+' 个队列达到采样上限 · ' : '')+
+				'本轮可能漏采，主链路丢包需单独核对');
+	} else if (m.rx_observer!=='local') {
+		const reason={load_unknown:'等待有效负载',throttled:'负载达到 95%，暂停观察',
+			unavailable:'观察器未就绪或忙',invalid:'本轮数据无效'};
+		detail.push('TDMA 接收队列观察 · '+(reason[m.rx_observer]||'本轮无数据'));
+	}
+	return detail;
+}
+
 function rate(n) {
 	return n == null ? '—' : n < 1 ? num(n * 1000) + ' kbps' :
 		n >= 1000 ? (n / 1000).toFixed(2) + ' Gbps' : num(n) + ' Mbps';
@@ -140,7 +216,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r28'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r30'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
 		return Promise.all([readStatus(), ready]).then(r=>r[0]);
@@ -180,8 +256,10 @@ return view.extend({
 		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
 		const sampleValues=sampleLabels.map(()=>label('—'));
 		const metrics=div('dp-flow-grid'), rules=div('dp-rules');
+		const pathScope='全机抽样，来源可能重叠，不计入接口流量。';
 		const quality=help('截断帧数','等待采样'), pathsHelp=help('硬件路径','等待采样');
-		const hardware=div('dp-observation',[label('硬件路径'),pathsHelp.host]);
+		const observationLabel=label('硬件路径 · 仅抽样');
+		const hardware=div('dp-observation',[observationLabel,pathsHelp.host]);
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
 		const guardText=div(''), eipText=div('');
 		function panel(name,title,status,children) {
@@ -387,7 +465,25 @@ return view.extend({
 			plot.append(graph);
 			chart.append(div('dp-scale',[axis,plot]),div('dp-time',[label(range/60+' 分钟前'),label('现在')]));
 		}
+		let expiry;
 		function update(s) {
+			clearTimeout(expiry);
+			// Re-rendering the same status must not extend its lifetime.
+			if (s?.mode==='monitor' && s.monitor) {
+				if (!Number.isFinite(s.sampleStarted)) s={...s,sampleStarted:performance.now()};
+				const age=s.monitor.age_ms;
+				const remaining=valid(age) ? 8000-age-(performance.now()-s.sampleStarted) : 0;
+				if (remaining<=0) s={...s,monitor:null,ppe:null,npu_milli:null};
+				else {
+					expiry=setTimeout(()=>{
+						if (page.isConnected && state===s) {
+							const stamp=updated.textContent;
+							update({...s,monitor:null,ppe:null,npu_milli:null});
+							updated.textContent=stamp;
+						}
+					},remaining);
+				}
+			}
 			const c=s?.ok?s:{}, all=c.ports||{};
 			const ports=names.map(name=>all[name]);
 			const online=c.running, filter=['available','full'].includes(c.npu);
@@ -458,45 +554,14 @@ return view.extend({
 				setText(flowState,status);
 				if (!active) detail.push(!c.ok?'状态读取失败':!monitoring?'旁路监测模式下提供分类统计':
 					m?'五元组分类未启用或暂无数据':'等待采样');
-				const clones=m?.ppe_copies, rx=m?.tdma_rx, paths=m?.path_l2;
-				if (valid(paths?.frames)) {
-					detail.push('内核入口抽样 '+num(paths.frames)+' 帧 · QDMA '+num(paths.qdma)+
-						' · WDMA '+num(paths.wdma)+' · CX0 校验 '+num(paths.verified)+
-						' · 仅 CPU '+num(paths.frames-paths.verified));
-				}
-				if (valid(paths?.wifi)) {
-					detail.push('Wi-Fi 副本抽样 '+num(paths.wifi)+' 帧 · CX0 校验 '+num(paths.wifi_verified)+
-						' · 仅 CPU '+num(paths.wifi-paths.wifi_verified)+
-						' · 来自 WDMA '+num(paths.from_wdma)+' · 发往 WDMA '+num(paths.to_wdma)+' · 两端均为 WDMA '+num(paths.both));
-				}
-				if (valid(clones?.observed)) {
-					detail.push('全机 PPE 副本 '+num(clones.observed)+' 帧（保活 '+num(clones.keepalive)+
-						'，采样 '+num(clones.sampled)+'）· QDMA 路径 '+num(clones.qdma)+
-						' · Wi-Fi 路径 '+num(clones.wdma)+' · 重叠 '+num(clones.both)+
-						' · 未归属 '+num(clones.unmatched));
-				}
-				if (valid(rx?.attempts)) {
-					detail.push(rx.attempts ? '全机 TDMA 接收抽样 '+num(rx.frames)+' 帧 · '+bytes(rx.bytes)+
-						' · QDMA 端口 '+num(rx.qdma)+' · Wi-Fi 端口 '+num(rx.wdma)+
-						' · 跳过异常 '+num(rx.rejected) : 'RX 观察已启用 · 本轮未观察到 TDMA 接收任务');
-				}
-				if (valid(rx?.wifi_bytes) && rx.attempts) {
-					detail.push('NPU 直接抽样 Wi-Fi 路径 '+num(rx.wdma)+' 帧 · '+bytes(rx.wifi_bytes)+
-						' · IPv4 '+num(rx.wifi_ipv4)+' · IPv6 '+num(rx.wifi_ipv6)+' · ARP '+num(rx.wifi_arp)+' · VLAN '+num(rx.wifi_vlan));
-				}
-				if (rx?.attempts && valid(rx.peak_pending)) {
-					detail.push('单环最大待收 '+num(rx.peak_pending)+' / 51 · 提前结束 '+num(rx.partial)+' 次');
-				}
-				if (rx?.limit_rings || rx?.partial || rx?.rejected) {
-					detail.push((rx.limit_rings ? num(rx.limit_rings)+' 个队列达到采样上限 · ' : '')+
-						'本轮可能漏采，主链路丢包需单独核对');
-				}
-				if (m && !rx && m.rx_observer!=='local') {
-					const reason={load_unknown:'等待有效负载',throttled:'负载达到 95%，暂停观察',
-						unavailable:'观察器未就绪或忙',invalid:'本轮数据无效'};
-					detail.push('TDMA RX · '+(reason[m.rx_observer]||'本轮无数据'));
-				}
-				if (clones || rx || paths) detail.push('仅统计可见样本，各来源可能重叠，均不计入接口流量');
+				const q=m?.mirror_observation;
+				const limited=m?.socket_drops>0 || m?.limited || m?.reduced ||
+					(q && Object.values(q).some(v=>v==='limited' || v==='throttled'));
+				const gaps=q && (Object.values(q).some(v=>v!=='valid' && v!=='limited') ||
+					!valid(m.tdma_rx?.from_wdma) || !valid(m.tdma_rx?.to_wdma));
+				setText(observationLabel,'硬件路径 · '+(!m?'待采样':gaps?'观测不全':limited?'采样受限':
+					!q?'仅抽样':'观测有效'));
+				detail.push(...hardwarePathLines(m));
 				const hw=c.ppe;
 				if (m && valid(hw?.mib_read_bytes) && valid(hw.ct_written_bytes) && valid(hw.poll_active_owned_slots)) {
 					detail.push('PPE 累计读取 '+bytes(hw.mib_read_bytes)+' · 写回连接跟踪 '+bytes(hw.ct_written_bytes)+
@@ -510,7 +575,7 @@ return view.extend({
 				if (m?.reduced) notes.push('NPU 高负载，降低采样频率');
 				if (valid(delta?.frames) && valid(delta?.bytes))
 					notes.push('同期 TOPS 隧道回送 '+num(delta.frames)+' 帧 · '+bytes(delta.bytes));
-				pathsHelp.set(notes.concat(detail).join('\n') || '暂无硬件路径数据');
+				pathsHelp.set([pathScope,...notes,...detail].join('\n'));
 				pathsHelp.host.classList.toggle('dp-alert',!!(m?.socket_drops || m?.reduced ||
 					m?.limited || flow?.invalid || flow?.errors || hw?.paused || hw?.quarantine));
 				if (stats.hidden) quality.close();
