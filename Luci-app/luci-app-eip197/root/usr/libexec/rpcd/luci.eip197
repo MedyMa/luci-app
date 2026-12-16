@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -147,32 +148,48 @@ def apply(data):
         return ''
 
 
-def compatible_core():
-    # Check only when applying a non-native policy, never on a polling tick.
-    # Do not run an arbitrary program or read generated node credentials.
-    token = POLICY.encode()
-    paths = {'/usr/bin/sing-box', '/usr/bin/singbox'}
-    for name in glob.glob('/proc/[0-9]*/comm'):
-        if read(name, 32).strip() in (b'sing-box', b'singbox'):
-            paths.add(name[:-4] + 'exe')
-    seen = set()
-    for path in sorted(paths):
-        try:
-            stat = os.stat(path)
-            identity = (stat.st_dev, stat.st_ino)
-            if identity in seen or not 0 < stat.st_size <= 192 << 20:
-                continue
-            seen.add(identity)
-            with open(path, 'rb') as f:
-                tail = b''
-                while chunk := f.read(256 << 10):
-                    chunk = tail + chunk
-                    if token in chunk:
-                        return True
-                    tail = chunk[-len(token):]
-        except OSError:
-            continue
+def supports_policy(path, seen):
+    # The policy reader and its kTLS success message are part of the MTK
+    # implementation, not upstream sing-box. This is not a signature check.
+    markers = (POLICY.encode(), b'Trojan kTLS TX active')
+    overlap = max(map(len, markers)) - 1
+    try:
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111 or not 0 < st.st_size <= 192 << 20:
+                return False
+            identity = (st.st_dev, st.st_ino)
+            if identity in seen:
+                return True
+            if f.read(4) != b'\x7fELF':
+                return False
+            tail = b''
+            remaining = st.st_size - 4
+            while remaining > 0:
+                chunk = f.read(min(remaining, 256 << 10))
+                if not chunk:
+                    return False
+                remaining -= len(chunk)
+                chunk = tail + chunk
+                markers = tuple(m for m in markers if m not in chunk)
+                if not markers:
+                    seen.add(identity)
+                    return True
+                tail = chunk[-overlap:]
+    except OSError:
+        pass
     return False
+
+
+def compatible_core():
+    # Only on policy changes, never on a poll. A newly installed binary
+    # cannot vouch for an older process still serving connections.
+    paths = [name[:-4] + 'exe' for name in glob.glob('/proc/[0-9]*/comm')
+             if read(name, 32).strip() in (b'sing-box', b'singbox')]
+    if not paths:
+        paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
+    seen = set()
+    return bool(paths) and all(supports_policy(path, seen) for path in paths)
 
 
 def tx(data):

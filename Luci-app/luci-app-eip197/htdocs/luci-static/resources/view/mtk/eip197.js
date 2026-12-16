@@ -9,7 +9,7 @@ const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['m
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
 const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'kTLS TX · EIP-197 优先'};
 const messages = {
-	core:'未检测到配套的 sing-box 1.14.9，请检查正在运行的核心或 /usr/bin/sing-box。',
+	core:'无法确认 sing-box 支持 MTK 发送策略。请检查运行中的核心，或选择 Go 原生。',
 	tls:'系统未提供 kTLS TX，请检查 kmod-tls。',
 	board:'仅支持 MT7988A', device:'未找到 EIP-197 设备节点', occupied:'硬件已被其他驱动占用',
 	network:'HNAT 尚未加载', module:'未安装匹配当前内核的 EIP 模块',
@@ -19,6 +19,30 @@ const messages = {
 	verify:'模式回读不一致', io:'无法写入驱动参数', confirm:'请确认首次加载'
 };
 const states = {idle:'未加载',off:'未启用',testing:'自检中',ready:'已就绪',reset:'已复位',failed:'故障',quarantine:'已隔离 · 需重启'};
+const modeLabels = {cpu:'软件模式',auto:'硬件优先'};
+const isCounter = v=>typeof v==='string' && /^\d{1,19}$/.test(v);
+const isTime = v=>Number.isSafeInteger(v) && v>=0;
+
+function runtime(s, activity) {
+	// Driver health, applied policy and observed work are independent.
+	if (!s.ok) return ['读取失败','warn','状态读取失败，稍后自动重试'];
+	if (!s.loaded) return ['未加载','',messages[s.block]||''];
+	const unmanaged=!s.mode?'无法读取受管模式，请检查驱动接口。':'';
+	switch (s.state) {
+	case 'failed': return ['硬件故障','warn',messages.health];
+	case 'quarantine': return ['已隔离','warn','专用环已隔离，请检查系统日志。'];
+	case 'reset': return ['硬件已复位','warn','请检查系统日志和专用环状态。'];
+	case 'testing': return ['自检中','info-state',''];
+	case 'off': return ['硬件未启用','',unmanaged];
+	case 'ready':
+		if (!s.mode) return ['硬件就绪','on',unmanaged];
+		if (activity===true) return ['硬件有吞吐','on',''];
+		if (activity===false && s.pending==='0') return ['硬件待命','info-state',''];
+		return ['硬件就绪','on',''];
+	default: return ['状态未知','',unmanaged||'暂未读到硬件状态。'];
+	}
+}
+
 const div = (cls,children)=>E('div',{'class':cls},children);
 const count = v=>typeof v==='string' && /^\d+$/.test(v) ? BigInt(v).toLocaleString() : '—';
 function rate(v) {
@@ -100,10 +124,10 @@ return view.extend({
 			return wrap;
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r6'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r8'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
-				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','只控制受管 AES-GCM 和专用 TLS 发送接口。按需加载，仅本次开机有效，不改变通用加密、纯硬件接口或 IPsec 策略。')])
+				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','状态反映专用环；吞吐按相邻采样计算，含受管和纯硬件请求，不含 IPsec。软件模式下仍可能有硬件吞吐。模式仅控制受管 AES-GCM 和专用 TLS 发送，按需加载，仅本次开机有效。')])
 			]),
 			div('ei-card ei-speed',[
 				div('ei-row ei-card-head',[E('h3',{},'硬件吞吐'),E('small',{},'最近 1 分钟')]),
@@ -112,12 +136,12 @@ return view.extend({
 			]),
 			div('ei-card ei-settings',[
 				div('ei-setting ei-top',[
-					div('ei-row ei-card-head',[E('h3',{},'加速模式')]),
+					div('ei-row ei-card-head',[E('h3',{},'加速模式'),field('applied','small')]),
 					div('ei-controls',[mode,apply]),note
 				]),
 				div('ei-setting ei-tx',[
 					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','仅配套 sing-box 1.14.9 的新连接生效，重启恢复 Go。仅支持标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送；接收仍在用户态，不会重启或修改 PassWall。')])]),
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，设备重启后恢复 Go。kTLS 仅用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送，接收仍由 Go 处理。不修改或重启 PassWall。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
 				])
 			]),
@@ -132,8 +156,9 @@ return view.extend({
 		]);
 		function draw(s) {
 			const dt=s.sampled-last?.sampled;
-			const valid=dt>0 && dt<=10000 && s.state===last?.state && ['tx','rx'].every(k=>
-				/^\d+$/.test(s[k]) && /^\d+$/.test(last[k]) && BigInt(s[k])>=BigInt(last[k]));
+			const sample=s.ok && s.loaded && s.mode && s.state==='ready' && isTime(s.sampled) && isCounter(s.tx) && isCounter(s.rx);
+			const valid=sample && last && dt>0 && dt<=10000 && s.state===last.state && s.mode===last.mode &&
+				['tx','rx'].every(k=>BigInt(s[k])>=BigInt(last[k]));
 			if (!valid) lines.forEach(a=>a.length=0);
 			['tx','rx'].forEach((k,i)=>{
 				const n=valid ? Number(BigInt(s[k])-BigInt(last[k]))*8000/dt : null;
@@ -141,13 +166,13 @@ return view.extend({
 				if (valid) lines[i].push([s.sampled,n]);
 				while (lines[i].length && lines[i][0][0]<s.sampled-60000) lines[i].shift();
 			});
-			last=s;
+			last=sample?s:null;
 			const peak=Math.max(0,...lines.flat().map(p=>p[1]));
 			cells.peak.textContent=valid?'峰值 '+rate(peak):'—';
 			if (!valid) {
-				graph.textContent=s.tx!=null?'等待采样':'暂无硬件数据';
+				graph.textContent=sample?'等待采样':'暂无硬件数据';
 				graph.classList.add('ei-empty');
-				return;
+				return null;
 			}
 			const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
 			svg.setAttribute('viewBox','0 0 600 110');
@@ -161,6 +186,7 @@ return view.extend({
 			});
 			graph.classList.remove('ei-empty');
 			graph.replaceChildren(svg);
+			return lines.some(line=>line[line.length-1][1]>0);
 		}
 		function controls() {
 			const kernel=['ktls','eip'].includes(txMode.value);
@@ -178,22 +204,24 @@ return view.extend({
 			apply.textContent=busy?'处理中…':!writable?'只读':current && !current.loaded && mode.value==='auto'?'加载并启用':'应用模式';
 		}
 		function update(s) {
+			if (s?.ok!==true || typeof s.loaded!=='boolean') s={};
+			if (!s.loaded || !['cpu','auto'].includes(s.mode)) s={...s,mode:null};
 			current=s.ok?s:null;
 			if (!txSelected) txMode.value=s.tx_mode||'native';
-			cells.policy.textContent=txLabels[s.tx_mode]||'—';
+			cells.policy.textContent=txLabels[s.tx_mode]?'已选：'+txLabels[s.tx_mode]:'—';
 			cells.sessions.textContent=count(s.tx_sw)+' / '+count(s.rx_sw);
 			if (!selected) mode.value=s.mode||'cpu';
-			cells.actual.textContent=!s.ok?'读取失败':!s.loaded?'未加载':!s.mode?'未接入':s.mode==='cpu'?'软件模式':
-				s.state==='ready'?'硬件优先':s.state==='unknown'?'状态未知':'软件回退';
-			cells.actual.className='ei-pill'+(s.state==='ready' && s.mode==='auto'?' ei-on':'');
+			const [label,tone,detail]=runtime(s,draw(s));
+			cells.actual.setAttribute('role','status');
+			if (cells.actual.textContent!==label) cells.actual.textContent=label;
+			cells.actual.className='ei-pill'+(tone?' ei-'+tone:'');
+			cells.applied.textContent=s.mode?'当前：'+modeLabels[s.mode]:'';
+			note.textContent=detail;
 			cells.health.textContent=states[s.state]||'—';
-			cells.af.textContent=s.ok?(s.af?'已加载':'未检测到'):'—';
-			cells.sa.textContent=s.sa==null?'—':s.sa+' / '+s.stale;
+			cells.af.textContent=typeof s.af==='boolean'?(s.af?'已加载':'未检测到'):'—';
+			cells.sa.textContent=[s.sa,s.stale].every(v=>Number.isSafeInteger(v) && v>=0)?s.sa+' / '+s.stale:'—';
 			for (const k of ['tls_hw','tls_bytes','tls_cpu','tls_busy','bytes','enc','dec','pending','bad','faults','rejected','software','fallback','cpu_bad','cpu_errors'])
 				cells[k].textContent=count(s[k]);
-			note.textContent=!s.ok?'状态读取失败，稍后自动重试':messages[s.block]||
-				(s.loaded && !s.mode?messages.legacy:s.mode && s.state!=='ready'?messages.health:'');
-			draw(s);
 			controls();
 		}
 		async function refresh() {

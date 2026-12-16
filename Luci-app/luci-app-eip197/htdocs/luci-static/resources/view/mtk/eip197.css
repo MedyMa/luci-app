@@ -1,15 +1,15 @@
 .ei-page{
-	--bg:#fff;--ink:#18212d;--muted:#5d6877;--line:#dce2e9;--blue:#176ada;--green:#08795d;--field:#f7f8fa;
+	--warn:#a3450a;--bg:#fff;--ink:#18212d;--muted:#5d6877;--line:#dce2e9;--blue:#176ada;--green:#08795d;--field:#f7f8fa;
 	display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:16px;width:100%;min-width:0;max-width:1360px;margin:auto;
 	box-sizing:border-box;container:ei / inline-size;font:400 14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;
 	color:var(--ink);font-variant-numeric:tabular-nums
 }
 :is([data-argon-mode=dark],[data-darkmode=true],[data-theme=dark],.dark) .ei-page{
-	--bg:#242628;--ink:#edf0f4;--muted:#adb5bf;--line:#41454a;--blue:#70b9ff;--green:#65d8ae;--field:#2d3033
+	--warn:#ffba79;--bg:#242628;--ink:#edf0f4;--muted:#adb5bf;--line:#41454a;--blue:#70b9ff;--green:#65d8ae;--field:#2d3033
 }
 @media(prefers-color-scheme:dark){
 	.ei-page:not([data-theme=light] .ei-page,[data-argon-mode=light] .ei-page,[data-darkmode=false] .ei-page){
-		--bg:#242628;--ink:#edf0f4;--muted:#adb5bf;--line:#41454a;--blue:#70b9ff;--green:#65d8ae;--field:#2d3033
+		--warn:#ffba79;--bg:#242628;--ink:#edf0f4;--muted:#adb5bf;--line:#41454a;--blue:#70b9ff;--green:#65d8ae;--field:#2d3033
 	}
 }
 .ei-page *{box-sizing:border-box;min-width:0;overflow-wrap:anywhere}
@@ -25,8 +25,12 @@
 .ei-page .ei-id{gap:9px}
 .ei-page .ei-head-state{justify-content:flex-end;flex-shrink:0}
 .ei-page .ei-chip{display:grid;width:44px;height:44px;flex:none}
-.ei-page .ei-pill{background:var(--field);color:var(--muted);padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600}
-.ei-page .ei-on{color:var(--green);background:color-mix(in srgb,var(--green) 12%,var(--bg))}
+.ei-page .ei-pill{display:inline-flex;align-items:center;gap:6px;background:var(--field);color:var(--muted);padding:4px 11px;border-radius:20px;font-size:12px;font-weight:600;white-space:nowrap}
+.ei-page .ei-pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.ei-page .ei-on{color:var(--green)}
+.ei-page .ei-info-state{color:var(--blue)}
+.ei-page .ei-warn{color:var(--warn)}
+.ei-page :is(.ei-on,.ei-info-state,.ei-warn){background:color-mix(in srgb,currentColor 12%,var(--bg))}
 .ei-page .ei-card-head{margin-bottom:12px}
 .ei-page .ei-tx .ei-head-state>span{color:var(--muted);font-size:12px}
 .ei-page .ei-setting+.ei-setting{border-top:1px solid var(--line);margin-top:17px;padding-top:16px}
@@ -70,6 +74,8 @@
 	.ei-page .ei-controls{flex-wrap:wrap;gap:7px}
 	.ei-page .ei-controls>button{flex:1 0 auto}
 	.ei-page .ei-id{gap:7px}
+	.ei-page .ei-overview,.ei-page .ei-head-state{gap:5px}
+	.ei-page .ei-pill{padding:4px 8px}
 	.ei-page .ei-chip{width:34px;height:34px}
 }
 
