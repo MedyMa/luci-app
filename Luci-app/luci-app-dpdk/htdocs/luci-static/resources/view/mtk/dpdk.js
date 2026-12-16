@@ -120,13 +120,15 @@ function hardwarePathLines(m) {
 			' · 仅 CPU '+remaining(p.frames,p.verified));
 	}
 	if (usable('tdma') && valid(r?.stride) && r.stride>1 && valid(r.candidates))
-		detail.push('TDMA 已到达 '+count(r.candidates)+' 帧 · 每队列抽样 1/'+r.stride);
+		detail.push('TDMA 已核验候选 '+count(r.candidates)+' 帧 · 每队列抽样 1/'+r.stride);
 	const d=m.ppe_delta;
 	if (valid(d?.total) && valid(d.skipped) && valid(d.tcp) && valid(d.udp) &&
 		d.tcp+d.udp+d.skipped===d.total && valid(d.npu) && valid(d.cpu) && d.npu+d.cpu===d.records) {
 		detail.push('全机 PPE 增量 '+bytes(d.total)+' · TCP '+bytes(d.tcp)+' · UDP '+bytes(d.udp)+
 			' · 未分类 '+bytes(d.skipped)+' · CX0 '+count(d.npu)+' 条 · CPU '+count(d.cpu)+' 条');
-		if (d.errors) detail.push('PPE 批处理异常，已回退 CPU');
+		if (d.rules_error) detail.push('PPE 规则读取失败或格式无效');
+		if (d.cx0_disabled) detail.push('PPE 汇总校验失败，本次监测已停用 CX0 汇总');
+		else if (d.errors) detail.push('PPE 批处理异常，已回退 CPU');
 	}
 	const observed=valid(c?.observed) && c.observed<=4096 && valid(c.sampled) && valid(c.keepalive) &&
 		c.observed===c.keepalive+c.sampled && valid(c.wdma) && c.wdma<=c.observed;
@@ -551,7 +553,7 @@ return view.extend({
 				values.forEach((v,i)=>setText(sampleValues[i],i===1?v:valid(v)?num(v)+(i>=6?' 帧':''):'—'));
 				const delta=m?.tops_returns, notes=[];
 				const flow=m?.flow, detail=[];
-				if (flow?.invalid) notes.push('五元组规则无效');
+				if (flow?.invalid) notes.push('五元组规则读取失败或格式无效');
 				const grid=!stats.hidden ? [] : null;
 				const active=flow?.enabled && [flow.packets,flow.verified,flow.hits].every(valid);
 				const us=n=>valid(n) && valid(flow.batches) && flow.batches ? (n/flow.batches/1000).toFixed(2)+' μs' : '—';
@@ -560,7 +562,7 @@ return view.extend({
 				showRules(active && Array.isArray(flow.matches) ?
 					flow.matches.slice(0,8).map(n=>valid(n)?num(n):'—') : grid);
 				if (active && flow.errors) notes.push('五元组校验异常，已转 CPU');
-				const status=!c.ok?'—':!monitoring?'未采样':!m?'等待采样':flow?.invalid?'规则无效':flow?.enabled===false?'未启用':
+				const status=!c.ok?'—':!monitoring?'未采样':!m?'等待采样':flow?.invalid?'规则读取失败或格式无效':flow?.enabled===false?'未启用':
 					!active?'暂无数据':flow.errors?'已转 CPU':num(flow.packets)+' 帧';
 				setText(flowState,status);
 				if (!active) detail.push(!c.ok?'状态读取失败':!monitoring?'旁路监测模式下提供分类统计':

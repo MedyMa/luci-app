@@ -485,35 +485,63 @@ def ppe_lan():
         return ()
 
 
-def ppe_rules():
+def ppe_bank(rules):
+    import struct
+    bank = b''.join(struct.pack('!BBBBHH16s', n.version, n.prefixlen, p, 0, a, b,
+                                n.network_address.packed) for n, p, a, b in rules)
+    return rules, bank.ljust(192, b'\0')
+
+
+def ppe_rules(flow=None):
     import ipaddress as ip
     import struct
     rules = []
     try:
-        with open(PPE_RULES, encoding='ascii') as f:
-            text = f.read(4097)
-        if len(text) > 4096:
+        if flow is not None and flow.get('invalid'):
             raise ValueError
-        for line in text.splitlines():
-            if len(line) > 158:
+        if flow is not None and 'rule_bank' in flow:
+            # Consume the exact rules used by this child, even if the file
+            # changed during sampling. Never expose the bank in snapshots.
+            text = flow['rule_bank']
+            if not isinstance(text, str) or not re.fullmatch(r'(?:[a-f0-9]{48}){0,8}', text):
                 raise ValueError
-            if not line or line.startswith('#'):
-                continue
-            if not re.fullmatch(r'[0-9a-fA-F:.]{1,47}/[0-9]{1,3}\s+[0-9]{1,3}'
-                                r'\s+[0-9]{1,5}\s+[0-9]{1,5}\s*', line):
-                raise ValueError
-            cidr, proto, first, last = line.split()
-            net = ip.ip_network(cidr, strict=False)
-            proto, first, last = int(proto), int(first), int(last)
-            if ('/' not in cidr or proto not in (0, 6, 17) or
-                    not 0 <= first <= last <= 65535 or len(rules) >= 8):
-                raise ValueError
-            rules.append((net, proto, first, last))
+            for family, bits, proto, pad, first, last, addr in struct.iter_unpack(
+                    '!BBBBHH16s', bytes.fromhex(text)):
+                if (family not in (4, 6) or proto not in (0, 6, 17) or pad or first > last or
+                        (family == 4 and any(addr[4:]))):
+                    raise ValueError
+                net = ip.ip_network((addr[:4] if family == 4 else addr, bits), strict=False)
+                rules.append((net, proto, first, last))
+        else:
+            # Older samplers have no rule bank. Stream comments as bytes
+            # and bound individual records, not the entire file.
+            with open(PPE_RULES, 'rb') as f:
+                while True:
+                    line = f.readline(159)
+                    if not line:
+                        break
+                    if line.startswith(b'#'):
+                        while line and not line.endswith(b'\n'):
+                            line = f.readline(159)
+                        continue
+                    if line in (b'\n', b'\r\n'):
+                        continue
+                    if (len(line) == 159 and not line.endswith(b'\n') or len(rules) >= 8 or
+                            not re.fullmatch(rb'[0-9a-fA-F:.]{1,47}/[0-9]{1,3}\s+[0-9]{1,3}'
+                                             rb'\s+[0-9]{1,5}\s+[0-9]{1,5}\s*', line)):
+                        raise ValueError
+                    cidr, proto, first, last = line.decode('ascii').split()
+                    addr, bits = cidr.split('/')
+                    net = ip.ip_network((addr, int(bits)), strict=False)
+                    proto, first, last = int(proto), int(first), int(last)
+                    if proto not in (0, 6, 17) or not 0 <= first <= last <= 65535:
+                        raise ValueError
+                    rules.append((net, proto, first, last))
+        if flow is not None and bool(rules) != flow['enabled']:
+            raise ValueError
     except (ValueError, OSError):
-        rules = []
-    bank = b''.join(struct.pack('!BBBBHH16s', n.version, n.prefixlen, p, 0, a, b,
-                                n.network_address.packed) for n, p, a, b in rules)
-    return rules, bank.ljust(192, b'\0')
+        return None, bytes(192)
+    return ppe_bank(rules)
 
 
 def ppe_rows(raw, lan):
@@ -574,35 +602,69 @@ def ppe_batch(rows, rules, bank, device):
     state = 'cpu'
     if device is not None:
         try:
-            fcntl.ioctl(device, PPE_IOCTL, buf, True)
-            if buf[1732:] == expected:
+            rc = fcntl.ioctl(device, PPE_IOCTL, buf, True)
+            if not rc and buf[1732:] == expected:
                 sums = struct.unpack_from('<43Q', buf, 1732)
                 state = 'cx0'
             else:
                 state = 'mismatch'
         except BlockingIOError:
             state = 'busy'
-        except OSError:
-            state = 'unavailable'
+        except OSError as e:
+            import errno
+            state = 'busy' if e.errno == errno.EBUSY else 'unavailable'
     return state, sums, clients
 
 
-def ppe_window(raw, load, lan):
+# A single monitor process spans all windows. Only a restart can
+# requalify a v6 reducer that returned a mathematically wrong answer.
+ppe_health = 'untested'
+
+
+def ppe_selftest(device):
+    import ipaddress as ip
+    rules, bank = ppe_bank([(ip.ip_network('192.0.2.0/25'), 6, 443, 443),
+                            (ip.ip_network('2001:db8::/48'), 17, 53, 53)])
+    a, b = ip.ip_address('192.0.2.1'), ip.ip_address('2001:db8::1')
+    rows = [(0, a, a, 1, 443, 6, 0, 0xffffffff, 1),
+            (1, b, b, 2, 53, 17, 1, 0x100000004, 1),
+            (0, a, a, 3, 80, 6, 1, 2, 1)]
+    return ppe_batch(rows, rules, bank, device)[0]
+
+
+def ppe_window(raw, load, lan, flow=None):
+    global ppe_health
     rows, report = ppe_rows(raw, lan)
-    rules, bank = ppe_rules()
+    rules, bank = ppe_rules(flow)
+    if rules is None:
+        report['rules_error'] = True
+        rules = []
     totals, by_client = [0] * 11, {}
     verified = errors = busy = 0
     # Space submissions, never retry a batch. Bound added mailbox
     # latency and share the driver's 4 ms rate limit with all observers.
     with ExitStack() as stack:
         device = None
-        if rows and load is not None and 0 <= load < 95000:
+        if rows and ppe_health != 'disabled' and type(load) is int and 0 <= load < 95000:
             try:
                 device = stack.enter_context(open(PPE_DEVICE, 'rb', buffering=0))
             except OSError:
                 pass
         deadline = time.monotonic() + 0.05
         earliest = 0
+        if device and ppe_health == 'untested':
+            state = ppe_selftest(device)
+            if state == 'cx0':
+                ppe_health = 'verified'
+                earliest = time.monotonic() + 0.004
+            else:
+                if state == 'mismatch':
+                    ppe_health = 'disabled'
+                if state == 'busy':
+                    busy = len(rows)
+                else:
+                    errors = 1
+                device = None
         for start in range(0, len(rows), 32):
             part = rows[start:start + 32]
             if device and earliest < deadline:
@@ -618,6 +680,8 @@ def ppe_window(raw, load, lan):
             elif state == 'busy':
                 busy += len(part)
             elif state in ('mismatch', 'unavailable'):
+                if state == 'mismatch':
+                    ppe_health = 'disabled'
                 errors += 1
                 device = None
             for key, j in keys.items():
@@ -627,11 +691,34 @@ def ppe_window(raw, load, lan):
     if not (sum(by_client.values()) == sum(totals[:2]) == sum(totals[2:]) ==
             report['total'] - report['skipped']):
         raise ValueError
+    if ppe_health == 'disabled':
+        report['cx0_disabled'] = True
     unknown = by_client.pop(None, 0)
     top = sorted(by_client.items(), key=lambda item: (-item[1], item[0]))[:5]
     return dict(report, tcp=totals[0], udp=totals[1], rules=totals[2:] if rules else None,
                 clients=len(by_client), unknown=unknown, top=top, npu=verified,
                 cpu=len(rows)-verified, busy=busy, errors=errors, lan=bool(lan))
+
+
+def arm_probe(ledger, rx, load, load_at):
+    # The read-only ledger is always passive, including on the first
+    # window. Only an opt-in module with a live RX epoch accepts this.
+    if (ledger is None or rx is None or type(load) is not int or
+            not 0 <= load < 95000 or load_at is None or
+            not 0 <= time.monotonic() - load_at < 5):
+        return
+    try:
+        with open('/sys/module/mtkhnat/parameters/ps_flow_stride') as f:
+            stride = int(f.read(16))
+        if stride < 16 or stride > 65536 or stride & (stride - 1):
+            return
+        # The preceding window's reading alone cannot arm a probe.
+        fresh = live_load()
+        if type(fresh) is int and 0 <= fresh < 95000:
+            import struct
+            fcntl.ioctl(ledger, 0x40085275, struct.pack('=II', rx.fileno(), fresh))
+    except (OSError, ValueError):
+        pass
 
 
 def monitor_loop(key):
@@ -662,10 +749,9 @@ def monitor_loop(key):
                 copies = rx = paths = ledger = raw = None
                 rx_state = 'local'
                 if key != MIRROR:
-                    ledger = observe(stack, PPE_WINDOW)
                     copies = observe(stack, '/sys/kernel/debug/hnat/mirror_copies')
                     # A fresh load reading is required for both optional windows.
-                    if load is None or time.monotonic() - load_at >= 5:
+                    if type(load) is not int or load < 0 or time.monotonic() - load_at >= 5:
                         rx_state = 'load_unknown'
                     elif load >= 95000:
                         rx_state = 'throttled'
@@ -673,6 +759,11 @@ def monitor_loop(key):
                         rx = observe(stack, '/proc/npu/mirror-rx')
                         rx_state = 'invalid' if rx is not None else 'unavailable'
                         paths = observe(stack, '/sys/kernel/debug/hnat/mirror_paths')
+                    ledger = observe(stack, PPE_WINDOW)
+                    if not stopping:
+                        arm_probe(ledger, rx, load, load_at)
+                if stopping:
+                    break
                 child = stack.enter_context(subprocess.Popen(
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
                 deadline = time.monotonic() + 5
@@ -763,11 +854,13 @@ def monitor_loop(key):
                     lan = ppe_lan()
                     if stopping:
                         break
-                    stats['ppe_delta'] = ppe_window(raw, load, lan)
+                    stats['ppe_delta'] = ppe_window(raw, load, lan, flow)
                 except (OSError, ValueError, ImportError, OverflowError):
                     pass
             if stopping:
                 break
+            if flow is not None:
+                flow.pop('rule_bank', None)
             stats.update(npu_milli=load, tops_returns=delta, reduced=slow)
             data = dict(pid=os.getpid(), time=int(time.monotonic()*1000), source=key,
                         name=row['name'], index=row['index'], stats=stats)

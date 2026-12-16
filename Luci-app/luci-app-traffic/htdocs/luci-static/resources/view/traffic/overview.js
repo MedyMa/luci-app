@@ -1510,8 +1510,11 @@ return view.extend({
 				[_('Tuple cache hits'), tuples ? flow.hits : '—'],
 				[_('CX0 verified frames'), tuples ? flow.verified : '—'],
 				[_('Throttled tuple frames'), tuples ? flow.throttled : '—']);
+			if ((flow && flow.invalid === true) || (s.ppe_delta && s.ppe_delta.rules_error === true))
+				caption += ' · ' + _('Rule file unavailable or invalid');
+			if (s.ppe_delta && s.ppe_delta.cx0_disabled === true)
+				caption += ' · ' + _('PPE verification failed, using CPU');
 			if (tuples && flow.errors) caption += ' · ' + _('Tuple verification failed, using CPU');
-			if (flow && flow.invalid === true) caption += ' · ' + _('Invalid tuple rules');
 			// Cumulative PPE diagnostics are independent of the sample window.
 			var hw = r.ppe;
 			var ppe = hw && ['mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
@@ -1549,9 +1552,10 @@ return view.extend({
 			var deltaValues = balanced ? [
 				fmtBytes(batch.tcp), fmtBytes(batch.udp), batch.packets, batch.npu + ' / ' + batch.cpu,
 				fmtBytes(batch.skipped), fmtBytes(batch.unknown), batch.missed, batch.errors, batch.reads, batch.clients,
+				batch.rules_error === true ? _('Rule file unavailable or invalid') :
 				batch.rules ? batch.rules.map(function(n, i) {
 					return n ? (i || _('Unmatched')) + ' · ' + fmtBytes(n) : '';
-				}).filter(Boolean).join(' / ') || '—' : '—',
+				}).filter(Boolean).join(' / ') || fmtBytes(0) : '—',
 				batch.top.map(function(row) { return row[0] + ' · ' + fmtBytes(row[1]); }).join(' / ') || '—'
 			] : [];
 			var coverage = wifiMirrorCoverage(s), wifiStart = metrics.length;

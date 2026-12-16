@@ -836,9 +836,6 @@ msgstr "限流转 CPU 帧数"
 msgid "Tuple verification failed, using CPU"
 msgstr "五元组校验异常，已转 CPU"
 
-msgid "Invalid tuple rules"
-msgstr "五元组规则无效"
-
 msgid "PPE bytes read (cumulative)"
 msgstr "PPE 累计读取流量"
 
@@ -961,3 +958,9 @@ msgstr "MIB 成功读取次数"
 
 msgid "LAN addresses"
 msgstr "已归属 LAN 地址数"
+
+msgid "Rule file unavailable or invalid"
+msgstr "规则读取失败或格式无效"
+
+msgid "PPE verification failed, using CPU"
+msgstr "PPE 汇总校验失败，已切换至 CPU"
