@@ -47,14 +47,63 @@ return view.extend({
 		const txMode=E('select',{'aria-label':'Trojan 发送策略'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
 		const graph = div('ei-graph');
-		const info = (label, text)=>E('details',{'class':'ei-info'},[
-			E('summary',{'aria-label':label},'ⓘ'), E('p',{},text)
-		]);
+		const info = (id, label, text)=>{
+			const tip=E('span',{id,'class':'ei-tip',role:'tooltip',hidden:''},text);
+			const trigger=E('button',{type:'button','class':'ei-info-button','aria-label':label,
+				'aria-describedby':id,'aria-expanded':'false'},'ⓘ');
+			const wrap=E('span',{'class':'ei-info'},[trigger,tip]);
+			const native=typeof tip.showPopover==='function';
+			if (native) tip.setAttribute('popover','manual');
+			let pinned=false, open=false, leave;
+			function place() {
+				if (!native || !open) return;
+				const r=trigger.getBoundingClientRect();
+				const w=tip.offsetWidth, h=tip.offsetHeight;
+				tip.style.left=Math.max(8,Math.min(r.right-w,document.documentElement.clientWidth-w-8))+'px';
+				const below=r.bottom+6, above=r.top-h-6;
+				tip.style.top=Math.max(8,below+h>window.innerHeight-8 && above>=8 ? above : below)+'px';
+			}
+			function outside(e) { if (!wrap.contains(e.target)) close(); }
+			function escape(e) { if (e.key==='Escape') close(); }
+			function show() {
+				if (open) return;
+				open=true; tip.hidden=false;
+				if (native) tip.showPopover();
+				trigger.setAttribute('aria-expanded','true');
+				place();
+				document.addEventListener('pointerdown',outside,true);
+				document.addEventListener('keydown',escape);
+				window.addEventListener('scroll',place,true);
+				window.addEventListener('resize',place);
+			}
+			function close() {
+				clearTimeout(leave);
+				pinned=false;
+				if (!open) return;
+				open=false;
+				if (native) tip.hidePopover();
+				tip.hidden=true;
+				trigger.setAttribute('aria-expanded','false');
+				document.removeEventListener('pointerdown',outside,true);
+				document.removeEventListener('keydown',escape);
+				window.removeEventListener('scroll',place,true);
+				window.removeEventListener('resize',place);
+			}
+			function enter(e) { if (e.pointerType==='mouse') { clearTimeout(leave); show(); } }
+			function exit(e) { if (e.pointerType==='mouse' && !pinned) leave=setTimeout(close,160); }
+			for (const node of [trigger,tip]) {
+				node.addEventListener('pointerenter',enter);
+				node.addEventListener('pointerleave',exit);
+			}
+			trigger.addEventListener('click',()=>{ if (pinned) close(); else { clearTimeout(leave); pinned=true; show(); } });
+			trigger.addEventListener('blur',()=>{ if (!wrap.matches(':hover')) close(); });
+			return wrap;
+		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r4'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r5'}),
 			div('ei-overview',[
-				div('ei-id',[div('ei-chip','AES'),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
-				div('ei-head-state',[field('actual','span'),info('关于 EIP-197','只控制受管 AES-GCM 和专用 TLS 发送接口。按需加载，仅本次开机有效，不改变通用加密、纯硬件接口或 IPsec 策略。')])
+				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
+				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','只控制受管 AES-GCM 和专用 TLS 发送接口。按需加载，仅本次开机有效，不改变通用加密、纯硬件接口或 IPsec 策略。')])
 			]),
 			div('ei-card ei-speed',[
 				div('ei-row ei-card-head',[E('h3',{},'硬件吞吐'),E('small',{},'最近 1 分钟')]),
@@ -68,7 +117,7 @@ return view.extend({
 				]),
 				div('ei-setting ei-tx',[
 					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('关于 Trojan 发送策略','仅配套 sing-box 1.14.9 的新连接生效，重启恢复 Go。仅支持标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送；接收仍在用户态，不会重启或修改 PassWall。')])]),
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','仅配套 sing-box 1.14.9 的新连接生效，重启恢复 Go。仅支持标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送；接收仍在用户态，不会重启或修改 PassWall。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
 				])
 			]),
