@@ -294,7 +294,6 @@ return view.extend({
 		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
 		const sampleValues=sampleLabels.map(()=>label('—'));
 		const metrics=div('dp-flow-grid'), rules=div('dp-rules');
-		const inline=div('dp-rules'), inlineRules=div('dp-rules');
 		const pathScope='全机抽样，来源可能重叠，不计入接口流量。';
 		const quality=help('截断帧数','等待采样'), pathsHelp=help('硬件路径','等待采样');
 		const observationLabel=label('硬件路径 · 仅抽样');
@@ -312,7 +311,7 @@ return view.extend({
 			]);
 		}
 		const services=div('dp-card dp-services',[
-			panel('flow','五元组分类与耗时',flowState,[inline,inlineRules,metrics,rules,hardware,pathsHelp.tip,probeBox,probeFeedback]),
+			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip,probeBox,probeFeedback]),
 			panel('eip','EIP-197',eipState,[eipModules,eipCounters]),
 			panel('guard','PassWall',guardState,[guardText])
 		]);
@@ -332,9 +331,6 @@ return view.extend({
 				});
 			};
 		}
-		const showInline=metricGrid(inline,['TOPS 单播副本','副本流量','TCP','UDP','五元组缓存命中','跳过分析',
-			'可见目的 MAC','归属字节','TX 待完成','接收核最高忙时占比']);
-		const showInlineRules=metricGrid(inlineRules,Array.from({length:8},(_,i)=>'直收规则 '+(i+1)));
 		const showMetrics=metricGrid(metrics,['解析帧数','缓存及批内复用','CX0 校验','限流转 CPU','每批 CPU 匹配','每批 CX0 往返']);
 		const showRules=metricGrid(rules,Array.from({length:8},(_,i)=>'规则 '+(i+1)+' 命中'));
 		const showModules=metricGrid(eipModules,['AF_ALG AEAD','Inline','已配置 SA','待更新 SA']);
@@ -541,8 +537,7 @@ return view.extend({
 			const active=c.mode==='isolated'&&!c.hnat&&!blocks.length&&online&&c.pair_active===true&&pairReady&&c.uio;
 			const monitoring=c.mode==='monitor';
 			const known=['normal','monitor','isolated'].includes(c.mode);
-			const inlineState=c.unicast?.state;
-			const warning=c.mode==='conflict'||(online&&!active)||inlineState==='failed';
+			const warning=c.mode==='conflict'||(online&&!active);
 			const current=!c.ok?'连接中断':c.mode==='conflict'?'服务冲突':online&&!active?'独立网口未就绪':known?modes[c.mode][0]:'状态未知';
 			if (!active && notice.dataset.pending==='pair') {
 				notice.textContent=''; delete notice.dataset.pending;
@@ -572,7 +567,7 @@ return view.extend({
 			}
 			if (headline.textContent!==current) headline.textContent=current;
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
-			badge.textContent=!known?'':inlineState==='failed'?'TOPS 故障':inlineState==='active'?'TOPS 单播 · '+num(c.unicast.copies)+' 帧':inlineState?'TOPS 暂缺数据':online?(active?'双口已接入':'检查链路后重启转发'):monitoring?(c.monitor?'采样中':'等待中'):c.saved_source?'下次启动恢复 '+c.saved_source.toUpperCase()+' 监测':'';
+			badge.textContent=!known?'':online?(active?'双口已接入':'检查链路后重启转发'):monitoring?(c.monitor?'采样中':'等待中'):c.saved_source?'下次启动恢复 '+c.saved_source.toUpperCase()+' 监测':'';
 			if (c.mode==='conflict' && !dirty) select.value='normal';
 			if (known && (!dirty || select.value===c.mode)) {
 				if (select.value!==c.mode) select.value=c.mode;
@@ -601,29 +596,15 @@ return view.extend({
 				if (active && flow.errors) notes.push('五元组校验异常，已转 CPU');
 				const status=!c.ok?'—':!monitoring?'未采样':!m?'等待采样':flow?.invalid?'规则读取失败或格式无效':flow?.enabled===false?'未启用':
 					!active?'暂无数据':flow.errors?'已转 CPU':num(flow.packets)+' 帧';
-				const direct=c.ok && c.unicast, ready=direct?.state==='active';
-				const loads=ready ? direct.rings.map(r=>r.busy_milli).filter(valid) : [];
-				const inlineLabel=!direct ? status : ready ? 'TOPS · '+num(direct.copies)+' 帧' :
-					direct.state==='failed' ? 'TOPS 故障' : 'TOPS 暂缺数据';
-				setText(flowState,inlineLabel);
-				showInline(ready ? [num(direct.copies),bytes(direct.bytes),num(direct.tcp),num(direct.udp),
-					num(direct.hits),num(direct.limited),num(direct.destinations),bytes(direct.attributed),
-					num(direct.pending),loads.length===4?npuPercent(Math.max(...loads)):'—'] : null);
-				showInlineRules(ready && direct.rule_bytes ? direct.rule_bytes.map(bytes) : null);
-				if (ready) {
-					detail.push('仅统计进入 TOPS 的副本，各队列独立快照。帧计数按 32 位回绕。');
-					detail.push('每核最多记录 3 个无线出口目的 MAC，不推算全网客户端流量。');
-					detail.push('未解析 '+num(direct.unknown)+' 帧 · 接收核忙时为处理周期占比，不含轮询。');
-					if (!direct.rules_current) notes.push('运行规则与配置不一致或配置不可读，已隐藏规则统计');
-				}
-				if (!active && !direct) detail.push(!c.ok?'状态读取失败':!monitoring?'旁路监测模式下提供分类统计':
+				setText(flowState,status);
+				if (!active) detail.push(!c.ok?'状态读取失败':!monitoring?'旁路监测模式下提供分类统计':
 					m?'五元组分类未启用或暂无数据':'等待采样');
 				const q=m?.mirror_observation;
 				const limited=m?.socket_drops>0 || m?.limited || m?.reduced ||
 					(q && Object.values(q).some(v=>v==='limited' || v==='throttled'));
 				const gaps=q && (Object.values(q).some(v=>v!=='valid' && v!=='limited') ||
 					!valid(m.tdma_rx?.from_wdma) || !valid(m.tdma_rx?.to_wdma));
-				setText(observationLabel,ready ? 'TOPS · '+(direct.rules_current?'直收统计':'规则待核对') : '硬件路径 · '+(!m?'待采样':gaps?'观测不全':limited?'采样受限':
+				setText(observationLabel,'硬件路径 · '+(!m?'待采样':gaps?'观测不全':limited?'采样受限':
 					!q?'仅抽样':'观测有效'));
 				detail.push(...hardwarePathLines(m));
 				const hw=c.ppe;

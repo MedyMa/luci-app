@@ -1248,8 +1248,8 @@ def snapshot():
     mode, pid = service()
     record = current_sample(pid) if mode == 'monitor' else None
     if record:
-        return dict(ppe=ppe_snapshot(), unicast=unicast_status(), **{k: record[k] for k in ('name', 'source', 'stats', 'age_ms')})
-    return {'monitoring': mode == 'monitor', 'unicast': unicast_status()}
+        return dict(ppe=ppe_snapshot(), **{k: record[k] for k in ('name', 'source', 'stats', 'age_ms')})
+    return {'monitoring': mode == 'monitor'}
 
 
 def unicast_report(text, receipts=False):
@@ -1334,6 +1334,7 @@ def unicast_report(text, receipts=False):
         return dict(evidence, received=received & mask, submitted=head['submitted'],
                     completed=head['completed'], copies=totals['copies'], limited=totals['limited'])
     return dict(state='active', bindings=head['bindings'], pending=queued, rings=rings,
+                submitted=head['submitted'], completed=head['completed'],
                 rules_current=same, matches=matches[1:] if same and rules else None,
                 rule_bytes=sizes[1:] if same and rules else None, unmatched=sizes[0],
                 destinations=len(clients), attributed=sum(clients.values()),
@@ -1464,7 +1465,7 @@ def status():
         mode = 'conflict'
     hw = ppe_snapshot() if record else None
     return dict(mode=mode, saved_source=saved_source(), monitor=record, ppe=hw,
-                probe=probe_status(record, hw), pair_active=active, unicast=unicast_status(),
+                probe=probe_status(record, hw), pair_active=active,
                 passwall=passwall_status(), eip=eip_status(),
                 dma_reserved=reserved, dma_registered=dma,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
@@ -1574,7 +1575,14 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['unicast-receipt']:
+    # Keep dedicated TOPS diagnostics local. Normal rpcd polls must not
+    # issue a management mailbox command to sample the RX rings.
+    if sys.argv[1:] == ['unicast-status']:
+        report = unicast_status()
+        if report is None:
+            sys.exit('No unicast driver')
+        print(json.dumps(report))
+    elif sys.argv[1:] == ['unicast-receipt']:
         report = unicast_status(True)
         if not report or not report.get('token'):
             sys.exit('No active unicast observation')
