@@ -7,9 +7,8 @@
 #      carries packets=/bytes= per direction (nf_conntrack_acct is on by
 #      default in this target tree), so the difference between two samples is
 #      the traffic of that flow in that interval.
-#   2. AdGuard Home's querylog is read incrementally.  Its base64 Answer field
-#      is decoded by ans.lua, which yields (client, domain, resolved IP).
-#      That is what turns a bare destination IP into a name.
+#   2. Optional observations and service logs provide short-lived names.
+#      Only client-scoped hints or exact outbound tuples can name a flow.
 #   3. The two catalogues (apps.tsv, categories.tsv) are large - a couple of
 #      thousand applications over ~80k keys.  Reading them on every poll would
 #      cost more than the accounting itself, so they are read ONLY when a host
@@ -50,7 +49,8 @@ set -u
 STATE_DIR=${STATE_DIR:-/tmp/traffic}
 SELF_DIR=${SELF_DIR:-/usr/share/traffic}
 CT=${CT:-/proc/net/nf_conntrack}
-LUA=${LUA:-/usr/bin/lua}
+CFG_MODE=auto
+IDENTITY='{"sources":[],"cx0":0}'
 # uci is not in the same place on every build.  It is /sbin/uci on OpenWrt and
 # ImmortalWrt, and the hard-coded /usr/bin/uci this used to carry does not fail
 # loudly when it is wrong: uci_get() simply returns nothing, so every setting
@@ -166,6 +166,7 @@ uci_get() {
         enabled)        v=${TRAFFIC_ENABLED:-} ;;
         interval)       v=${TRAFFIC_INTERVAL:-} ;;
         datadir)        v=${TRAFFIC_DATADIR:-} ;;
+        identification) v=${TRAFFIC_IDENTIFICATION:-} ;;
         querylog)       v=${TRAFFIC_QUERYLOG:-} ;;
         lan4)           v=${TRAFFIC_LAN4:-} ;;
         lan6)           v=${TRAFFIC_LAN6:-} ;;
@@ -238,14 +239,6 @@ DNSKEY_AWK='
     }
 '
 
-normalize_dns() {
-    awk -F '\t' "$DNSKEY_AWK"'
-        NF==3 && $2!="" {
-            c=dnskey($1); d=dnskey($3)
-            if (c!="" && d!="") print c "\t" $2 "\t" d
-        }'
-}
-
 expand6() {
     awk -v ip="$1" "$DNSKEY_AWK"'BEGIN { print dnskey(tolower(ip)) }'
 }
@@ -281,6 +274,8 @@ detect_querylog() {
 # "not there" and that is not an error.
 detect_dnslog() {
     local f
+    f=$($UCI -q get 'dhcp.@dnsmasq[0].logfacility' 2>/dev/null)
+    case "$f" in /*) [ -f "$f" ] && { printf '%s\n' "$f"; return; } ;; esac
     for f in /tmp/dnsmasq.log /var/log/dnsmasq.log /tmp/dnsmasq/dnsmasq.log; do
         [ -r "$f" ] && { printf '%s\n' "$f"; return; }
     done
@@ -291,10 +286,6 @@ load_config() {
     v=$(uci_get enabled);      [ -n "$v" ] && CFG_ENABLED=$v
     v=$(uci_get interval);     [ -n "$v" ] && CFG_INTERVAL=$v
     v=$(uci_get datadir);      [ -n "$v" ] && CFG_DATADIR=$v
-    v=$(uci_get querylog);     [ -n "$v" ] && CFG_QUERYLOG=$v
-    [ -n "$CFG_QUERYLOG" ] || CFG_QUERYLOG=$(detect_querylog)
-    v=$(uci_get dnsmasq_log);  [ -n "$v" ] && CFG_DNSLOG=$v
-    [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
     v=$(uci_get lan4);         [ -n "$v" ] && CFG_LAN4=$v
     [ -n "$CFG_LAN4" ] || CFG_LAN4=$(detect_lan)
     v=$(uci_get lan6);         [ -n "$v" ] && CFG_LAN6=$v
@@ -392,7 +383,9 @@ auto_purge() {
         : > "$CFG_DATADIR/series60.tsv"
         : > "$CFG_DATADIR/series1h.tsv"
         : > "$STATE_DIR/namemap.tsv"
+        rm -f "$STATE_DIR/pins.tsv"
         : > "$STATE_DIR/dnsmap.tsv"
+        rm -f "$STATE_DIR/identity.json"
         # The roll snapshot goes with the history it measured: it exists to say
         # "everything up to here is already archived", and after this the whole
         # session is unarchived again, so the next roll has to archive all of it.
@@ -425,114 +418,74 @@ init_state() {
         printf '%s\n' "$STATE_VERSION" > "$STATE_DIR/version"
         [ -n "$v" ] && log "state schema $v -> $STATE_VERSION: live counters reset"
     fi
+    if [ ! -f "$STATE_DIR/identity.json" ]; then
+        rm -f "$STATE_DIR/pins.tsv" "$STATE_DIR/observer.json" "$STATE_DIR/observed.json"
+        : > "$STATE_DIR/dnsmap.tsv"
+    fi
     [ -f "$STATE_DIR/flow.state" ] || : > "$STATE_DIR/flow.state"
     [ -f "$STATE_DIR/dnsmap.tsv" ] || : > "$STATE_DIR/dnsmap.tsv"
     [ -f "$STATE_DIR/totals.tsv" ] || : > "$STATE_DIR/totals.tsv"
     [ -f "$STATE_DIR/clients.tsv" ] || : > "$STATE_DIR/clients.tsv"
-    [ -f "$STATE_DIR/router.tsv" ] || : > "$STATE_DIR/router.tsv"
-    [ -f "$STATE_DIR/stat.tsv" ] || printf '0\n0\n0\n0\n' > "$STATE_DIR/stat.tsv"
+    [ -s "$STATE_DIR/router.tsv" ] || printf '0\n' > "$STATE_DIR/router.tsv"
+    [ -s "$STATE_DIR/stat.tsv" ] || printf '0\t0\t0\t0\n' > "$STATE_DIR/stat.tsv"
     [ -f "$STATE_DIR/ac.tsv" ] || : > "$STATE_DIR/ac.tsv"
     [ -f "$STATE_DIR/namemap.tsv" ] || : > "$STATE_DIR/namemap.tsv"
     [ -f "$STATE_DIR/series10.tsv" ] || : > "$STATE_DIR/series10.tsv"
     [ -f "$STATE_DIR/minute.tsv" ] || printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv"
     [ -f "$CFG_DATADIR/series60.tsv" ] || : > "$CFG_DATADIR/series60.tsv"
     [ -f "$CFG_DATADIR/series1h.tsv" ] || : > "$CFG_DATADIR/series1h.tsv"
-    [ -f "$STATE_DIR/meta" ] || printf '0\n0\n' > "$STATE_DIR/meta"
-    [ -f "$STATE_DIR/nmoff" ] || printf '0\n' > "$STATE_DIR/nmoff"
     [ -f "$STATE_DIR/nmtime" ] || printf '0\n' > "$STATE_DIR/nmtime"
-    [ -f "$STATE_DIR/dnslog.off" ] || printf '0\n' > "$STATE_DIR/dnslog.off"
     # completed rounds: a snapshot written at startup means collected_at alone no
     # longer says whether a full round has run, and this is what both the page
     # and the offline suite use to tell "started" from "working"
     [ -f "$STATE_DIR/rounds" ] || printf '0\n' > "$STATE_DIR/rounds"
     [ -f "$STATE_DIR/pending" ] || printf '0\n' > "$STATE_DIR/pending"
+    # Baseline per-client app totals once when upgrading from a session-only aggregate.
+    if [ -s "$STATE_DIR/arch/totals.tsv" ] && [ ! -e "$STATE_DIR/arch/ac.tsv" ]; then
+        cp "$STATE_DIR/ac.tsv" "$STATE_DIR/arch/ac.tsv"
+    fi
     # the current hour bucket, written here so the page can always say which one
     # it is showing (roll_hour rewrites it when the hour turns over)
     [ -f "$STATE_DIR/hour" ] || date +%Y-%m-%dT%H > "$STATE_DIR/hour" 2>/dev/null
     [ -f "$CFG_DATADIR/hourly.tsv" ] || : > "$CFG_DATADIR/hourly.tsv"
 }
 
-# ---------------------------------------------------------------- querylog
-poll_dns() {
-    local size off
-    [ -r "$CFG_QUERYLOG" ] || return 0
-    size=$(wc -c < "$CFG_QUERYLOG" 2>/dev/null || echo 0)
-    off=$(sed -n '1p' "$STATE_DIR/meta" 2>/dev/null)
-    case "$off" in ''|*[!0-9]*) off=0 ;; esac
-    # a rotated (smaller) file means we start over
-    [ "$size" -lt "$off" ] && off=0
-    if [ "$size" -gt "$off" ]; then
-        # Lower-cased on the way in: DNS names are case-insensitive, and a
-        # client that shouts must not miss the catalogue.  It also makes IPv6
-        # literals agree with the way conntrack writes them.  Doing it here
-        # keeps tolower() out of every awk program - busybox awk is not
-        # guaranteed to have it.
-        tail -c +$((off + 1)) "$CFG_QUERYLOG" 2>/dev/null \
-            | "$LUA" "$SELF_DIR/ans.lua" 2>/dev/null \
-            | tr 'A-Z' 'a-z' | normalize_dns >> "$STATE_DIR/dnsmap.tsv"
-    fi
-    # Remember where we stopped.  A line still being written may be skipped;
-    # at one line per round that is not worth the complexity of buffering.
-    {
-        printf '%s\n' "$size"
-        sed -n '2p' "$STATE_DIR/meta" 2>/dev/null || echo 0
-    } > "$STATE_DIR/meta.new" && mv -f "$STATE_DIR/meta.new" "$STATE_DIR/meta"
+# Re-evaluate sources without restarting nft, WAN or conntrack baselines.
+identification_mode() {
+    case "$(uci_get identification)" in
+        auto|'') CFG_MODE=auto ;;
+        adguard) CFG_MODE=adguard ;;
+        *) CFG_MODE=independent ;;
+    esac
 }
 
-# Read the dnsmasq query log as a second name source.
-#
-# AdGuard Home is not necessarily the resolver a client query reaches.  When
-# passwall has taken the system dnsmasq over (its helper_dnsmasq.lua "stretches"
-# dhcp.@dnsmasq[0] and installs its own conf-dir), the client talks to dnsmasq,
-# dnsmasq steers the proxied domains to the passwall DNS front-end, and only
-# the rest is forwarded on - by default to AdGuard Home, whose redirect mode is
-# literally named dnsmasq-upstream.  Two consequences for naming:
-#
-#   * a proxied domain is answered by passwall, so AdGuard never sees the query
-#     and its log cannot name that flow at all;
-#   * for the queries AdGuard does see, the client field is dnsmasq (127.0.0.1),
-#     not the device, so an exact client-to-name match is impossible.
-#
-# The dnsmasq log has both the real client address and the domains that never
-# reach AdGuard, so it is worth reading when it exists.  A query and its answer
-# are separate lines and the answer carries no client, so the client of the most
-# recent query for that name is used; interleaved queries for the same name from
-# two devices can therefore be attributed to the wrong one.  That is a rare case
-# and it still beats having no name at all.
-poll_dnsmasq() {
-    local size off
-    [ -n "$CFG_DNSLOG" ] || return 0
-    [ -r "$CFG_DNSLOG" ] || return 0
-    size=$(wc -c < "$CFG_DNSLOG" 2>/dev/null || echo 0)
-    off=$(sed -n '1p' "$STATE_DIR/dnslog.off" 2>/dev/null)
-    case "$off" in ''|*[!0-9]*) off=0 ;; esac
-    # a rotated (smaller) file means we start over
-    [ "$size" -lt "$off" ] && off=0
-    if [ "$size" -gt "$off" ]; then
-        tail -c +$((off + 1)) "$CFG_DNSLOG" 2>/dev/null | awk '
-            function isip(s) {
-                if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 1
-                if (s ~ /:/ && s ~ /^[0-9a-fA-F:]+$/) return 1
-                return 0
-            }
-            {
-                for (i = 1; i <= NF; i++) {
-                    if ($i ~ /^query\[/) {
-                        d = $(i + 1)
-                        for (j = i; j <= NF; j++) if ($j == "from") c = $(j + 1)
-                        if (d != "" && c != "") who[d] = c
-                        next
-                    }
-                    if (($i == "reply" || $i == "cached") && $(i + 2) == "is") {
-                        d = $(i + 1); a = $(i + 3)
-                        if (d != "" && isip(a) && (d in who)) print who[d] "\t" d "\t" a
-                        next
-                    }
-                }
-            }' | tr 'A-Z' 'a-z' | normalize_dns >> "$STATE_DIR/dnsmap.tsv"
+identify() {
+    local dev result
+    identification_mode
+    CFG_QUERYLOG=
+    CFG_DNSLOG=
+    if [ "$CFG_MODE" != independent ]; then
+        CFG_QUERYLOG=$(uci_get querylog)
+        # Older defaults saved a guessed path at install time.
+        if [ -z "$CFG_QUERYLOG" ] || { [ "$CFG_QUERYLOG" = /etc/config/adGuardConfig/workspace/data/querylog.json ] && [ ! -f "$CFG_QUERYLOG" ]; }; then
+            CFG_QUERYLOG=$(detect_querylog)
+        fi
     fi
-    printf '%s\n' "$size" > "$STATE_DIR/dnslog.off.new" \
-        && mv -f "$STATE_DIR/dnslog.off.new" "$STATE_DIR/dnslog.off"
+    if [ "$CFG_MODE" = auto ]; then
+        CFG_DNSLOG=$(uci_get dnsmasq_log)
+        [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
+    fi
+    dev=$(detect_lan_dev)
+    if result=$(timeout 3 python3 -B "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
+        "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX") && [ -n "$result" ]; then
+        IDENTITY=$result
+    else
+        IDENTITY='{"sources":[],"cx0":0,"unavailable":true}'
+        : > "$STATE_DIR/dnsmap.tsv"
+        : > "$STATE_DIR/devices.tsv"
+        : > "$STATE_DIR/cx0.tsv"
+        rm -f "$STATE_DIR/observer.json" "$STATE_DIR/epoch" "$STATE_DIR/pins.tsv" "$STATE_DIR/identity.json"
+    fi
 }
 
 # ---------------------------------------------------------------- name resolution
@@ -546,28 +499,33 @@ poll_dnsmasq() {
 
 # Fingerprint used to notice that the catalogue was replaced under us.
 catalog_fingerprint() {
+    if command -v stat >/dev/null 2>&1 && [ -r "$CFG_APPMAP" ] && [ -r "$CFG_CATEGORIES" ]; then
+        stat -c '%i:%Y:%s' "$CFG_APPMAP" "$CFG_CATEGORIES" 2>/dev/null && return
+    fi
     printf '%s:%s\n' \
         "$(wc -c < "$CFG_APPMAP" 2>/dev/null || echo 0)" \
         "$(wc -c < "$CFG_CATEGORIES" 2>/dev/null || echo 0)"
 }
 
 # Resolve a batch of host names against the catalogue.  Prints namemap rows.
-resolve_batch() {
-    awk -v appmap="$CFG_APPMAP" -v catmap="$CFG_CATEGORIES" -v hosts="$1" '
-    # The registrable domain: the fallback label when a host name is in neither
-    # table.  A small public-suffix list is enough for that.
+SITE_AWK='
     function app_of(d,   n, p, last2) {
         if (d == "") return ""
         n = split(d, p, ".")
         if (n < 2) return d
         last2 = p[n-1] "." p[n]
-        if (n >= 3 && (last2 == "com.cn" || last2 == "net.cn" || last2 == "org.cn" ||
-                       last2 == "edu.cn" || last2 == "gov.cn" || last2 == "co.jp" ||
-                       last2 == "co.uk" || last2 == "com.hk" || last2 == "com.tw" ||
-                       last2 == "co.kr"))
+        if (n >= 4 && p[n-2] "." last2 == "blogspot.co.uk") return p[n-3] "." p[n-2] "." last2
+        if (n >= 3 && index(" com.cn net.cn org.cn gov.cn edu.cn co.uk org.uk ac.uk gov.uk net.uk com.au net.au org.au edu.au gov.au co.jp ne.jp or.jp ac.jp go.jp co.nz net.nz org.nz co.kr com.tw com.hk com.sg com.br co.in co.za github.io gitlab.io codeberg.page pages.dev workers.dev vercel.app netlify.app appspot.com firebaseapp.com web.app blogspot.com wordpress.com notion.site cloudfront.net azurewebsites.net azurestaticapps.net herokuapp.com readthedocs.io readthedocs.org surge.sh duckdns.org ddns.net synology.me myqnapcloud.com r2.dev ", " " last2 " "))
             return p[n-2] "." last2
         return last2
     }
+'
+
+resolve_batch() {
+    awk -v appmap="$CFG_APPMAP" -v catmap="$CFG_CATEGORIES" -v hosts="$1" '
+    # The registrable domain: the fallback label when a host name is in neither
+    # table.  A small public-suffix list is enough for that.
+    '"$SITE_AWK"'
     # Longest suffix that the table knows, walking one label at a time.  This is
     # what keeps the lookup O(labels) instead of a scan over every key.
     function longest(h, tab,   s, i) {
@@ -611,30 +569,28 @@ resolve_batch() {
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
-    local off size fp
-    [ -s "$STATE_DIR/dnsmap.tsv" ] || return 0
+    local fp
+    if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
+        printf '0\n' > "$STATE_DIR/pending"
+        return 0
+    fi
 
+    if [ "$(wc -l < "$STATE_DIR/namemap.tsv")" -gt 50000 ]; then
+        : > "$STATE_DIR/namemap.tsv"
+        rm -f "$STATE_DIR/catfp"
+    fi
     # A replaced catalogue invalidates every cached answer, so start over.  The
     # whole known set is then re-resolved in a single batch.
     fp=$(catalog_fingerprint)
     if [ "$(cat "$STATE_DIR/catfp" 2>/dev/null)" != "$fp" ]; then
         : > "$STATE_DIR/namemap.tsv"
-        printf '0\n' > "$STATE_DIR/nmoff"
         printf '0\n' > "$STATE_DIR/nmtime"
+        rm -f "$STATE_DIR/pins.tsv"
         printf '%s\n' "$fp" > "$STATE_DIR/catfp"
         log "catalogue changed, re-resolving known host names"
     fi
-    size=$(wc -c < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
-    off=$(sed -n '1p' "$STATE_DIR/nmoff" 2>/dev/null)
-    case "$off" in ''|*[!0-9]*) off=0 ;; esac
-    [ "$size" -lt "$off" ] && off=0
-    # nothing new since the last pass: nothing can be pending either
-    [ "$size" -gt "$off" ] || { printf '0\n' > "$STATE_DIR/pending"; return 0; }
-
-    # Host names we have already answered are dropped here, not inside awk, so
-    # the batch stays proportional to what is genuinely new.
-    tail -c +$((off + 1)) "$STATE_DIR/dnsmap.tsv" 2>/dev/null \
-        | awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" '
+    # Snapshots expire and change order even if their byte length is unchanged.
+    awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" '
             BEGIN {
                 while ((getline l < nm) > 0) {
                     split(l, f, "\t")
@@ -645,8 +601,8 @@ resolve_names() {
             {
                 h = $2
                 sub(/\r$/, "", h)
-                if (h != "" && !(h in known) && !(h in got)) { got[h] = 1; print h }
-            }' > "$STATE_DIR/newhosts.txt" 2>/dev/null
+                if (h != "" && h != "-" && !(h in known) && !(h in got)) { got[h] = 1; print h }
+            }' "$STATE_DIR/dnsmap.tsv" > "$STATE_DIR/newhosts.txt" 2>/dev/null
 
     if [ -s "$STATE_DIR/newhosts.txt" ]; then
         local pending now last
@@ -655,7 +611,7 @@ resolve_names() {
         last=$(sed -n '1p' "$STATE_DIR/nmtime" 2>/dev/null)
         case "$last" in ''|*[!0-9]*) last=0 ;; esac
         # Throttle: a handful of fresh names is not worth re-reading the whole
-        # catalogue.  The offset stays where it is so they are picked up on a
+        # catalogue. Still-active hints are picked up on a
         # later pass - until then they read as their registrable domain.  The
         # page can cut that wait short: rpcd drops a flag when someone who is
         # actually looking at the page asks for the names now.
@@ -670,7 +626,6 @@ resolve_names() {
     fi
     printf '0\n' > "$STATE_DIR/pending"
 
-    printf '%s\n' "$size" > "$STATE_DIR/nmoff.new" && mv -f "$STATE_DIR/nmoff.new" "$STATE_DIR/nmoff"
     return 0
 }
 
@@ -678,11 +633,12 @@ resolve_names() {
 poll_ct() {
     local now mono closed contiguous=${CT_CONTIGUOUS:-0}
     CT_CONTIGUOUS=0
+    WINDOW_OK=0
     CT_NEW_CPS=
     now=$(date +%s)
     mono=$(awk '{ printf "%.0f", $1*1000; exit }' "${TRAFFIC_PROC_UPTIME:-/proc/uptime}" 2>/dev/null)
     closed=${TRAFFIC_CT_CLOSED:-/proc/net/nf_conntrack_closed}
-    rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
+    rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" "$STATE_DIR/conntrack.json.new"
     if [ ! -r "$CT" ]; then
         printf '{"available":false,"coverage":"conntrack_unavailable","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new" &&
             mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
@@ -697,6 +653,7 @@ poll_ct() {
         -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@"); then
         if mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
             CT_CONTIGUOUS=1
+            WINDOW_OK=1
         else
             CT_NEW_CPS=
         fi
@@ -705,7 +662,9 @@ poll_ct() {
         rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
         printf '{"available":false,"coverage":"incomplete_snapshot","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new"
     fi
-    [ ! -f "$STATE_DIR/conntrack.json.new" ] || mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
+    if [ ! -f "$STATE_DIR/conntrack.json.new" ] || ! mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"; then
+        WINDOW_OK=0
+    fi
 }
 
 poll_alerts() {
@@ -1254,7 +1213,10 @@ classify() {
         printf '0\n0\n' > "$STATE_DIR/sample.new" && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
         return 0
     fi
-    awk -v dns="$STATE_DIR/dnsmap.tsv" -v tot="$STATE_DIR/totals.tsv" \
+    rm -f "$STATE_DIR/pins.new" "$STATE_DIR/ac.new"
+    awk -v rules="$STATE_DIR/cx0.tsv" -v dns="$STATE_DIR/dnsmap.tsv" -v tot="$STATE_DIR/totals.tsv" \
+        -v pins="$STATE_DIR/pins.tsv" -v nextpins="$STATE_DIR/pins.new" -v epoch="$STATE_DIR/epoch" \
+        -v active="$STATE_DIR/flow.state" -v detail="${WINDOW_FILE:-}" \
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
         -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
@@ -1266,6 +1228,7 @@ classify() {
         return (host in nm) ? nm[host] : "site\t" app_of(host)
     }
     function remember(key,host,   old) {
+        if (key in hints && hints[key]!=host) ambiguous[key]=1
         if (!(key in hints)) hints[key]=host
         else {
             old=hints[key]
@@ -1275,18 +1238,7 @@ classify() {
     # The registrable domain: what to show when a host name was in neither
     # catalogue, i.e. an unidentified website.  A small public-suffix list is
     # enough here.
-    function app_of(d,   n, p, last2) {
-        if (d == "") return ""
-        n = split(d, p, ".")
-        if (n < 2) return d
-        last2 = p[n-1] "." p[n]
-        if (n >= 3 && (last2 == "com.cn" || last2 == "net.cn" || last2 == "org.cn" ||
-                       last2 == "edu.cn" || last2 == "gov.cn" || last2 == "co.jp" ||
-                       last2 == "co.uk" || last2 == "com.hk" || last2 == "com.tw" ||
-                       last2 == "co.kr"))
-            return p[n-2] "." last2
-        return last2
-    }
+    '"$SITE_AWK"'
     # Last resort: what the protocol and port alone say.  This is the layer that
     # turns an unnamed encrypted flow into "SSL/TLS" (or QUIC / HTTP / ...)
     # rather than leaving it in an undifferentiated heap.
@@ -1304,7 +1256,7 @@ classify() {
         if (p == 53 || p == 853 || p == 5353 || p == 5355) return "DNS"
         if (proto == "udp" && (p == 3478 || p == 3479 || p == 3480 || p == 19302 || p == 5349)) return "STUN"
         if (proto == "tcp" && (p == 554 || p == 8554)) return "RTSP"
-        if (proto == "tcp" && p == 1935) return "FLV"
+        if (proto == "tcp" && p == 1935) return "RTMP"
         if (p == 25 || p == 110 || p == 143 || p == 465 || p == 587 || p == 993 || p == 995) return "Email"
         if (p == 22 || p == 2222) return "SSH"
         if (p == 23) return "Telnet"
@@ -1340,16 +1292,32 @@ classify() {
             if (f[1] != "" && f[3] != "") nm[f[1]] = f[2] "\t" f[3]
         }
         close(nmap)
+        # Preserve a confirmed name on the same kernel connection lifetime.
+        # Import only pins from this mode, and discard inactive lifetimes.
+        if ((getline generation < epoch) > 0 && generation!="") {
+            if ((getline l < pins)>0 && l==generation) {
+                while ((getline l < pins)>0) {
+                    split(l,f,"\t"); pinned[f[1]]=f[2]; strong[f[1]]=f[3]
+                }
+                close(pins)
+            }
+        }
+        close(epoch)
         while ((getline l < dns) > 0) {
-            if (split(l,f,"\t")!=3 || f[2]=="") continue
+            if (split(l,f,"\t")!=5 || f[2]=="") continue
             client=f[1]; dest=f[3]
             if (length(client)!=39 && index(client,":")) client=dnskey(client)
             if (length(dest)!=39 && index(dest,":")) dest=dnskey(dest)
             if (client=="" || dest=="") continue
-            remember(client "|" dest,f[2])
-            remember(dest,f[2])
+            pair=client "|" dest
+            if (f[4]+0) pair=pair "|tcp|" f[4] "|" f[5]
+            remember(pair,f[2])
         }
         close(dns)
+        while ((getline l < rules) > 0) {
+            if (split(l,f,"\t")==2) assisted[f[1]]=f[2]
+        }
+        close(rules)
         while ((getline l < tot) > 0) { split(l, f, "\t"); up[f[1]] = f[2] + 0; dn[f[1]] = f[3] + 0 }
         close(tot)
         while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0; cdown[f[1]]=f[3]+0; cup[f[1]]=f[4]+0 }
@@ -1373,6 +1341,7 @@ classify() {
         proto = k[2]; src = k[3]; dst = k[5]; port = k[6]
         u = $2 + 0; d = $3 + 0; t = u + d
         if (t <= 0) next
+        outbound=1
         # Not a client when the source is the router itself: either it is one of
         # the box own addresses, or it is outside the LAN prefix (a WAN-sourced
         # flow is the far end of the tunnel).
@@ -1380,7 +1349,7 @@ classify() {
               (lan6 != "" && index(src, lan6) == 1)) || (src in isself)) {
             if (!(dst in isself) && ((lan4 != "" && index(dst, lan4) == 1) ||
                                     (lan6 != "" && index(dst, lan6) == 1))) {
-                peer=src; src=dst; dst=peer; port=k[4]
+                outbound=0; peer=src; src=dst; dst=peer; port=k[4]
                 v=u; u=d; d=v
             } else {
                 rb["proxy"] += t
@@ -1389,16 +1358,36 @@ classify() {
         }
         cb[src] += t; cdown[src] += d; cup[src] += u
 
-        # Which client resolved this destination decides "exact" vs "any".
-        dest=dnskey(dst); pair=dnskey(src) "|" dest
-        if (pair in hints) { dom=hints[pair]; via="exact" }
-        else { dom=(dest in hints)?hints[dest]:""; via="any" }
+        dom=""; kind="transport"; site=""; evidence="transport"
+        if (outbound && k[7]=="z:0") {
+            pair=dnskey(src) "|" dnskey(dst)
+            flow=pair "|" proto "|" k[4] "|" port
+            if (flow in hints) {
+                dom=ambiguous[flow] ? "-" : hints[flow]
+                if (strong[$1] && ($1 in pinned) && pinned[$1]!=dom) dom="-"
+                strong[$1]=1
+            } else if ($1 in pinned) dom=pinned[$1]
+            else if (pair in hints) dom=hints[pair]
+            if (!strong[$1] && (pair in hints) && hints[pair]!=dom) dom="-"
+            if (generation!="" && k[8] ~ /^id:[0-9]+$/ && dom!="") pinned[$1]=dom
+            if (dom=="-") dom=""
+            if (dom!="") {
+                # A catalogue label can agree across aliases without proving
+                # which website the client visited. Never pick the first alias.
+                if (strong[$1]) {
+                    evidence="flow_hint"
+                    if (!ambiguous[flow]) site=dom
+                } else if (pair in hints && hints[pair]==dom && !ambiguous[pair]) {
+                    evidence="client_dns"; site=dom
+                } else evidence="label_only"
+            }
+        }
 
         # The three kinds below must partition the client traffic, so the
         # counters are bumped only once the kind is known.
         if (dom == "") {
-            # no DNS answer for this destination: the protocol is all we have
-            a = proto_bucket(proto, port)
+            # No reliable name. Use only the verified protocol bucket.
+            a = outbound && ($1 in assisted) ? assisted[$1] : proto_bucket(proto, port)
             k_o += t
         }
         else {
@@ -1408,17 +1397,33 @@ classify() {
             else           { kind = "site"; a = app_of(dom) }
 
             if (kind == "cat") k_b += t
-            else if (via == "exact") m_c += t
-            else m_g += t
+            else m_c += t
         }
         up[a] += u; dn[a] += d
         ac[a "|" src] += t
+        # The local window is another view of this delta, not a second ledger.
+        # Exclude router services and intra-LAN traffic from the gateway view.
+        if (detail!="" && !(dst in isself) &&
+            !(lan4!="" && index(dst,lan4)==1) && !(lan6!="" && index(dst,lan6)==1)) {
+            wk=src "\t" proto "\t" kind "\t" a "\t" site "\t" evidence
+            if (!(wk in wu) && ++groups>2048) wk="-\t-\toverflow\t-\t\toverflow"
+            wu[wk]+=u; wd[wk]+=d
+        }
         # client-side throughput of this round, for the two-tier series; the
         # proxy tunnel is excluded because what it carries is already counted
         # on the client side of the flow
         sd += d; su += u
     }
     END {
+        if (generation!="") {
+            print generation > nextpins
+            while ((getline l < active)>0) {
+                split(l,f,"\t")
+                if (f[1] in pinned) print f[1] "\t" pinned[f[1]] "\t" (strong[f[1]]+0) > nextpins
+            }
+            close(active)
+            close(nextpins)
+        }
         for (x in up) { if (up[x] + dn[x] > 0) printf "%s\t%.0f\t%.0f\n", x, up[x], dn[x] > tot }
         # Only one source contributes to clients.tsv in each round.
         if (!acct) for (y in cb) {
@@ -1427,12 +1432,14 @@ classify() {
         printf "%.0f\n", rb_total + rb["proxy"] > rt
         printf "%.0f\t%.0f\t%.0f\t%.0f\n", m_c, m_g, k_b, k_o > st
         printf "%.0f\n%.0f\n", sd, su > smp
+        for (wk in wu) printf "%s\t%.0f\t%.0f\n", wk,wu[wk],wd[wk] > detail
         for (z in ac) {
             if (ac[z] <= 0) continue
             split(z, zp, "|")
             printf "%s\t%s\t%.0f\n", zp[1], zp[2], ac[z] > acnew
         }
-    }' "$STATE_DIR/flow.delta"
+    }' "$STATE_DIR/flow.delta" || return 1
+    [ -f "$STATE_DIR/pins.new" ] && mv -f "$STATE_DIR/pins.new" "$STATE_DIR/pins.tsv"
     [ -f "$STATE_DIR/ac.new" ] && mv -f "$STATE_DIR/ac.new" "$STATE_DIR/ac.tsv"
     [ -f "$STATE_DIR/sample.new" ] && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
     return 0
@@ -1603,24 +1610,39 @@ record_sample() {
 # well.  This is the same difference roll_hour archives, so nothing is counted
 # twice: what is already in the archive is subtracted out.  It lives in /tmp and
 # never touches the overlay, because it is written every round.
+# Collapse dual-stack addresses only with an unambiguous current MAC.
+# Never merge by hostname, and do not alter the address-keyed byte ledger.
+app_clients() {
+    awk -F'\t' -v prev="$1" -v devices="$STATE_DIR/devices.tsv" '
+        BEGIN {
+            while ((getline l < prev)>0) { split(l,f,"\t"); base[f[1],f[2]]=f[3] }
+            close(prev)
+            while ((getline l < devices)>0) { split(l,f,"\t"); mac[f[1]]=f[2] }
+            close(devices)
+        }
+        {
+            d=$3-base[$1,$2]
+            if (d<=0) next
+            key=$1 SUBSEP (($2 in mac)?mac[$2]:$2)
+            if (!(key in bytes)) count[$1]++
+            bytes[key]+=d
+            if (d>peak[key]) { peak[key]=d; ip[key]=$2 }
+            if (bytes[key]>best[$1]) { best[$1]=bytes[key]; who[$1]=key }
+        }
+        END {
+            for (app in count) printf "%s\t%.0f\t%.0f\t%s\n",app,count[app],best[app],ip[who[app]]
+        }' "$STATE_DIR/ac.tsv" 2>/dev/null
+}
+
 publish_current() {
     local arch="$STATE_DIR/arch" hour hr shr wd wu swd swu dwd dwu
     hour=$(date +%Y-%m-%dT%H 2>/dev/null)
     [ -n "$hour" ] || return 0
     mkdir -p "$arch" 2>/dev/null
 
-    # applications: totals.tsv is <name> up down, cur.apps is <name> down up
-    # (plus the busiest client, its bytes and the client count when ac.agg has
-    # them).  Without those three the hour in progress - which is the whole of
-    # what a range view has for the first hour after an install - could never
-    # name a client, so those columns stayed empty until the clock crossed the
-    # hour and roll_hour wrote the archived form of the same row.
-    #
-    # The client named here is the session's busiest for that application rather
-    # than strictly this hour's: ac.agg is a live aggregate with no time window.
-    # It is the same client that has dominated the hour in practice, and a name
-    # that is right in the ordinary case beats a dash that is always right.
-    awk -F'\t' -v snap="$arch/totals.tsv" -v agg="$STATE_DIR/ac.agg" '
+    # Compare each client against the prior hour before selecting the leader.
+    app_clients "$arch/ac.tsv" > "$STATE_DIR/hour.agg"
+    awk -F'\t' -v snap="$arch/totals.tsv" -v agg="$STATE_DIR/hour.agg" '
         BEGIN {
             while ((getline l < snap) > 0) {
                 split(l, f, "\t"); su[f[1]] = f[2] + 0; sd[f[1]] = f[3] + 0
@@ -1818,24 +1840,10 @@ roll_hour() {
         ' "$STATE_DIR/clients.tsv" >> "$CFG_DATADIR/hourly.tsv"
     fi
 
-    # The busiest client of each application, so a range view can name it.  The
-    # archive holds app rows and client rows but not the correlation between
-    # them, which is why every per-application client column was a dash in a
-    # range and only the session view could fill it.  ac.agg is where the
-    # collector already keeps that correlation: <app> <count> <bytes> <client>.
-    # The client is stored as the address it is; the page turns it into a device
-    # name from the live summary, which carries the lease names anyway.
-    #
-    # This deliberately sits outside the branch above.  ac.agg comes from ac.tsv,
-    # which is written from the flow log on every poll whichever layer produced
-    # the client totals, so the correlation exists in both counter modes.  Inside
-    # the old fallback branch it was reachable only with nft off, so no archived hour
-    # ever carried a busiest client and every range view showed a dash.
-    if [ -s "$STATE_DIR/ac.agg" ]; then
-        awk -F'\t' -v h="$hour" '
-            $1 != "" && $4 != "" { printf "%s\tapptop\t%s\t%s\t%.0f\t%.0f\n", h, $1, $4, $3 + 0, $2 + 0 }
-        ' "$STATE_DIR/ac.agg" >> "$CFG_DATADIR/hourly.tsv"
-    fi
+    app_clients "$arch/ac.tsv" | awk -F'\t' -v h="$hour" '
+        $1 != "" && $4 != "" { printf "%s\tapptop\t%s\t%s\t%.0f\t%.0f\n", h, $1, $4, $3 + 0, $2 + 0 }
+    ' >> "$CFG_DATADIR/hourly.tsv"
+    cp -f "$STATE_DIR/ac.tsv" "$arch/ac.tsv" 2>/dev/null
 
     if [ "$dhr" -gt 0 ]; then
         printf '%s\trouter\tproxy\t%s\t0\n' "$hour" "$dhr" >> "$CFG_DATADIR/hourly.tsv"
@@ -1860,25 +1868,8 @@ roll_hour() {
     printf '%s\n%s\n' "$wd" "$wu" > "$arch/wan.snap" 2>/dev/null
 
     prune_hourly
-    prune_dnsmap
     printf '%s\n' "$hour" > "$STATE_DIR/hour"
     log "hourly bucket $hour written"
-}
-
-# Bound the (client, host, ip) map.  It only grows while the box is up, and
-# classify() reads it on every poll, so a busy network would slowly make every
-# poll more expensive.  Names already resolved live in namemap.tsv and survive
-# this, so a pruned entry degrades to "no DNS answer" for that address only.
-prune_dnsmap() {
-    local max=$CFG_DNSMAP_MAX n
-    [ "$max" -gt 0 ] || return 0
-    n=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
-    [ "$n" -gt "$max" ] || return 0
-    tail -n "$max" "$STATE_DIR/dnsmap.tsv" > "$STATE_DIR/dnsmap.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/dnsmap.new" "$STATE_DIR/dnsmap.tsv"
-    # byte offsets into the file are meaningless after a rewrite
-    printf '0\n' > "$STATE_DIR/nmoff"
-    log "dnsmap pruned: $n -> $max entries"
 }
 
 # Keep only the newest $CFG_RETENTION*24 distinct hours.
@@ -1931,6 +1922,7 @@ write_summary() {
         # not totals and must not be nested inside "totals", or the page would
         # silently render none of them.
         printf '"version":"%s"' "$COLLECTOR_VERSION"
+        printf ',"identification":"%s","evidence":%s' "$CFG_MODE" "$IDENTITY"
         printf ',"acct":%s' "$ACCT_ON"
         # Forcing the nft counters on a router that offloads is the one
         # combination that undercounts silently, so the page is told to say so
@@ -1971,22 +1963,30 @@ write_summary() {
         # which addresses count as the box itself: shown by the page, and the
         # first thing to look at when a client list seems to have the box in it
         printf ',"self":"%s"' "$(printf '%s' "$CFG_SELF" | tr ' ' '\n' | grep -v '^$' | head -4 | tr '\n' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
-        # Per-application client breakdown, rebuilt with every snapshot: how
-        # many devices used an application, and which one carried most of it.
-        # The output is redirected explicitly so it does not land in the
-        # snapshot being assembled around it.
-        awk -F'\t' '
-            { sum[$1] += $3; cnt[$1] += 1
-              if ($3 > best[$1]) { best[$1] = $3; who[$1] = $2 } }
-            END { for (k in sum) printf "%s\t%.0f\t%.0f\t%s\n", k, cnt[k], best[k], who[k] }
-        ' "$STATE_DIR/ac.tsv" 2>/dev/null > "$STATE_DIR/ac.agg"
-
+        app_clients /dev/null > "$STATE_DIR/ac.agg"
+        # Keep the billing ledger address-keyed. Present a confirmed dual-stack
+        # station once, using its busiest address as a stable display key.
+        awk -F'\t' -v devices="$STATE_DIR/devices.tsv" '
+            BEGIN {
+                while ((getline l < devices)>0) {
+                    split(l,f,"\t"); mac[f[1]]=f[2]
+                }
+                close(devices)
+            }
+            {
+                id=($1 in mac)?mac[$1]:$1
+                total[id]+=$2
+                if ($2>peak[id]) { primary[id]=$1; peak[id]=$2 }
+            }
+            END {
+                for (id in total) if (total[id]>0) printf "%s\t%.0f\n",primary[id],total[id]
+            }' "$STATE_DIR/clients.tsv" > "$STATE_DIR/device-totals.tsv"
         printf ',"querylog":"%s","apps":[' "$(json_escape "$CFG_QUERYLOG")"
         # The heaviest N applications are picked inside awk instead of by a
         # "sort | head | awk" pipeline: the table is small but the pipeline cost
         # three processes on every snapshot, and a snapshot is written on every
         # poll.  A partial selection sort over N is a few thousand comparisons.
-        awk -F'\t' -v acagg="$STATE_DIR/ac.agg" -v leases="${TRAFFIC_LEASES:-/tmp/dhcp.leases}" \
+        awk -F'\t' -v acagg="$STATE_DIR/ac.agg" -v leases="$STATE_DIR/devices.tsv" \
             -v top="$CFG_TOP_APPS" '
           BEGIN {
               while ((getline l < acagg) > 0) {
@@ -1995,12 +1995,9 @@ write_summary() {
                   acn[f[1]] = f[2] + 0; acb[f[1]] = f[3] + 0; act[f[1]] = f[4]
               }
               close(acagg)
-              # a DHCP lease turns a bare address into something readable
+              # Use the same verified identity snapshot for both lists.
               while ((getline l < leases) > 0) {
-                  split(l, f, " ")
-                  if (f[3] != "" && f[4] != "") {
-                      nm = f[4]; gsub(/[^A-Za-z0-9._-]/, "_", nm); lname[f[3]] = nm
-                  }
+                  if (split(l, f, "\t")==4) lname[f[1]]=f[3]
               }
               close(leases)
               # The names below are not applications at all.  They are the last
@@ -2009,7 +2006,7 @@ write_summary() {
               # carried about a third of the attributed traffic.  Listed among the
               # applications they read as if an app called "SSL/TLS" had been used,
               # so the page is told which of these rows are protocol buckets.
-              npb = split("SSL/TLS QUIC HTTP DNS STUN RTSP Email ICMP Other", pbl, " ")
+              npb = split("SSL/TLS QUIC HTTP DNS STUN RTSP RTMP Email ICMP SSH Telnet FTP RDP SMB MQTT RADIUS SIP L2TP PPTP IPSec MSSQL MySQL PostgreSQL Redis NTP SNMP DHCP Other", pbl, " ")
               for (pi = 1; pi <= npb; pi++) proto[pbl[pi]] = 1
               n = 0
           }
@@ -2038,13 +2035,10 @@ write_summary() {
           }' "$STATE_DIR/totals.tsv" 2>/dev/null
         printf '],"clients":['
         # same trick for the busiest clients
-        awk -F'\t' -v leases="${TRAFFIC_LEASES:-/tmp/dhcp.leases}" -v top="$CFG_TOP_CLIENTS" '
+        awk -F'\t' -v leases="$STATE_DIR/devices.tsv" -v top="$CFG_TOP_CLIENTS" '
           BEGIN {
               while ((getline l < leases) > 0) {
-                  split(l, f, " ")
-                  if (f[3] != "" && f[4] != "") {
-                      nm = f[4]; gsub(/[^A-Za-z0-9._-]/, "_", nm); lname[f[3]] = nm
-                  }
+                  if (split(l, f, "\t")==4) lname[f[1]]=f[3]
               }
               close(leases)
               n = 0
@@ -2065,7 +2059,7 @@ write_summary() {
                   if (i > 1) printf ","
                   printf "{\"ip\":\"%s\",\"name\":\"%s\",\"bytes\":%.0f}", cip[i], disp, cby[i]
               }
-          }' "$STATE_DIR/clients.tsv" 2>/dev/null
+          }' "$STATE_DIR/device-totals.tsv" 2>/dev/null
         printf '],"totals":{'
         awk -F'\t' -v clients="$STATE_DIR/clients.tsv" '
             BEGIN {
@@ -2081,9 +2075,10 @@ write_summary() {
             printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f,\"client_bytes\":%.0f", down, up, ou, client_bytes
         }' "$STATE_DIR/totals.tsv" 2>/dev/null
         printf ',"router":%s' "$(cat "$STATE_DIR/router.tsv" 2>/dev/null || echo 0)"
-        printf ',"client_count":%s' "$(wc -l < "$STATE_DIR/clients.tsv" 2>/dev/null || echo 0)"
-        # stat.tsv: <named via same client> <named via any client> <bucket> <other>
-        awk -F'\t' '{ printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4 }' \
+        printf ',"client_count":%s' "$(wc -l < "$STATE_DIR/device-totals.tsv" 2>/dev/null || echo 0)"
+        # The second field preserves legacy counters. New cross-client matches are forbidden.
+        # Older empty sessions stored four separate lines of zeroes.
+        awk -F'\t' 'NR == 1 { printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4 }' \
             "$STATE_DIR/stat.tsv" 2>/dev/null
         printf '}}\n'
     } > "$STATE_DIR/summary.json.new" 2>/dev/null \
@@ -2095,8 +2090,10 @@ run() {
     load_config
     [ "$CFG_ENABLED" = "1" ] || { log "disabled by uci"; return 0; }
     init_state
+    rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state" "$STATE_DIR/window.tsv"
+    identification_mode
     auto_purge
-    log "started: interval=${CFG_INTERVAL}s lan4=$CFG_LAN4 lan6=$CFG_LAN6 querylog=$CFG_QUERYLOG"
+    log "started: interval=${CFG_INTERVAL}s lan4=$CFG_LAN4 lan6=$CFG_LAN6"
 
     # Publish a snapshot before doing any real work, so that the page reflects
     # the collector starting rather than staying empty until the first round
@@ -2116,9 +2113,6 @@ run() {
     local hour last_hour now
     last_hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
     while :; do
-        poll_dns
-        poll_dnsmasq
-        resolve_names
         poll_ct
         # the counters are read before classify(): they are what the client
         # totals come from, and reading them first keeps a rule rebuild from
@@ -2129,7 +2123,18 @@ run() {
         # window rather than two.
         iface_account
         poll_alerts
-        classify
+        identify
+        resolve_names
+        WINDOW_FILE=
+        if [ "$WINDOW_OK" = 1 ] && (umask 077; : > "$STATE_DIR/window.tsv"); then
+            WINDOW_FILE="$STATE_DIR/window.tsv"
+        fi
+        if ! classify || [ -z "$WINDOW_FILE" ] ||
+           ! timeout 2 python3 -B "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; then
+            rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
+        fi
+        rm -f "$STATE_DIR/window.tsv"
+        WINDOW_FILE=
         # what the one-second sampler needs: the same counters this round read,
         # and the same decision about which layer is authoritative
         publish_live_env

@@ -9,26 +9,25 @@ At viewport widths up to 52rem, the NPU / TOPS and DPDK sampling cards
 start collapsed. Larger screens start with both open. Live updates preserve
 each card’s state until the page is reloaded.
 
-## Why this exists
+## Accounting and identification
 
-An upstream device that classifies traffic by DPI (UniFi's application
-breakdown, for example) only sees what leaves the router. Once PassWall or
-OpenClash is in use, everything is inside an encrypted tunnel to one node, and
-every byte collapses into a single `SSL/TLS` bucket. AdGuard Home makes it
-worse for DNS-based identification: the clients' queries never leave the box.
+WAN interface counters, connection deltas and optional host counters run in all
+modes. Select the identification mode next to Throughput. A saved change takes
+effect on the next collector round and preserves byte baselines and history.
 
-The router, by contrast, sits at both ends of the tunnel. It can see
-the domain a client resolved, and it can see how many bytes each flow carried.
-This package joins those two facts and reports per-application traffic that an
-upstream gateway fundamentally cannot.
+| Identification | Query logs | Visible packets |
+|---|---|---|
+| Automatic (default) | Existing AdGuard Home and dnsmasq files | UDP DNS, TLS SNI, HTTP Host |
+| AdGuard Home only | AdGuard Home file only | TLS SNI, HTTP Host |
+| Independent | None | UDP DNS, TLS SNI, HTTP Host |
+
+Traffic never changes the resolver, turns on query logging or restarts PassWall.
+DNS log offsets, passive sessions and connection associations have a separate
+scope per mode. Switching clears active hints. Previous measurements keep their
+original attribution. The status beside the mode shows available sources and
+falls back to counters when observations fail.
 
 ## How it works
-
-```
-conntrack bytes  ─┐
-                  ├─► (client, destination IP) ─► domain ─► application
-AGH querylog     ─┘
-```
 
 1. **Connection counters** come from `/proc/net/nf_conntrack`. The collector
    prefers paired `bytes_total=` / `packets_total=` lifetime counters and a
@@ -37,11 +36,14 @@ AGH querylog     ─┘
    complete fallback. The collector samples every `traffic.settings.interval`
    seconds (default 10). An optional bounded `/proc/net/nf_conntrack_closed`
    snapshot supplies final counters and short connections between scans.
-2. **Domains** come from AdGuard Home's query log, read incrementally. Its
-   `Answer` field is a base64 DNS message; `ans.lua` decodes it and yields
-   `(client, domain, resolved IP)`.
-3. **Attribution** matches a flow's `(source, destination)` against those
-   mappings. A flow whose source is the router itself is the proxy tunnel and
+2. **Domains** come from validated per-client A/AAAA replies, including
+   CNAME chain expiry. The optional LAN observer matches visible HTTP Host
+   and TLS ClientHello SNI to the outbound TCP tuple. It stores no payload,
+   credentials, cookies or URLs in its snapshots.
+3. **Attribution** prefers connection evidence over an unambiguous answer
+   from the same client. A kernel lifetime ID keeps that association on the
+   original connection. Hints are never borrowed from a different client.
+   A flow whose source is the router itself is the proxy tunnel and
    is reported separately, so the traffic it carries is not counted twice. "The
    router itself" means two things: a source outside the LAN prefixes (the far
    end of a tunnel), and a source that *is* one of the box's own LAN addresses
@@ -112,54 +114,36 @@ AGH querylog     ─┘
    installed, or with `accounting` set to `0`, the client totals fall back to
    conntrack and the page says so.
 
-   **Flow offloading defeats any netfilter counter**, this one included: an
-   offloaded flow stops traversing the hooks after its first packets. For exact
-   totals, leave `option flow_offloading` off in `/etc/config/firewall`.
+   In automatic accounting mode offloaded connections use conntrack deltas
+   including hardware writeback where available. PPE and DPDK diagnostics
+   are separate observations and never increase the WAN or application totals.
 
-### Where the names come from, and where they cannot
+### Identity and coverage
 
-Naming a flow needs a `(client, domain, resolved IP)` triple. On this kind of
-router the client query does not necessarily reach AdGuard Home, because
-passwall reshapes DNS:
+The observer listens on the LAN device without promiscuous mode. A kernel filter
+selects UDP/53 and initial requests on TCP 80, 8000, 8080, 8880, 443, 8443
+and 9443. It accepts up to 1024 candidate packets per second, reads at most
+4096 bytes per packet and retains at most 8192 observations in RAM. It checks
+the DNS transaction ID, question, endpoints and reply lifetime. DNS TTLs are
+capped at 600 seconds. The dnsmasq reader starts at EOF, pairs new queries with
+replies and limits hints to 60 seconds. Log reads are capped at 512 KiB and
+4096 lines per source per round. Both independent and automatic modes work
+without a resolver log.
 
-* passwall's `helper_dnsmasq.lua` **stretches** the system dnsmasq — it takes
-  over `dhcp.@dnsmasq[0].server` and installs its own conf-dir — so the client
-  talks to dnsmasq and dnsmasq decides which domains go where;
-* passwall's default `dns_shunt` is `chinadns-ng`, and its default
-  `dns_redirect` is `1`, so proxied domains are answered by passwall itself;
-* AdGuard Home's default redirect mode is literally `dnsmasq-upstream`: it sits
-  *behind* dnsmasq, not in front of the clients.
+Client names use a verified IP-to-MAC mapping from ARP, NDP and valid DHCP
+leases. A local alias in `/etc/traffic/clients.tsv` (one MAC followed by a
+space and a display name per line) overrides static DHCP names and lease names.
+The association list labels unnamed Wi-Fi stations. The session groups IPv4
+and IPv6 addresses only when the MAC agrees. The underlying history retains
+address totals. A detected IP owner change invalidates associations for that
+address and suppresses the ambiguous name for the session.
 
-Two consequences, both visible on a real router as a large unattributed share:
-
-1. **A proxied domain is answered by passwall, so AdGuard never sees the query.**
-   Its log cannot name that flow, and no local DNS answer exists to match the
-   flow destination against.
-2. **For the queries AdGuard does see, the client field is dnsmasq
-   (`127.0.0.1`), not the device**, so an exact client-to-name match is
-   impossible and the flow can only be named through the "any client resolved
-   this address" path — or not at all.
-
-The `dnsmasq_log` option closes both gaps where a log file exists, because
-dnsmasq's own query log carries the real client address *and* the domains that
-never reach AdGuard:
-
-```
-uci set dhcp.@dnsmasq[0].logqueries='1'
-uci set dhcp.@dnsmasq[0].logfacility='/tmp/dnsmasq.log'
-uci commit dhcp && /etc/init.d/dnsmasq restart
-```
-
-Reading that file is off unless it exists; `traffic.settings.dnsmasq_log` can
-also point at it explicitly. It is read incrementally, and a query and its
-answer are paired by name (the answer line carries no client), so two devices
-asking for the same name at the same moment can be attributed to the wrong one —
-rare, and still better than no name.
-
-What remains unnameable by design: a domain the **proxy node resolves
-remotely**. Nothing on the router ever sees that answer, so no counter, log or
-catalogue here can name it; such flows stay in the protocol bucket. Naming them
-needs the proxy's own logs, which is a different integration.
+If a recent complete utilization sample and the loaded CX0 mirror interface
+are available, the collector checks one batch of up to eight TCP/UDP tuples
+against common protocol rules. Every result is verified on the CPU. At 95%
+mean utilization or CX0 load, or on stale telemetry, the CPU handles the
+classification. A mismatched batch disables new attempts until reboot.
+No NPU firmware or forwarding mode is loaded or changed by Traffic.
 
 Flow state lives in `/tmp/traffic`. Once an hour the traffic of that hour is
 appended to `<datadir>/hourly.tsv`, which is the persistent history. The live
@@ -178,17 +162,13 @@ apk add luci-app-traffic           # 25.12, when built with CONFIG_USE_APK
 
 The collector is enabled by default (`/etc/config/traffic`, `option enabled 1`)
 and runs after the network is up. Nothing else needs configuring: the LAN
-prefix is detected from the LAN interface and the querylog path from AdGuard
-Home's workdir. Both are shown on the page and can be overridden.
+device and prefix are detected automatically. The package requires
+`python3-light` and `python3-ctypes` for identity and packet observation.
 
 ## Versioning
 
-**Every change bumps `PKG_VERSION` by one patch level and resets `PKG_RELEASE`
-to 1.** The version is substituted into the collector at build time and the page
-shows it in the status strip, so the build that is actually running can be told
-from the one that was installed. Without this, two different collectors look
-identical after installation and opkg does not even treat the second as an
-upgrade.
+Package revisions increment `PKG_RELEASE` within the 2.0.0 line. The build
+injects the complete version into the collector and the status strip.
 
 ## Configuration
 | Option | Default | Meaning |
@@ -196,11 +176,12 @@ upgrade.
 | `enabled` | `1` | run the collector |
 | `interval` | `10` | seconds between samples (minimum 2) |
 | `datadir` | `/etc/traffic` | where `hourly.tsv` (the history) is kept |
+| `identification` | `auto` | `auto`, `adguard` or `independent` |
 | `querylog` | auto | AdGuard Home's `querylog.json` |
-| `dnsmasq_log` | auto | dnsmasq's query log, a second name source (see below) |
+| `dnsmasq_log` | auto | dnsmasq's query log, automatic mode only |
 | `lan4` / `lan6` | auto | client prefixes; anything else is "the router itself" |
 | `self` | auto | the box's own LAN addresses (space-separated); their flows are tunnel traffic, not a client |
-| `accounting` | `1` | per-host nftables counters for the client totals; `0` falls back to conntrack alone |
+| `accounting` | `auto` | per-host nftables counters for the client totals; `0` falls back to conntrack alone |
 | `appmap` | `/etc/traffic/apps.tsv` | the application catalogue |
 | `retention_days` | `7` | how much hourly history to keep |
 | `top_apps` / `top_clients` | `50` / `20` | how many entries the snapshot carries |
@@ -425,7 +406,7 @@ separated in name order, which is likewise rank-independent.
   Below the tablet width the list scrolls sideways rather than squeezing the names;
   on a phone the busiest-client and device-count columns drop out.
 * **Footer card** — proxy tunnel total, client total, and the identification
-  rate (by the same client's DNS, by any client's DNS, unidentified).
+  rate (client or connection evidence, legacy matches, unidentified).
 
 Column and caption strings are spelled out on purpose ("Application name",
 "Total traffic", "Received"): the one-word msgids (`Application`, `Total`,
@@ -596,18 +577,14 @@ Set a rate threshold to zero to disable its alert. Recovery requires the rate to
 
 ## Limitations — read before trusting the numbers
 
-* **Coverage is not 100%.** Attribution needs a DNS answer. QUIC, ECH,
-  hard-coded IPs and applications that resolve through another path show up as
-  the destination's registrable name or as `unknown`. The page reports the
-  match rate so the coverage is visible rather than implied.
-* **Proxied destinations** are attributed from the client's own DNS lookups.
-  The flows themselves keep their real destination IP under tproxy, so this
-  works, but it is a correlation, not the proxy's own connection table.
-* **Long-lived idle connections** keep a domain that was resolved hours
-  earlier; a connection that outlives its DNS entry can be attributed to the
-  wrong domain. The mapping is refreshed on every lookup.
-* **IPv6** addresses are written differently by conntrack and by AdGuard Home
-  (leading zeros), so some IPv6 flows will not match even though IPv4 does.
+* **Partial visibility.** ECH, DoH, DoT, QUIC, shared hosting and tunnels can
+  hide the destination. The observer does not decrypt traffic. Fragmented IP,
+  IPv6 extensions, out-of-order TCP and long or split requests may be missed.
+  A visible name is a hint about a connection, not proof of the foreground app.
+  Conflicting names fall back to protocol buckets. Hardware-only forwarding
+  may bypass the observer. Device counters can exceed attributed traffic.
+* Historical client addresses can be reused. Resolve an uncertain device
+  against its MAC before treating a range summary as a device history.
 * The hourly history lives on the writable root. Add it to the sysupgrade keep
   list if you want it to survive an upgrade.
 
@@ -621,7 +598,8 @@ Set a rate threshold to zero to disable its alert. Recovery requires the rate to
 | `/tmp/traffic/live.json` | bounded five-minute WAN rates and PPS |
 | `/tmp/traffic/conntrack.json` | bounded private counter coverage diagnostics |
 | `/tmp/traffic/npu.json` | shared optional NPU telemetry cache |
-| `/usr/share/traffic/ans.lua` | base64 DNS answer → A/AAAA records |
+| `/usr/share/traffic/observations.py` | LAN observations and DNS decoding |
+| `/usr/share/traffic/identity.py` | source selection, device names and CX0 matching |
 | `/etc/init.d/traffic` | procd service for the collector |
 | `/usr/libexec/rpcd/luci.traffic` | snapshot, hourly aggregation, reset |
 | `/www/luci-static/resources/view/traffic/overview.js` | the page |
@@ -663,3 +641,28 @@ r24 与 DPDK r32、支持 flow_deltas 的 HNAT 配合使用。展开旁路采样
 每个地址独立排名，IPv4 和 IPv6 地址不会自动合并为同一设备。CX0 与 CPU 分开显示处理记录数，
 只有各类字节合计和记录数对账通过才显示数据。缺测显示横线，成功读取的零值保留。
 这些数据可能与接口、连接跟踪及采样重叠，不写入历史账本，也不用于推算硬件镜像覆盖率。
+
+## Client application and website interval (r32)
+
+Open the collapsed client interval on the Traffic page or call
+`ubus call luci.traffic getWindow` with Traffic read access. The router
+keeps one private RAM snapshot. Treat `id` as an opaque deduplication
+key. `start`, `end` and `expires` are Unix seconds. `up` and `down` are
+bytes from the client perspective. Rows and totals describe the same
+conntrack interval, including a possible remainder row. Keep them separate
+from WAN counters, Wi-Fi station totals, hardware samples and history.
+
+The first scan establishes the baseline. A client requires a stable MAC on
+two consecutive observations. Unknown owners retain anonymous totals.
+A site may come from a visible per-flow host hint or a client-specific
+DNS association. A shared IP can support an application label while the
+site stays blank. Protocol buckets do not imply an application. Router
+services, LAN-local traffic and outer proxy connections are excluded.
+The view requires a routed client leg visible to conntrack. Bridged or
+hardware-only traffic may be missing. Limited coverage flags incomplete
+counters, missing closed flows or grouped overflow. A stale snapshot is
+unavailable.
+
+The snapshot stays on this device. The BE14 AP inform channel continues
+to carry wireless statistics. Import of external application or website
+usage into UniFi Network requires a supported controller ingestion API.

@@ -58,6 +58,7 @@ CFG_DATADIR="$T/data"
 SERIES1H_MAX=168
 mkdir -p "$STATE_DIR" "$CFG_DATADIR"
 export STATE_DIR CFG_DATADIR
+sed -n '/^app_clients() {/,/^}/p' "$SRC" >> "$T/roll_hour.inc"
 . "$T/roll_hour.inc"
 
 # One application with a busiest client, and the totals the app rows come from.
@@ -66,7 +67,7 @@ printf 'YouTube\t100\t900\n' > "$STATE_DIR/totals.tsv"
 mkdir -p "$STATE_DIR/arch"
 printf 'YouTube\t0\t0\n' > "$STATE_DIR/arch/totals.tsv"
 printf '1\n' > "$STATE_DIR/router.tsv"
-printf 'YouTube\t3\t5000\t192.168.2.50\n' > "$STATE_DIR/ac.agg"
+printf 'YouTube\t192.168.2.50\t700\nYouTube\t192.168.2.51\t300\n' > "$STATE_DIR/ac.tsv"
 
 # First hour uses nft. The shared ledger contains 1000 client bytes.
 printf '192.168.2.50\t1000\t100\t900\n' > "$STATE_DIR/clients.tsv"
@@ -76,8 +77,10 @@ roll_hour
 chk 'counters on: an apptop row is archived' 1 \
     "$(grep -c 'apptop' "$CFG_DATADIR/hourly.tsv" || true)"
 chk 'counters on: the row names the busiest client' 1 \
-    "$(grep -c 'apptop	YouTube	192.168.2.50	5000	3$' "$CFG_DATADIR/hourly.tsv" || true)"
+    "$(grep -c 'apptop	YouTube	192.168.2.50	700	2$' "$CFG_DATADIR/hourly.tsv" || true)"
 
+printf 'YouTube\t192.168.2.50\t700\nYouTube\t192.168.2.51\t500\n' > "$STATE_DIR/ac.tsv"
+printf 'YouTube\t100\t1100\n' > "$STATE_DIR/totals.tsv"
 # Keep the old nft file while the client ledger grows via conntrack.
 printf '192.168.2.50\t1700\n' > "$STATE_DIR/clients.tsv"
 : > "$CFG_DATADIR/hourly.tsv"
@@ -87,6 +90,8 @@ chk 'source switch: archive only the new client bytes' 700 \
 chk 'counters off: an apptop row is archived' 1 \
     "$(grep -c 'apptop' "$CFG_DATADIR/hourly.tsv" || true)"
 
+chk 'new hour selects only a client with new bytes' 1 \
+    "$(grep -c 'apptop	YouTube	192.168.2.51	200	1$' "$CFG_DATADIR/hourly.tsv" || true)"
 # The interface and router totals are differenced in the shell, not in awk, and
 # a byte count above 2 GiB has to survive that too.  awk's %d was fixed for
 # exactly this reason, but these deltas never pass through awk: they are

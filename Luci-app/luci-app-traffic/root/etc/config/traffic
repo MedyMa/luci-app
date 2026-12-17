@@ -10,17 +10,10 @@ config traffic 'settings'
 	option alert_seconds '30'
 	# where the hourly history is kept (the live counters stay in /tmp)
 	option datadir '/etc/traffic'
-	# leave empty to auto-detect from AdGuard Home's workdir
+	# auto uses existing logs, adguard allows only AGH DNS, independent skips all logs.
+	option identification 'auto'
+	# Optional paths. No changes to DNS services are needed.
 	option querylog ''
-	# dnsmasq's own query log, read as a second name source.  On a router where
-	# passwall has taken dnsmasq over, the proxied domains are answered by
-	# passwall and never reach AdGuard Home, and the queries AdGuard does see
-	# come from dnsmasq rather than from the device.  dnsmasq's log has both.
-	# Leave empty to use it if it exists.  It needs dnsmasq log-queries plus a
-	# file log-facility:
-	#   uci set dhcp.@dnsmasq[0].logqueries='1'
-	#   uci set dhcp.@dnsmasq[0].logfacility='/tmp/dnsmasq.log'
-	#   uci commit dhcp && /etc/init.d/dnsmasq restart
 	option dnsmasq_log ''
 	# Website icons are automatic: shared bounded cache on mounted NVMe, else RAM.
 	# No icon switches or directory settings are required.
@@ -58,9 +51,7 @@ config traffic 'settings'
 # they wait, and until then they show as their registrable domain.  A large
 # batch (first start, or a burst) is resolved immediately either way.
 option resolve_interval '30'
-# upper bound on the (client, host, ip) map; older entries are dropped once an
-# hour.  Names already resolved are cached separately, so this bounds memory
-# without losing the catalogue's answers.
+# Bound service-log observations. DNS TTL is capped at ten minutes.
 option dnsmap_max '50000'
 # The page has no clear button: the collector bounds its own history instead,
 # dropping it once a calendar month and again whenever the data directory passes

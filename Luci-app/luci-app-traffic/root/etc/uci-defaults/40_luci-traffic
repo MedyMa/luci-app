@@ -8,14 +8,6 @@
 # unless the user keeps it.
 mkdir -p /etc/traffic
 
-# Fill in the AdGuard Home querylog path once, so the settings page shows the
-# path actually in use instead of an empty field.
-if [ -z "$(uci -q get traffic.settings.querylog)" ]; then
-	wl=$(uci -q get AdGuardHome.AdGuardHome.workdir)
-	[ -n "$wl" ] || wl='/etc/config/adGuardConfig/workspace'
-	uci -q set traffic.settings.querylog="$wl/data/querylog.json"
-fi
-
 # 0.1.46 raised the shipped ceiling on how many applications are published and
 # drawn from 50 to 300.  /etc/config/traffic is a conffile, so an upgrade keeps
 # whatever the router already had and a fresh default would never reach an

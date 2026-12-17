@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bounded local view of the same deltas applied by classify()."""
+import json
+import os
+import sys
+import time
+
+from identity import address, hostname, mac, read, save
+
+LIMIT = 48
+
+
+def owners():
+    result = {}
+    with open('devices.tsv') as stream:
+        for i, line in enumerate(stream):
+            if i >= 8192:
+                break
+            ip, hw, name, wifi = line.rstrip('\n').split('\t')
+            key = address(ip)
+            result[key] = [mac(hw), name[:64], wifi == '1'] if key not in result else None
+    return result
+
+
+def publish(mode, interval):
+    status = read('conntrack.json', {})
+    now = int(time.time())
+    end = status.get('sampled_at', 0)
+    duration = status.get('interval_ms', 0)
+    previous = read('window.state', {})
+    expiry = max(60, 3 * interval)
+    if not status.get('available') or not 0 <= now - end <= expiry:
+        raise ValueError('missing current conntrack scan')
+    with open('epoch') as stream:
+        epoch = stream.readline().strip()
+    if not epoch:
+        raise ValueError('missing identity epoch')
+    current = owners()
+    save('window.state', dict(end=end, epoch=epoch, owners=current))
+    if (duration <= 0 or duration > (2 * interval + 5) * 1000 or
+            abs(end - previous.get('end', 0) - duration / 1000) > 2):
+        save('window.json', dict(coverage='unavailable', rows=[]))
+        return
+    old = previous.get('owners', {}) if previous.get('epoch') == epoch else {}
+    partial = (status.get('closed_coverage') != 'complete' or
+               status.get('counter_coverage') not in ('lifetime', 'empty') or
+               any(status.get(k) for k in ('invalid_rows', 'unknown_baselines', 'counter_resets')))
+    groups = {}
+    omitted = [0, 0]
+    with open('window.tsv') as stream:
+        for i, line in enumerate(stream):
+            if i > 2048 or len(line) > 1024:
+                raise ValueError('invalid attribution snapshot')
+            ip, proto, kind, label, site, evidence, up, down = line.rstrip('\n').split('\t')
+            if not up.isdecimal() or not down.isdecimal():
+                raise ValueError('invalid delta')
+            if kind == 'overflow':
+                omitted[0] += int(up)
+                omitted[1] += int(down)
+                continue
+            owner = current.get(address(ip))
+            confirmed = owner and (old.get(address(ip)) or [None])[0] == owner[0]
+            hw, device, wifi = owner if confirmed else (None, None, None)
+            app = label[:96] if kind == 'app' and confirmed else None
+            if not confirmed:
+                site, evidence = '', 'unconfirmed'
+            site = hostname(site) if site else None
+            protocol = label[:48] if kind == 'transport' else proto.upper()
+            key = hw, device, wifi, app, site, protocol, evidence
+            counts = groups.setdefault(key, [0, 0])
+            counts[0] += int(up)
+            counts[1] += int(down)
+    rows = []
+    for key, counts in sorted(groups.items(), key=lambda item: -sum(item[1])):
+        if len(rows) == LIMIT:
+            omitted[0] += counts[0]
+            omitted[1] += counts[1]
+            continue
+        hw, device, wifi, app, site, proto, evidence = key
+        rows.append(dict(mac=hw, device=device, wifi=wifi, application=app, site=site,
+                         protocol=proto, evidence=evidence, up=counts[0], down=counts[1]))
+    if any(omitted):
+        partial = True
+        rows.append(dict(evidence='overflow', up=omitted[0], down=omitted[1]))
+    totals = {k: sum(row[k] for row in rows) for k in ('up', 'down')}
+    obj = dict(schema=1, id=os.urandom(12).hex(), source='conntrack', mode=mode,
+               start=end - duration / 1000, end=end, expires=end + expiry, rows=rows,
+               coverage='limited' if partial else 'observed', **totals)
+    # Bound the UTF-8/JSON payload for rpcd without dropping any bytes.
+    while len(json.dumps(obj, separators=(',', ':'))) > 55000:
+        if rows[-1]['evidence'] != 'overflow':
+            rows.append(dict(evidence='overflow', up=0, down=0))
+        extra = rows.pop(-2)
+        rows[-1]['up'] += extra['up']
+        rows[-1]['down'] += extra['down']
+        obj['coverage'] = 'limited'
+    save('window.json', obj)
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    os.chdir(sys.argv[1])
+    publish(sys.argv[2], int(sys.argv[3]))

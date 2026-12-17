@@ -2,13 +2,13 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-traffic
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=29
+PKG_RELEASE:=32
 PKG_LICENSE:=Apache-2.0
 LUCI_PKGARCH:=all
 
 LUCI_TITLE:=LuCI per-application traffic statistics
-LUCI_DESCRIPTION:=Per-application traffic statistics, UCG style: the totals come from the WAN interface counters, so they stay right with flow offloading on; the per-application breakdown comes from conntrack correlated with AdGuard Home DNS answers, and the proxy tunnel is accounted separately.
-LUCI_DEPENDS:=+luci-base +lua +luci-lib-nixio +luci-lib-jsonc +curl +ca-bundle +coreutils-timeout
+LUCI_DESCRIPTION:=Per-application traffic statistics, UCG style: the totals come from the WAN interface counters, so they stay right with flow offloading on; the per-application breakdown comes from conntrack with optional per-flow and per-client name hints, and the proxy tunnel is accounted separately.
+LUCI_DEPENDS:=+luci-base +lua +luci-lib-nixio +luci-lib-jsonc +curl +ca-bundle +coreutils-timeout +python3-light +python3-ctypes
 
 define Build/Prepare/$(PKG_NAME)
 	$(call Build/Prepare/Default)

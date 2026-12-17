@@ -244,11 +244,27 @@ get_hourly() {
 	' "$f"
 }
 
+set_identification() {
+    case "$1" in
+        auto|adguard|independent) ;;
+        *) printf '{"ok":false}\n'; return ;;
+    esac
+    # Keep the collector alive. Only the next attribution window changes.
+    if uci -q set "traffic.settings.identification=$1" && uci -q commit traffic; then
+        rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
+        printf '{"ok":true}\n'
+    else
+        uci -q revert traffic.settings.identification
+        printf '{"ok":false}\n'
+    fi
+}
+
 get_config() {
 	json_init
 	json_add_boolean enabled "$(uci -q get traffic.settings.enabled)"
 	json_add_string interval "$(uci -q get traffic.settings.interval)"
 	json_add_string datadir "$(datadir)"
+	json_add_string identification "$(uci -q get traffic.settings.identification || echo auto)"
 	json_add_string querylog "$(uci -q get traffic.settings.querylog)"
 	json_add_string lan4 "$(uci -q get traffic.settings.lan4)"
 	json_add_string lan6 "$(uci -q get traffic.settings.lan6)"
@@ -371,12 +387,13 @@ get_hourly_chunk() {
 }
 
 reset_stats() {
+	rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
 	local what="$1"
 	rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" "$STATE_DIR/stat.tsv" \
-	      "$STATE_DIR/ac.tsv"
+	      "$STATE_DIR/ac.tsv" "$STATE_DIR/conflicts.json" "$STATE_DIR/pins.tsv" "$STATE_DIR/arch/ac.tsv"
 	: > "$STATE_DIR/totals.tsv"
 	: > "$STATE_DIR/clients.tsv"
-	: > "$STATE_DIR/router.tsv"
+	printf '0\n' > "$STATE_DIR/router.tsv"
 	: > "$STATE_DIR/ac.tsv"
 	# The per-host counters live in the kernel.  Dropping the accumulated copy
 	# and the rule set (so the next round rebuilds it) is what makes a reset
@@ -389,7 +406,7 @@ reset_stats() {
 	# a reading from before the reset.
 	rm -f "$STATE_DIR/wan.abs" "$STATE_DIR/wan.delta"
 	printf '0\n0\n' > "$STATE_DIR/wan.tsv"
-	printf '0\n0\n0\n' > "$STATE_DIR/stat.tsv"
+	printf '0\t0\t0\t0\n' > "$STATE_DIR/stat.tsv"
 	# the sharp tier belongs to the session, the coarse one to the history
 	: > "$STATE_DIR/series10.tsv"
 	printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv"
@@ -457,10 +474,30 @@ get_npu_status() {
     printf '{"available":false,"coverage":"collector_invalid"}\n'
 }
 
+# Bound responses and age them on the router clock, including after a crash.
+get_window() {
+	local record expiry now
+	record=$(head -c 56001 "$STATE_DIR/window.json" 2>/dev/null)
+	if [ -n "$record" ] && [ "${#record}" -le 56000 ] &&
+	   jshn -r "$record" >/dev/null 2>&1 && json_load "$record" 2>/dev/null; then
+		json_get_var expiry expires
+		now=$(date +%s)
+		case "$expiry" in
+			''|*[!0-9]*) ;;
+			*) if [ "$expiry" -gt "$now" ] 2>/dev/null; then
+				printf '%s\n' "$record"
+				return
+			fi ;;
+		esac
+	fi
+	printf '{"coverage":"unavailable","rows":[]}\n'
+}
+
 case "$1" in
 	list)
 		json_init
 		json_add_object "getSummary"; json_close_object
+		json_add_object "getWindow"; json_close_object
 		json_add_object "getLive"; json_close_object
 		json_add_object "getNpuStatus"; json_close_object
 		json_add_object "getHourly"
@@ -476,6 +513,9 @@ case "$1" in
 		json_add_string "range" "string"
 		json_close_object
 		json_add_object "resolveNow"; json_close_object
+		json_add_object "setIdentification"
+		json_add_string "mode" "string"
+		json_close_object
 		json_add_object "resetStats"
 		json_add_string "what" "string"
 		json_close_object
@@ -486,6 +526,7 @@ case "$1" in
 		json_load "$input" 2>/dev/null
 		json_get_var arg_hours hours
 		json_get_var arg_what what
+		json_get_var arg_mode mode
 		json_get_var arg_range range
 		json_get_var arg_cursor cursor
 		json_get_var arg_offset offset
@@ -497,6 +538,7 @@ case "$1" in
 		# like a healthy object.
 		case "$2" in
 			getSummary) get_summary ;;
+			getWindow) get_window ;;
 			getLive)    get_live ;;
 			getNpuStatus) get_npu_status ;;
 			getHourly)  get_hourly_safe "$arg_hours" ;;
@@ -504,6 +546,7 @@ case "$1" in
 			getConfig)  get_config ;;
 			getSeries)  get_series "$arg_range" ;;
 			resolveNow) resolve_now ;;
+			setIdentification) set_identification "$arg_mode" ;;
 			resetStats) reset_stats "$arg_what" ;;
 			*) json_init; json_add_string "error" "unknown method" ; json_dump ;;
 		esac

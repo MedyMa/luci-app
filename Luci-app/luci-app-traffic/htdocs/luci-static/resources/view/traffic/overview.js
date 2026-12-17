@@ -6,6 +6,8 @@
 
 var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
 var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus' });
+var setIdentification = rpc.declare({ object: 'luci.traffic', method: 'setIdentification', params: ['mode'], reject: true });
+var callWindow = rpc.declare({ object: 'luci.traffic', method: 'getWindow', reject: true });
 var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary' });
 var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', params: [ 'hours', 'cursor', 'offset' ] });
 var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', params: [ 'range' ] });
@@ -127,7 +129,7 @@ var BUCKETS = {
 	'CDN': 1, 'Certificate': 1, 'Cloud Storage': 1, 'Communication': 1,
 	'Crypto': 1, 'DDNS': 1, 'DHCP': 1, 'DNS': 1,
 	'Education': 1, 'Email': 1, 'Entertainment': 1, 'Finance': 1,
-	'FLV': 1, 'Food': 1, 'Forums': 1, 'FTP': 1,
+	'FLV': 1, 'RTMP': 1, 'Food': 1, 'Forums': 1, 'FTP': 1,
 	'Games': 1, 'Geo': 1, 'Government': 1, 'Hardware': 1,
 	'Health': 1, 'HTTP': 1, 'ICMP': 1, 'IPSec': 1,
 	'IPTV': 1, 'L2TP': 1, 'Logistics': 1, 'Media': 1,
@@ -236,8 +238,7 @@ function headlineTotals(s) {
 	return { down: d, up: u, total: d + u, source: 'totals' };
 }
 
-/* Address to device name, taken from the live snapshot, which carries the names
- * a DHCP lease gave.  The archive stores the address it saw; turning that into a
+/* Verified address to device name from the current identity snapshot.  The archive stores the address it saw; turning that into a
  * name is presentation, and the live map is the one place that knows it. */
 var clientNames = {};
 function clientName(v) { return (v && clientNames[v]) ? clientNames[v] : (v || ''); }
@@ -1250,6 +1251,31 @@ return view.extend({
 	render: function(summary) {
 		this.summary = summary || {};
 		var self = this;
+		this.savingMode = this.awaitingMode = null;
+		this.identityError = false;
+		this.identityStatus = el('span', { 'class': 'tf-source', 'role': 'status' });
+		this.identityPicker = makeRangePicker([
+			{ value: 'auto', label: _('Automatic identification') },
+			{ value: 'adguard', label: _('AdGuard Home only') },
+			{ value: 'independent', label: _('Independent accounting') }
+		], this.summary.identification || 'auto', function(mode) {
+			if (self.savingMode) { self.identityPicker.set(self.savingMode); return; }
+			self.savingMode = mode;
+			self.identityError = false;
+			setText(self.identityStatus, _('Saving…'));
+			setIdentification(mode).then(function(reply) {
+				if (!reply || reply.ok !== true) throw new Error('mode');
+				self.savingMode = null;
+				self.awaitingMode = mode;
+				self.modeDeadline = Date.now() + Math.max(30000, (self.summary.interval || 10) * 3000);
+				setText(self.identityStatus, _('Waiting for next sample'));
+			}).catch(function() {
+				self.savingMode = null;
+				self.identityError = true;
+				self.identityPicker.set(self.awaitingMode || self.summary.identification || 'auto');
+				setText(self.identityStatus, _('Could not save mode'));
+			});
+		});
 
 		this.rateDown = el('b', {}, [ '—' ]);
 		this.rateUp   = el('b', {}, [ '—' ]);
@@ -1343,7 +1369,8 @@ return view.extend({
 			el('div', { 'class': 'tf-mid' }, [
 			el('div', { 'class': 'tf-card tf-chart-card' }, [
 				el('div', { 'class': 'tf-chart-head' }, [
-					el('h3', {}, [ _('Throughput') ])
+					el('h3', {}, [ _('Throughput') ]),
+					this.identityStatus, this.identityPicker.node
 				]),
 				el('div', { 'class': 'tf-chart-sub' }, [
 					this.chartNote,
@@ -1414,6 +1441,10 @@ return view.extend({
 				])
 			]),
 
+			this.windowEl = el('details', { 'class': 'tf-card tf-tops-card tf-interval' }, [
+				el('summary', { 'class': 'tf-tops-head' }, [ _('Clients · applications and websites') ]),
+				this.windowBody = el('div', {}, [ _('Waiting for data') ])
+			]),
 			this.diagCardEl
 		]);
 
@@ -1425,6 +1456,8 @@ return view.extend({
 		watchTheme(node);
 		this.refresh(false);
 		this.loadSeries();
+		this.windowEl.addEventListener('toggle', L.bind(this.pollWindow, this));
+		poll.add(L.bind(this.pollWindow, this), 10);
 		this.pollMirror();
 		poll.add(L.bind(this.pollMirror, this), 2);
 		this.pollTops();
@@ -1450,6 +1483,36 @@ return view.extend({
 	},
 
 	/* Read a single window. Never feed these observations into WAN accounting. */
+	pollWindow: function() {
+		if (!this.windowEl.open || document.hidden || this.windowBusy) return;
+		this.windowBusy = true;
+		var self = this;
+		function missing() {
+			self.windowId = null;
+			dom.content(self.windowBody, [ _('No current conntrack sample') ]);
+		}
+		return callWindow().then(function(s) {
+			if (!s || s.schema !== 1 || !s.id || !Array.isArray(s.rows) || !(s.end > s.start) ||
+			    s.coverage === 'unavailable') return missing();
+			if (self.windowId === s.id) return;
+			var span = new Date(s.start * 1000).toLocaleTimeString() + ' – ' + new Date(s.end * 1000).toLocaleTimeString();
+			var status = s.coverage === 'limited' ? _('Partial conntrack sample') : _('Conntrack');
+			var rows = [ el('tr', {}, [ _('Client'), _('Application'), _('Website'), _('Protocol'), _('Sent'), _('Received') ]
+				.map(function(label) { return el('th', {}, [label]); })) ];
+			s.rows.forEach(function(r) {
+				var who = r.evidence === 'overflow' ? _('Other flows') : r.device || _('Unconfirmed');
+				var site = r.site ? r.site + (r.evidence === 'client_dns' ? ' (DNS)' : '') : '—';
+				rows.push(el('tr', {}, [ who, r.application || '—', site, r.protocol || '—',
+					fmtBytes(r.up), fmtBytes(r.down) ].map(function(value) {
+					return el('td', {}, [document.createTextNode(String(value))]);
+				})));
+			});
+			dom.content(self.windowBody, [ el('p', {}, [span + ' · ' + status]),
+				s.rows.length ? el('table', { 'class': 'table' }, rows) : el('p', {}, [ _('No measured client flows') ]) ]);
+			self.windowId = s.id;
+		}).catch(missing).finally(function() { self.windowBusy = false; });
+	},
+
 	pollMirror: function() {
 		var card = this.mirrorCard;
 		if (document.hidden) return Promise.resolve();
@@ -1955,7 +2018,7 @@ return view.extend({
 				self.statRows[i] = r;
 			}
 			setText(r.k, x.k);
-			var coreNumber = [ _('Flows'), _('DNS mappings'), _('Devices'), _('Apps and sites') ].indexOf(x.k) !== -1;
+			var coreNumber = [ _('Flows'), _('Name hints'), _('Devices'), _('Apps and sites') ].indexOf(x.k) !== -1;
 			setText(r.v, coreNumber && /^\d+$/.test(String(x.v))
 				? Number(x.v).toLocaleString('en-US') : x.v);
 			var rowClass = 'tf-stat' + (x.k === _('Collector version') ? ' tf-stat-version' :
@@ -2062,6 +2125,27 @@ return view.extend({
 	 * "no traffic yet" from "the service is not running" or "the query log path
 	 * is wrong". */
 	drawStatus: function(s, items, sessionScope) {
+		if (this.identityPicker && !this.savingMode && s) {
+			var mode = s.identification || 'auto';
+			if (this.awaitingMode === mode) this.awaitingMode = null;
+			if (this.awaitingMode && Date.now() > this.modeDeadline) {
+				this.awaitingMode = null;
+				this.identityError = true;
+				this.identityPicker.set(mode);
+				setText(this.identityStatus, _('Mode not confirmed'));
+			}
+			if (!this.awaitingMode && !this.identityError) {
+				this.identityPicker.set(mode);
+				var info = s.evidence || {}, src = Array.isArray(info.sources) ? info.sources : [];
+				var labels = { passive: _('Visible packets'), adguard: 'AdGuard Home', dnsmasq: 'dnsmasq' };
+				var active = src.filter(function(k) { return labels[k]; }).map(function(k) { return labels[k]; });
+				if (info.cx0 > 0) active.push('CX0');
+				this.identityStatus.title = active.join(' · ');
+				var missing = mode === 'adguard' && src.indexOf('adguard') < 0;
+				setText(this.identityStatus, info.unavailable ? _('Identification unavailable') : missing ? _('AdGuard log unavailable') :
+					src.length ? (src.length === 1 ? labels[src[0]] : _('Multiple sources')) : _('Counters only'));
+			}
+		}
 		var now = Math.floor(Date.now() / 1000);
 		var at = Number(s.collected_at) || 0;
 		var age = at ? (now - at) : -1;
@@ -2088,7 +2172,7 @@ return view.extend({
 		var bits = [
 			{ k: _('State'), v: state, warn: warn },
 			{ k: _('Flows'), v: String(Number(s.flows) || 0) },
-			{ k: _('DNS mappings'), v: String(Number(s.dnsmap_lines) || 0) },
+			{ k: _('Name hints'), v: String(Number(s.dnsmap_lines) || 0) },
 			/* which layer is producing the client totals: the nft counters see
 			   every packet, the conntrack fallback only what the connection table
 			   knows.  A fallback is not an error, but it must not look like one
@@ -2247,7 +2331,7 @@ return view.extend({
 		});
 
 		/* The three kinds partition the client traffic, so the shares add up to
-		 * 100%.  exact/any only says which client's DNS answer did the naming. */
+		 * 100%. Keep historical cross-client bytes separate from new matches. */
 		var namedE = Number(t.exact) || 0, namedA = Number(t.any) || 0;
 		var bucket = Number(t.bucket) || 0, residual = Number(t.residual) || 0;
 		var named = namedE + namedA;
@@ -2302,10 +2386,10 @@ return view.extend({
 				warn: share < 0.5 });
 		}
 		/* How much of the traffic the page managed to name, which is the only
-		 * reading that says whether the DNS lookup is working at all. */
+		 * reading that covers all configured sources. */
 		diag.push(
 			{ cap: _('Domain identified'), val: pct(named),
-			  title: _('by client DNS') + ': ' + pct(namedE) + ', ' + _('by any client DNS') + ': ' + pct(namedA) },
+			  title: _('Same client or connection') + ': ' + pct(namedE) + ', ' + _('Legacy matches') + ': ' + pct(namedA) },
 			{ cap: _('Categorised'), val: pct(bucket) },
 			{ cap: _('Other'), val: pct(residual), warn: true }
 		);
@@ -2414,7 +2498,7 @@ return view.extend({
 		var clTotal = cl.reduce(function(s, c) { return s + c.bytes; }, 0);
 		var topText = '—';
 		if (cl.length && clTotal > 0) {
-			topText = cl[0].ip + ' ' + fmtBytes(cl[0].bytes) +
+			topText = clientName(cl[0].ip) + ' ' + fmtBytes(cl[0].bytes) +
 				' (' + (100 * cl[0].bytes / clTotal).toFixed(1) + '%)';
 		}
 		this.draw(items, {
@@ -2942,6 +3026,9 @@ function injectCss() {
 		'-webkit-backdrop-filter:blur(14px) saturate(150%);padding:1rem 1.15rem;margin-bottom:1rem;}',
 		/* TOPS belongs to the same card surface; avoid theme h3/table headers
 		 * which otherwise turn the compact status pane into a second banner. */
+		'.tf-page .tf-interval>div{overflow:auto;max-height:24rem;}',
+		'.tf-page .tf-interval td,.tf-page .tf-interval th{white-space:nowrap;text-align:left;}',
+		'.tf-page .tf-interval td:nth-last-child(-n+2){text-align:right;font-variant-numeric:tabular-nums;}',
 		'.tf-page .tf-tops-card{order:4;flex:0 0 100%;max-width:100%;}',
 		'.tf-page .tf-tops-head{display:flex;gap:.4rem;align-items:center;min-height:2.75rem;list-style:none;cursor:pointer;}',
 		'.tf-page .tf-tops-head::-webkit-details-marker{display:none;}',
@@ -3065,6 +3152,11 @@ function injectCss() {
 		 * colour key on the next: the title used to sit alone with the controls
 		 * on the row below, which left the top of the card looking empty. */
 		'.tf-page .tf-chart-head{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin-bottom:.3rem;}',
+		'.tf-page .tf-chart-head .tf-source{margin-left:auto;font-size:.77rem;color:var(--tf-dim);}',
+		'.tf-page .tf-chart-head .tf-dd-menu{min-width:max-content;}',
+		'.tf-page .tf-chart-head .tf-dd{margin-left:auto;}',
+		'.tf-page .tf-chart-head .tf-range{min-width:0;}',
+		'@media(max-width:38rem){.tf-page .tf-chart-head .tf-source{order:3;width:100%;min-height:1.15em;}}',
 		'.tf-page .tf-chart-head h3{margin:0;font-size:.95rem;font-weight:600;}',
 		'.tf-page .tf-chart-sub{display:flex;align-items:center;gap:.6rem 1rem;flex-wrap:wrap;margin-bottom:.45rem;}',
 		'.tf-page .tf-chart-note{font-size:.76rem;color:var(--tf-dim);font-variant-numeric:tabular-nums;}',

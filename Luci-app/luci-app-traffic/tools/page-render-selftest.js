@@ -263,7 +263,7 @@ const b5=boxes(v5.statusEl);
 chk(b5.length===10, '所有原始读数直接展示');
 chk(v5.statusEl.children.length===3,'状态条分为三个区域');
 const core=boxes(v5.stripMetrics);
-chk(core.map(x=>x.cap).join('|')==='Flows|DNS mappings|Devices|Apps and sites','原版四个核心指标顺序正确');
+chk(core.map(x=>x.cap).join('|')==='Flows|Name hints|Devices|Apps and sites','原版四个核心指标顺序正确');
 chk(core.map(x=>x.val).join('|')==='1,234|5,678|12|7','核心数值沿用真实数据');
 chk(boxes(v5.stripMeta).map(x=>x.cap).join('|')==='Bucket|Browser clients|Collector version|Router and tunnel|Counting method','原版辅助信息全部直接展示');
 chk(txt(v5.stripState).includes('Updates every 10 seconds'),'更新提示沿用采集间隔');
@@ -348,7 +348,7 @@ chk(flat(live.rateDown)==='—' && flat(live.packetsDown)==='—','过期样本�
 view.renderRealtime.call(live,null);
 chk(flat(live.rateUp)==='—' && flat(live.packetsUp)==='—','失败不回退到统计周期均值');
 
-console.log('=== 页面结构：一个下拉、列宽在 colgroup ===');
+console.log('=== 页面结构：识别模式与时间范围、列宽在 colgroup ===');
 const page=view.render.call(Object.assign(Object.create(view),freshView()),{});
 const colClasses=[]; walk(page,n=>{ if(n.tag==='col') colClasses.push((n.attrs||{}).class); });
 chk(colClasses.length===6, `表格有 6 个 <col>（${colClasses.length}）`);
@@ -358,11 +358,12 @@ chk(colClasses[0]==='tf-col-app', `首个 <col> 是名称列（${colClasses[0]}�
 const selects=[]; walk(page,n=>{ if(n.tag==='select') selects.push(n); });
 chk(selects.length===0, `页面不再有原生 <select>（${selects.length} 个）`);
 const ddBtn=[]; walk(page,n=>{ if(n.tag==='button'&&/tf-dd-btn/.test((n.attrs||{}).class||'')) ddBtn.push(n); });
-chk(ddBtn.length===1, `范围控件是自绘按钮（${ddBtn.length} 个）`);
+chk(ddBtn.length===2, `模式和范围控件是自绘按钮（${ddBtn.length} 个）`);
 chk(/listbox/.test(String((ddBtn[0]&&ddBtn[0].attrs||{}).role||'')+String((ddBtn[0]&&ddBtn[0].attrs||{})['aria-haspopup']||'')),
     '自绘下拉带 listbox 语义');
 const ddItems=[]; walk(page,n=>{ if(/tf-dd-item/.test((n.attrs||{}).class||'')) ddItems.push(n); });
-chk(ddItems.length===5, `下拉有 5 个区间选项（${ddItems.length}）`);
+chk(ddItems.length===8 && ddItems.slice(5).map(flat).join('|')===
+    'Automatic identification|AdGuard Home only|Independent accounting', '时间范围和三种识别方式各自独立');
 // The hero lays its three captions out on one row and the three readings on the
 // next.  Three caption/reading pairs as their own columns read worse: with the
 // bottoms aligned the captions come out at three different heights, because a

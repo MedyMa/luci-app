@@ -1,11 +1,8 @@
 #!/bin/bash
 # collector-selftest.sh - offline regression for luci-app-traffic's collector.
 #
-# Runs collector.sh against a synthetic conntrack snapshot, a stub lua standing
-# in for ans.lua (the real one needs a lua interpreter and the router's querylog,
-# so it is exercised on the device) and small apps/categories tables, then
-# asserts every attribution path:
-#
+# Runs the actual collector and log decoder against synthetic DNS replies,
+# conntrack snapshots and small application/category tables.
 #   1. exact host name wins over a suffix       (music.163.com not 163.com)
 #   2. plain suffix hit                          (www.taobao.com -> Taobao)
 #   3. longest suffix wins                       (deep.cdn.example.com -> Deep,
@@ -14,7 +11,7 @@
 #                                                (a.bar.co.uk -> Foo Bar UK)
 #   5. category suffix hit                       (x.fastly.net -> CDN)
 #   6. nothing in either table -> the site itself (shop.unknownsite.org)
-#   7. DNS answered for another client -> "any" (9.9.9.9 -> Example Org)
+#   7. another client resolving 9.9.9.9 must not name this connection
 #   8. no DNS answer, protocol bucket            (443/tcp -> SSL/TLS, 443/udp ->
 #                                                 QUIC, 554/tcp -> RTSP)
 #   9. the same address:port over tcp and udp counted separately
@@ -112,25 +109,17 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 
-# stub lua: swallow the querylog lines and emit fixed (client, domain, ip) rows.
-# The last row resolves for a different client, which is what makes a flow fall
-# back to the "any client answered this address" path.
-cat > "$T/bin/lua" <<'EOF'
-#!/bin/sh
-n=0
-while read -r _; do n=$((n+1)); done
-[ "$n" -gt 0 ] || exit 0
-printf '192.168.2.138\tmusic.163.com\t1.1.1.1\n'
-printf '192.168.2.138\twww.taobao.com\t2.2.2.2\n'
-printf '192.168.2.138\tx.fastly.net\t3.3.3.3\n'
-printf '192.168.2.138\tdeep.cdn.example.com\t4.4.4.4\n'
-printf '192.168.2.138\ta.bar.co.uk\t7.7.7.7\n'
-printf '192.168.2.138\tshop.unknownsite.org\t8.8.8.8\n'
-printf '192.168.2.138\tWWW.MEITUAN.COM\t10.10.10.10\n'
-printf '192.168.2.139\texample.org\t9.9.9.9\n'
-exit 0
-EOF
-chmod +x "$T/bin/lua"
+# Generate real AGH wire answers so the production decoder is exercised.
+python3 - > "$T/ql" <<'PYTHON'
+import base64, json, socket, struct
+for i, name in enumerate(['music.163.com', 'www.taobao.com', 'x.fastly.net', 'deep.cdn.example.com',
+                          '', '', 'a.bar.co.uk', 'shop.unknownsite.org', 'example.org', 'WWW.MEITUAN.COM'], 1):
+    if not name:
+        continue
+    labels = b''.join(bytes([len(x)]) + x.encode() for x in name.split('.'))
+    wire = struct.pack('!6H', 1, 0x8180, 1, 1, 0, 0) + labels + struct.pack('!BHHHHHIH', 0, 1, 1, 0xc00c, 1, 1, 600, 4) + bytes([i]*4)
+    print(json.dumps(dict(IP='192.168.2.139' if i == 9 else '192.168.2.138', QH=name, Answer=base64.b64encode(wire).decode())))
+PYTHON
 
 # <name> <TAB> <key> <TAB> H|S   (H = exact host name, S = suffix match)
 {
@@ -144,7 +133,6 @@ chmod +x "$T/bin/lua"
     printf 'Meituan\tmeituan.com\tS\n'
 } > "$T/apps.tsv"
 printf '# category<TAB>suffix\nCDN\tfastly.net\nAds\tdoubleclick.net\n' > "$T/categories.tsv"
-printf '{"IP":"192.168.2.138","QH":"x","Answer":"y"}\n'  > "$T/ql"
 
 # One flow per line.  $6 is the client->server counter (upload) and $7 the
 # server->client counter (download), matching the order the collector reads.
@@ -210,7 +198,7 @@ collect() {
     # the wait below is what timeout used to provide.
     # Generic attribution cases have no WAN. Interface cases override these
     # fixtures explicitly; never accidentally measure the CI host interface.
-    env TRAFFIC_PROC_NET_DEV=/nonexistent TRAFFIC_PROC_NET_ROUTE=/nonexistent TRAFFIC_PROC_NET_ROUTE6=/nonexistent "$@" UCI=/bin/true LUA="$T/bin/lua" CT="$ct" TRAFFIC_QUERYLOG="$ql" \
+    env TRAFFIC_PROC_NET_DEV=/nonexistent TRAFFIC_PROC_NET_ROUTE=/nonexistent TRAFFIC_PROC_NET_ROUTE6=/nonexistent "$@" UCI=/bin/true CT="$ct" TRAFFIC_QUERYLOG="$ql" \
       TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 TRAFFIC_DATADIR="$da" \
       TRAFFIC_APPMAP="$T/apps.tsv" TRAFFIC_CATEGORIES="$T/categories.tsv" \
       STATE_DIR="$st" SELF_DIR="$(cd "$SELF/../root/usr/share/traffic" && pwd)" \
@@ -266,18 +254,18 @@ chk "3a 短后缀未抢走长后缀的流量"         ""           "$(row 'Examp
 chk "4  多标签后缀 (bar.co.uk)"          "800/8000"   "$(row 'Foo Bar UK')"
 chk "5  类别后缀命中 -> CDN"             "300/3000"   "$(row 'CDN')"
 chk "6  无表项 -> 站点自身域名"           "900/9000"   "$(row 'unknownsite.org')"
-chk "7  其他客户端解析过该地址 -> 命中"    "1000/10000" "$(row 'Example Org')"
+chk "7  其他客户端的应答不参与归属"        "" "$(row 'Example Org')"
 chk "7b 大写主机名归一化后仍命中"          "1100/11000" "$(row 'Meituan')"
-chk "8a 无 DNS + tcp/443 -> SSL/TLS"     "500/5000"   "$(row 'SSL/TLS')"
+chk "8a 无 DNS + tcp/443 -> SSL/TLS"     "1500/15000" "$(row 'SSL/TLS')"
 chk "8b 无 DNS + udp/443 -> QUIC"        "600/6000"   "$(row 'QUIC')"
 chk "8c 无 DNS + tcp/554 -> RTSP"        "700/7000"   "$(row 'RTSP')"
 chk "10 隧道流单独统计"                   "8800"       "$(cat "$T/state/router.tsv")"
 chk "11 三类计数合计 = 客户端总量"         "72600"      "$(awk -F'\t' '{s+=$1+$2+$3+$4} END{print s+0}' "$T/state/stat.tsv")"
 chk "11a 命名(同客户端 DNS)"              "38500"      "$(cut -f1 "$T/state/stat.tsv")"
-chk "11b 命名(任意客户端 DNS)"            "11000"      "$(cut -f2 "$T/state/stat.tsv")"
+chk "11b 命名(其他客户端 DNS)"            "0"      "$(cut -f2 "$T/state/stat.tsv")"
 chk "11c 分类归入"                        "3300"       "$(cut -f3 "$T/state/stat.tsv")"
-chk "11d 其他（协议桶）"                  "19800"      "$(cut -f4 "$T/state/stat.tsv")"
-chk "12 隧道未混入应用列表"               "11"         "$(grep -c . "$T/state/totals.tsv")"
+chk "11d 其他（协议桶）"                  "30800"      "$(cut -f4 "$T/state/stat.tsv")"
+chk "12 隧道未混入应用列表"               "10"         "$(grep -c . "$T/state/totals.tsv")"
 # read a field out of the snapshot's totals object only - a bare grep for
 # "down": would also match every per-application entry
 tot() { grep -o '"totals":{[^}]*}' "$T/state/summary.json" | grep -o "\"$1\":[0-9]*" | cut -d: -f2; }
@@ -361,7 +349,13 @@ echo "=== 按需解析（页面打开时不等节流窗口）==="
 # a fresh resolve timestamp means the throttle would normally hold this host
 # name back; the page asks for it now by dropping the flag
 printf '%s\n' "$(date +%s)" > "$T/state/nmtime"
-printf '192.168.2.138\tnewhost.meituan.com\t10.20.30.40\n' >> "$T/state/dnsmap.tsv"
+python3 - "$T/state/identity.json" <<'PYTHON'
+import json, sys, time
+state = json.load(open(sys.argv[1]))
+state['logs'].append(['192.168.2.138', 'newhost.meituan.com', '10.20.30.40', time.time()+300])
+with open(sys.argv[1], 'w') as stream:
+    json.dump(state, stream)
+PYTHON
 printf '1\n' > "$T/state/pending"
 # The throttle window has to outlast the run or this phase cannot mean anything.
 # CFG_RESOLVE defaults to 30 and run_collector was asked for 30 seconds, so the
@@ -666,7 +660,7 @@ esac
 exec "$START_AWK" "$@"
 EOF
 chmod +x "$T/start-bin/awk"
-( START_AWK="$(command -v awk)" PATH="$T/start-bin:$PATH" UCI=/bin/true LUA="$T/bin/lua" CT="$T/ct" TRAFFIC_QUERYLOG="$T/ql" TRAFFIC_LAN4=192.168.2. \
+( START_AWK="$(command -v awk)" PATH="$T/start-bin:$PATH" UCI=/bin/true CT="$T/ct" TRAFFIC_QUERYLOG="$T/ql" TRAFFIC_LAN4=192.168.2. \
   TRAFFIC_INTERVAL=30 TRAFFIC_DATADIR="$T/data8" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state8" \
   SELF_DIR="$(cd "$SELF/../root/usr/share/traffic" && pwd)" \
@@ -688,7 +682,10 @@ echo "=== dnsmasq 查询日志作为第二域名来源 ==="
 # does see arrive from dnsmasq instead of from the device.  dnsmasq's own log has
 # both the device address and those domains.
 mkdir -p "$T/state7" "$T/data7"
-cat > "$T/dnsmasq.log" <<'EOF'
+: > "$T/dnsmasq.log"
+run_collector_at 30 "$T/state7" "$T/data7" "$T/ct2" /nonexistent \
+    "TRAFFIC_DNSLOG=$T/dnsmasq.log" TRAFFIC_SELF="192.168.2.1" TRAFFIC_LAN6=fdc8:64ed:f962:
+cat >> "$T/dnsmasq.log" <<'EOF'
 Aug 10 12:00:00 router daemon.info dnsmasq[1234]: query[A] www.youtube.com from 192.168.2.50
 Aug 10 12:00:00 router daemon.info dnsmasq[1234]: reply www.youtube.com is 142.250.185.78
 Aug 10 12:00:01 router daemon.info dnsmasq[1234]: query[AAAA] www.youtube.com from 192.168.2.50
@@ -772,7 +769,7 @@ wait_rounds() {
 # env, not a bare assignment prefix: this shell does not treat a quoted
 # "NAME=value" word as an assignment, so the prefix form only works unquoted -
 # and the device paths have to be quoted because they are built from $T.
-env PATH="$T/bin:$PATH" UCI=/bin/true LUA="$T/bin/lua" CT="$T/ctempty" \
+env PATH="$T/bin:$PATH" UCI=/bin/true CT="$T/ctempty" \
   TRAFFIC_QUERYLOG=/nonexistent TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 \
   TRAFFIC_DATADIR="$T/data9" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state9" \
@@ -903,7 +900,7 @@ Inter-|   Receive                                                |  Transmit
   eth2: 5000000     4000    0    0    0     0          0         0   800000     3000    0    0    0     0       0          0
 EOF
 : > "$T/ctempty11"
-env UCI=/bin/true LUA="$T/bin/lua" CT="$T/ctempty11" \
+env UCI=/bin/true CT="$T/ctempty11" \
   TRAFFIC_QUERYLOG=/nonexistent TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 \
   TRAFFIC_DATADIR="$T/data11" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state11" \
@@ -977,7 +974,7 @@ Inter-|   Receive                                                |  Transmit
  face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
   eth2: 5000000     4000    0    0    0     0          0         0   800000     3000    0    0    0     0       0          0
 EOF
-env UCI=/bin/true LUA="$T/bin/lua" CT="$T/ctempty11" \
+env UCI=/bin/true CT="$T/ctempty11" \
   TRAFFIC_QUERYLOG=/nonexistent TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 \
   TRAFFIC_DATADIR="$T/data14" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state14" \

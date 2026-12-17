@@ -976,3 +976,78 @@ msgstr "PPE 累计桥接流量"
 
 msgid "Active bridge slots"
 msgstr "桥接活跃槽位"
+
+msgid "Automatic identification"
+msgstr "自动识别"
+
+msgid "AdGuard Home only"
+msgstr "仅 AdGuard Home"
+
+msgid "Independent accounting"
+msgstr "独立统计"
+
+msgid "Saving…"
+msgstr "正在保存…"
+
+msgid "Waiting for next sample"
+msgstr "等待下一次采样"
+
+msgid "Could not save mode"
+msgstr "模式保存失败"
+
+msgid "Mode not confirmed"
+msgstr "模式尚未确认"
+
+msgid "Visible packets"
+msgstr "可见报文"
+
+msgid "AdGuard log unavailable"
+msgstr "AdGuard 日志不可用"
+
+msgid "Multiple sources"
+msgstr "多来源识别"
+
+msgid "Counters only"
+msgstr "仅计量"
+
+msgid "Name hints"
+msgstr "名称线索"
+
+msgid "Same client or connection"
+msgstr "同客户端或连接"
+
+msgid "Legacy matches"
+msgstr "历史匹配"
+
+msgid "Identification unavailable"
+msgstr "识别暂不可用"
+
+msgid "Clients · applications and websites"
+msgstr "客户端 · 应用与网站"
+
+msgid "Waiting for data"
+msgstr "等待采样"
+
+msgid "No current conntrack sample"
+msgstr "当前连接跟踪采样不可用"
+
+msgid "Partial conntrack sample"
+msgstr "连接跟踪 · 覆盖不完整"
+
+msgid "Conntrack"
+msgstr "连接跟踪"
+
+msgid "Client"
+msgstr "客户端"
+
+msgid "Website"
+msgstr "网站"
+
+msgid "Other flows"
+msgstr "其余连接"
+
+msgid "Unconfirmed"
+msgstr "身份未确认"
+
+msgid "No measured client flows"
+msgstr "本次没有可计量的客户端连接"
