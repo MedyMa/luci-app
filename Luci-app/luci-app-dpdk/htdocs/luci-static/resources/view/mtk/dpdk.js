@@ -196,7 +196,15 @@ function probeText(ps) {
 		refused:'驱动未接受请求',unknown:'结果缺测，请检查驱动',miss:'未选中新流',
 		pending:'清理待核验',cleared:'采样位已清除',changed:'绑定已变化',unsafe:'清理异常，已锁定'};
 	const r=ps?.last, fields=['PPE · '+(gates[ps?.gate]||'等待采样')];
-	if (r && states[r.state]) {
+	if (r?.train) {
+		const label={queued:'等待核验',running:'核验中',unobserved:'未触发接收',absent:'未发现指定序号',
+			invalid:'测试载荷异常',limited:'观察受限',seen:'已观察到测试帧'};
+		fields.push('TDMA · '+(label[r.state]||states[r.state]||'缺测'));
+		if (valid(r.attempts) && r.attempts > 0 && (r.tdma > 0 || r.state === 'absent') &&
+			['seen','invalid','absent','limited'].includes(r.state) &&
+			valid(r.unique) && valid(r.duplicates) && valid(r.corrupt))
+			fields.push('序号 '+num(r.unique)+'/32 · 重复 '+num(r.duplicates)+' · 异常 '+num(r.corrupt));
+	} else if (r && states[r.state]) {
 		fields.push((['queued','running'].includes(r.state)?'':'上次 · ')+states[r.state]);
 		if (valid(r.ppe) && valid(r.copies)) fields.push('PPE'+r.ppe+' 回执 '+num(r.copies));
 		if (valid(r.tdma) && valid(r.wdma)) fields.push('同轮 TDMA '+num(r.tdma)+' 帧（无线 '+num(r.wdma)+'）');

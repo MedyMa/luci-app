@@ -789,7 +789,81 @@ def probe_status(record, hw):
     job = probe_read(session)
     if job and job['state'] in ('queued', 'running'):
         gate = 'busy'
+    if job and 'token' in job:
+        job.pop('token')
+        job['train'] = True
     return dict(gate=gate, last=job)
+
+
+def train_request():
+    # Local root diagnostic only, never an RPC. Share the existing queue
+    # with the PPE probe, but do not touch PPE or request a second RX fd.
+    with open(LOCK, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode, pid = service()
+        record = current_sample(pid) if mode == 'monitor' else None
+        stats = record['stats'] if record else {}
+        session = stats.get('ps_session')
+        rx = stats.get('tdma_rx')
+        load = stats.get('npu_milli')
+        old = probe_read(session)
+        if (os.geteuid() != 0 or not session or record['source'] not in ('lan', 'wan') or
+                record['age_ms'] >= 5000 or not isinstance(rx, dict) or
+                not rx.get('generation') or rx.get('stride', 1) != 1 or
+                stats.get('rx_observer') not in ('idle', 'sampled') or
+                type(load) is not int or not 0 <= load < 95000 or
+                (old and old['state'] in ('running', 'queued')) or
+                pair_active() or dma_reserved()):
+            raise ValueError('需要已就绪的 LAN/WAN 旁路、1:1 RX、空闲窗口及低于 95% 的负载')
+        token = int.from_bytes(os.urandom(4), 'little')
+        if not token:
+            raise ValueError('请重新生成测试编号')
+        stamp = int(time.monotonic() * 1000)
+        probe_write(dict(session=session, stamp=stamp, state='queued', token=token))
+    announced = False
+    while time.monotonic() * 1000 - stamp < PROBE_TTL + 6000:
+        row = probe_read(session)
+        if not row or row.get('token') != token or row['stamp'] != stamp:
+            raise ValueError('监测会话已变化')
+        if row.get('armed') and row['state'] == 'running' and not announced:
+            print(json.dumps(dict(token=token, state='armed')), flush=True)
+            announced = True
+        if row['state'] not in ('queued', 'running'):
+            if not announced and row['state'] in ('seen','absent','invalid','unobserved','limited'):
+                raise ValueError('接收窗口已结束，未确认发包时机')
+            return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed')}
+        time.sleep(0.03)
+    raise ValueError('核验窗口超时')
+
+
+def train_result(job, rx, hardware):
+    import struct
+    job['state'] = 'unknown'
+    t = hardware.get('tdma_rx')
+    if rx is None or not t or t.get('stride', 1) != 1:
+        return
+    try:
+        gen, token, marked, corrupt, up, down, peer = struct.unpack(
+            '=7I', fcntl.ioctl(rx.fileno(), 0x801c527b, bytes(28)))
+        count = bin(up | down | peer).count('1')
+        if (not 0 < gen < 0xffffffff or gen != t.get('generation') or token != job['token'] or
+                not 0 <= t['wdma'] <= t['frames'] <= t['attempts'] <= 2048 or
+                not 0 <= corrupt <= marked <= t['wdma'] or
+                sum(bin(x).count('1') for x in (up, down, peer)) > marked - corrupt or
+                bool(count) != bool(marked - corrupt) or
+                bin(up).count('1') > t['from_wdma'] - t['both'] or
+                bin(down).count('1') > t['to_wdma'] - t['both'] or
+                bin(peer).count('1') > t['both']):
+            return
+        limited = bool(t['limit_rings'] or t['rejected'] or t.get('partial') or
+                       (not t['attempts'] and t.get('moved_rings')))
+        job.update(state=('limited' if limited else 'unobserved' if not t['attempts']
+                          else 'invalid' if corrupt else 'seen' if count else 'absent'),
+                   generation=gen, marked=marked, corrupt=corrupt, unique=count,
+                   duplicates=marked-corrupt-count, up=up, down=down, peer=peer,
+                   attempts=t['attempts'], wdma=t['wdma'], tdma=t['frames'])
+    except (OSError, AttributeError, KeyError, ValueError, struct.error):
+        pass
 
 
 def queue_probe():
@@ -824,7 +898,7 @@ def take_probe(session):
 def start_probe(job, ledger, rx, load, load_at, stopping):
     import struct
     job['state'] = 'waiting'
-    if (ledger is None or rx is None or type(load) is not int or
+    if ((ledger is None and 'token' not in job) or rx is None or type(load) is not int or
             not 0 <= load < 95000 or load_at is None or stopping()):
         return
     try:
@@ -841,15 +915,24 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if stopping() or probe_read(job['session']) != dict(job, state='running'):
                 return
-            fcntl.ioctl(ledger, 0x40085278, struct.pack('=II', rx.fileno(), fresh))
+            if 'token' in job:
+                token = job['token']
+                if type(token) is not int or not 0 < token < 2**32:
+                    return
+                fcntl.ioctl(rx.fileno(), 0x4008527a, struct.pack('=II', token, fresh))
+                probe_write(dict(job, state='running', armed=True))
+            else:
+                fcntl.ioctl(ledger, 0x40085278, struct.pack('=II', rx.fileno(), fresh))
         job['state'] = 'armed'
     except (OSError, ValueError):
         job['state'] = 'refused'
 
 
-def finish_probe(job, ledger, hardware):
+def finish_probe(job, ledger, hardware, rx=None):
     import struct
-    if job['state'] == 'armed':
+    if job['state'] == 'armed' and 'token' in job:
+        train_result(job, rx, hardware)
+    elif job['state'] == 'armed':
         job['state'] = 'unknown'
         try:
             gen, code, ppe, copies = struct.unpack('=IIII', fcntl.ioctl(
@@ -860,7 +943,9 @@ def finish_probe(job, ledger, hardware):
                     code in (2, 3, 4, 5, 6)):
                 job.update(state={2: 'miss', 3: 'pending', 4: 'cleared',
                                   5: 'changed', 6: 'unsafe'}[code],
-                           tdma=t['frames'], wdma=t['wdma'], generation=gen)
+                           generation=gen)
+                if t.get('attempts') != 0 and (t['frames'] or not (t.get('rejected') or t.get('partial'))):
+                    job.update(tdma=t['frames'], wdma=t['wdma'])
                 if code != 2:
                     job.update(ppe=ppe, copies=copies)
         except (OSError, ValueError, struct.error):
@@ -946,7 +1031,8 @@ def monitor_loop(key):
                     if not stopping:
                         job = take_probe(session)
                         if job:
-                            start_probe(job, ledger, rx if copies else None, load, load_at,
+                            start_probe(job, ledger, rx if copies or 'token' in job else None,
+                                        load, load_at,
                                         lambda: stopping)
                         else:
                             arm_probe(ledger, rx, load, load_at)
@@ -981,7 +1067,7 @@ def monitor_loop(key):
                     break
                 hardware = hardware_counts(copies, rx, paths)
                 if job:
-                    finish_probe(job, ledger, hardware)
+                    finish_probe(job, ledger, hardware, rx)
                 if ledger is not None:
                     try:
                         raw = ledger.read(PPE_LIMIT + 1)
@@ -1387,7 +1473,12 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['restore']:
+    if sys.argv[1:] == ['verify-tdma']:
+        try:
+            print(json.dumps(train_request()), flush=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(str(exc))
+    elif sys.argv[1:] == ['restore']:
         restore()
     elif len(sys.argv) == 3 and sys.argv[1] == 'monitor':
         monitor_loop(sys.argv[2])
