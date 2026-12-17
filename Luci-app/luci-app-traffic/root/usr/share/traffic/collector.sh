@@ -483,6 +483,7 @@ identify() {
         IDENTITY='{"sources":[],"cx0":0,"unavailable":true}'
         : > "$STATE_DIR/dnsmap.tsv"
         : > "$STATE_DIR/devices.tsv"
+        : > "$STATE_DIR/affiliations.tsv"
         : > "$STATE_DIR/cx0.tsv"
         rm -f "$STATE_DIR/observer.json" "$STATE_DIR/epoch" "$STATE_DIR/pins.tsv" "$STATE_DIR/identity.json"
     fi

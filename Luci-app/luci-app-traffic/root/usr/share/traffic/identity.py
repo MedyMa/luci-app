@@ -3,6 +3,7 @@
 import base64
 import datetime
 import fcntl
+import glob
 import ipaddress
 import json
 import os
@@ -60,6 +61,69 @@ def add(mapping, key, value):
     mapping[key] = value if mapping.get(key, value) == value else None
 
 
+def wired_paths(dev, clients):
+    # A missing STA alone never proves Ethernet. Require a dynamic FDB
+    # entry on a single live physical bridge member. Do not follow tunnels.
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}', dev):
+        return {}
+    try:
+        rows = json.loads(command('bridge', '-j', 'fdb', 'show', 'br', dev))
+    except ValueError:
+        return {}
+    if not isinstance(rows, list) or len(rows) > 8192:
+        return {}
+    found = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        hw = row.get('mac')
+        if not isinstance(hw, str) or hw.lower() not in clients:
+            continue
+        flags = row.get('flags', [])
+        if (not isinstance(flags, list) or 'self' in flags or 'local' in flags or
+                row.get('master') != dev or row.get('state', '') not in ('', 'dynamic', 'reachable')):
+            continue
+        port = row.get('ifname') or row.get('dev')
+        if isinstance(port, str):
+            add(found, hw.lower(), port)
+    result = {}
+    for port in set(found.values()):
+        if not port or not re.fullmatch(r'(?:eth|lan|sfp)[0-9]+', port):
+            continue
+        base = '/sys/class/net/' + port
+        try:
+            if (not os.path.isdir('/sys/class/net/' + dev + '/brif/' + port) or
+                    not os.path.exists(base + '/device') or os.path.exists(base + '/phy80211')):
+                continue
+            with open(base + '/carrier') as link:
+                if link.read().strip() != '1':
+                    continue
+        except OSError:
+            continue
+        result[port] = True
+    return {hw: port for hw, port in found.items() if port in result}
+
+
+def affiliates(dev, now, stations):
+    report = read('/var/run/be14-ucg-report.json')
+    if not isinstance(report, dict) or type(report.get('at')) is not int or not 0 <= now - report['at'] <= 15:
+        return {}
+    rows = report.get('affiliations')
+    if not isinstance(rows, list) or len(rows) > 512:
+        return {}
+    result = {}
+    for row in rows:
+        try:
+            bridge, link, owner = row
+            if bridge == dev and mac(link) in stations:
+                add(result, mac(link), mac(owner))
+        except (ValueError, AttributeError, TypeError):
+            return {}
+    # Do not follow chains, ambiguous links or unrelated APs.
+    return {link: owner for link, owner in result.items()
+            if owner and result.get(owner, owner) == owner}
+
+
 def devices(dev, now):
     current, leases, names, aliases = {}, {}, {}, {}
     # UCI static hosts are metadata only. Never contact a DNS server.
@@ -113,6 +177,7 @@ def devices(dev, now):
     for ip, hw in leases.items():
         current.setdefault(ip, hw)
     stations = set()
+    local_stations = set()
     if current:
         def info(method, request):
             try:
@@ -122,18 +187,38 @@ def devices(dev, now):
                 return {}
         interfaces = info('devices', {}).get('devices')
         for devname in interfaces[:8] if isinstance(interfaces, list) else []:
+            if not isinstance(devname, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', devname):
+                continue
+            local = os.path.isdir('/sys/class/net/' + dev + '/brif/' + devname)
             rows = info('assoclist', {'device': devname}).get('results')
             for row in rows if isinstance(rows, list) else []:
                 try:
-                    stations.add(mac(row['mac']))
+                    station = mac(row['mac'])
+                    stations.add(station)
+                    if local:
+                        local_stations.add(station)
                 except (ValueError, TypeError, KeyError, AttributeError):
                     continue
+    wired = wired_paths(dev, set(current.values())) if current else {}
+    links = affiliates(dev, now, local_stations)
+    local_stations.update(links.values())
     result = {}
     for ip, hw in current.items():
         if not hw:
             continue
-        name = aliases.get(hw) or configured.get(hw) or names.get(hw) or ('Wi-Fi ' + hw if hw in stations else hw)
-        result[ip] = (hw, re.sub(r'[^\w .:@+-]', '_', name[:64]), int(hw in stations))
+        # Only one positive source can assign a path. Unknown is not wired.
+        path = '?'
+        owner = links.get(hw, hw)
+        if hw in local_stations and hw not in wired and owner not in wired:
+            path = '1'
+        elif hw in wired and hw not in stations and hw not in local_stations:
+            path = '0'
+        else:
+            owner = hw
+        # Keep the original neighbour for session accounting. An expiring
+        # MLD proof must not look like DHCP address reuse.
+        name = aliases.get(hw) or configured.get(hw) or names.get(hw) or ('Wi-Fi ' + hw if path == '1' else hw)
+        result[ip] = (hw, re.sub(r'[^\w .:@+-]', '_', name[:64]), path, owner)
     return result
 
 
@@ -224,22 +309,37 @@ RULES = [(v, proto, port, label) for v in (4, 6) for proto, port, label in
          ((6, 443, 'SSL/TLS'), (17, 443, 'QUIC'), (6, 80, 'HTTP'), (17, 53, 'DNS'))]
 
 
-def ready(status, now):
+def load_safe(load):
     try:
-        npu = status['npu']
-        load = npu['utilization']
         cores = load['cores']
-        values = [cores['Core'+i] for i in '0123M']
-        return (status['schema'] == 4 and 0 <= now - status['sampled_at'] < 15 and
-                npu['coverage'] == 'complete' and npu['status_node_present'] is True and
-                npu['firmware_ready'] is True and npu['mcu_alive'] is True and
-                load['available'] is True and load['coverage'] == 'complete' and
+        if not isinstance(cores, dict) or set(cores) != {'Core'+i for i in '0123M'}:
+            return False
+        values = list(cores.values())
+        return (load['available'] is True and load['coverage'] == 'complete' and
                 load['unit'] == 'mean_core_busy_percent' and load['core_count'] == 5 and
                 all(type(x) is int and 0 <= x <= 100000 for x in values) and
-                type(load['percent_milli']) is int and load['percent_milli'] == (max(1, sum(values)//5) if sum(values) else 0) and
-                load['percent_milli'] < 95000 and values[0] < 95000)
-    except (KeyError, TypeError, ValueError):
+                type(load['percent_milli']) is int and
+                load['percent_milli'] == (max(1, sum(values)//5) if sum(values) else 0) and
+                load['percent_milli'] < 95000 and cores['Core0'] < 95000)
+    except (KeyError, TypeError):
         return False
+
+
+def ready():
+    # The full TOPS snapshot is demand-driven by LuCI. Check the MCU and
+    # a current five-core sample here without waking its tunnel diagnostics.
+    nodes = glob.glob('/sys/bus/platform/drivers/mediatek,npu/*/npu/mcu/state')
+    if len(nodes) != 1:
+        return False
+    state = read(nodes[0])
+    if not (isinstance(state, dict) and state.get('schema') == 1 and
+            state.get('firmware_ready') is True and state.get('mcu_alive') is True):
+        return False
+    try:
+        load = json.loads(command('/usr/bin/mtk-npu-usage'))
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(load, dict) and load.get('schema') == 1 and load_safe(load)
 
 
 def assist(device, batch):
@@ -262,11 +362,11 @@ def assist(device, batch):
 
 
 def cx0(directory):
-    if not ready(read(directory+'/npu.json'), time.time()) or os.path.exists(directory+'/cx0.fault'):
+    if os.path.exists(directory+'/cx0.fault') or not os.path.exists('/proc/npu/mirror'):
         return []
     batch = []
     try:
-        with open(directory+'/flow.delta') as flows, open('/proc/npu/mirror', 'rb', buffering=0) as device:
+        with open(directory+'/flow.delta') as flows:
             for i, row in enumerate(flows):
                 if i >= 1024:
                     break
@@ -277,7 +377,8 @@ def cx0(directory):
                 batch.append((key, src, dst, int(sp), int(dp), 6 if proto == 'tcp' else 17))
                 if len(batch) == 8:
                     break
-            if batch:
+        if batch and ready():
+            with open('/proc/npu/mirror', 'rb', buffering=0) as device:
                 try:
                     return assist(device, batch)
                 except ValueError:
@@ -315,7 +416,9 @@ def enrich(directory, mode, dev, agh, log, limit):
     if changed:
         conflicts.update(changed)
         save(directory+'/conflicts.json', sorted(conflicts)[-8192:])
-    write(directory+'/devices.tsv', [(ip, *item) for ip, item in clients.items() if ip not in conflicts])
+    write(directory+'/devices.tsv', [(ip, *item[:3]) for ip, item in clients.items() if ip not in conflicts])
+    write(directory+'/affiliations.tsv', [(ip, hw, owner) for ip, (hw, _, path, owner) in clients.items()
+                                          if ip not in conflicts and path == '1' and hw != owner])
     hints = {(src, host, dest): until for src, host, dest, until in state.get('logs', [])
              if now < until <= now + 600 and src not in changed}
     sources = []

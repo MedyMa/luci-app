@@ -5,6 +5,7 @@ import os
 import sys
 import time
 
+import unifi
 from identity import address, hostname, mac, read, save
 
 LIMIT = 48
@@ -18,7 +19,18 @@ def owners():
                 break
             ip, hw, name, wifi = line.rstrip('\n').split('\t')
             key = address(ip)
-            result[key] = [mac(hw), name[:64], wifi == '1'] if key not in result else None
+            result[key] = [mac(hw), name[:64], {'1': True, '0': False}.get(wifi)] if key not in result else None
+    if os.path.isfile('affiliations.tsv'):
+        with open('affiliations.tsv') as stream:
+            for i, line in enumerate(stream):
+                if i >= 8192:
+                    break
+                ip, link, owner = line.rstrip('\n').split('\t')
+                item = result.get(address(ip))
+                if item and item[2] is True and item[0] == mac(link):
+                    item[0] = mac(owner)
+                    if item[1] in (link, 'Wi-Fi ' + link):
+                        item[1] = 'Wi-Fi ' + owner
     return result
 
 
@@ -36,15 +48,21 @@ def publish(mode, interval):
     if not epoch:
         raise ValueError('missing identity epoch')
     current = owners()
-    save('window.state', dict(end=end, epoch=epoch, owners=current))
+    save('window.state', dict(end=end, epoch=epoch, owners=current, paths=1))
     if (duration <= 0 or duration > (2 * interval + 5) * 1000 or
             abs(end - previous.get('end', 0) - duration / 1000) > 2):
         save('window.json', dict(coverage='unavailable', rows=[]))
         return
     old = previous.get('owners', {}) if previous.get('epoch') == epoch else {}
+    if previous.get('paths') != 1:
+        # r32 used False for any station absent from the Wi-Fi table.
+        for item in old.values():
+            if item and item[2] is False:
+                item[2] = None
     partial = (status.get('closed_coverage') != 'complete' or
                status.get('counter_coverage') not in ('lifetime', 'empty') or
                any(status.get(k) for k in ('invalid_rows', 'unknown_baselines', 'counter_resets')))
+    catalogue, names = unifi.load()
     groups = {}
     omitted = [0, 0]
     with open('window.tsv') as stream:
@@ -59,8 +77,11 @@ def publish(mode, interval):
                 omitted[1] += int(down)
                 continue
             owner = current.get(address(ip))
-            confirmed = owner and (old.get(address(ip)) or [None])[0] == owner[0]
+            prior = old.get(address(ip))
+            confirmed = owner and prior and prior[0] == owner[0]
             hw, device, wifi = owner if confirmed else (None, None, None)
+            if confirmed and prior[2] != wifi:
+                wifi = None
             app = label[:96] if kind == 'app' and confirmed else None
             if not confirmed:
                 site, evidence = '', 'unconfirmed'
@@ -77,13 +98,15 @@ def publish(mode, interval):
             omitted[1] += counts[1]
             continue
         hw, device, wifi, app, site, proto, evidence = key
+        dpi, method = unifi.match(names, app)
         rows.append(dict(mac=hw, device=device, wifi=wifi, application=app, site=site,
+                         dpi_id=dpi, dpi_match=method,
                          protocol=proto, evidence=evidence, up=counts[0], down=counts[1]))
     if any(omitted):
         partial = True
         rows.append(dict(evidence='overflow', up=omitted[0], down=omitted[1]))
     totals = {k: sum(row[k] for row in rows) for k in ('up', 'down')}
-    obj = dict(schema=1, id=os.urandom(12).hex(), source='conntrack', mode=mode,
+    obj = dict(schema=1, id=os.urandom(12).hex(), source='conntrack', mode=mode, dpi_catalogue=catalogue,
                start=end - duration / 1000, end=end, expires=end + expiry, rows=rows,
                coverage='limited' if partial else 'observed', **totals)
     # Bound the UTF-8/JSON payload for rpcd without dropping any bytes.

@@ -28,7 +28,7 @@ async function readStatus() {
 	}
 	return s;
 }
-for (const method of ['status','monitor','start','stop','lookup','add','del','probe'])
+for (const method of ['status','monitor','start','stop','lookup','add','del'])
 	api[method] = rpc.declare({
 		object: 'luci.dpdk', method, reject: true, nobatch: method !== 'status',
 		params: method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
@@ -189,29 +189,6 @@ function hardwarePathLines(m) {
 	return detail;
 }
 
-function probeText(ps) {
-	const gates={unsupported:'需配套驱动及采样服务',blocked:'暂停，需检查驱动',busy:'等待冷却',
-		ready:'可单次采样',waiting:'等待有效负载和 RX',off:'未启用'};
-	const states={queued:'已申请',running:'采样中',expired:'请求已过期',waiting:'条件不满足，已跳过',
-		refused:'驱动未接受请求',unknown:'结果缺测，请检查驱动',miss:'未选中新流',
-		pending:'清理待核验',cleared:'采样位已清除',changed:'绑定已变化',unsafe:'清理异常，已锁定'};
-	const r=ps?.last, fields=['PPE · '+(gates[ps?.gate]||'等待采样')];
-	if (r?.train) {
-		const label={queued:'等待核验',running:'核验中',unobserved:'未触发接收',absent:'未发现指定序号',
-			invalid:'测试载荷异常',limited:'观察受限',seen:'已观察到测试帧'};
-		fields.push('TDMA · '+(label[r.state]||states[r.state]||'缺测'));
-		if (valid(r.attempts) && r.attempts > 0 && (r.tdma > 0 || r.state === 'absent') &&
-			['seen','invalid','absent','limited'].includes(r.state) &&
-			valid(r.unique) && valid(r.duplicates) && valid(r.corrupt))
-			fields.push('序号 '+num(r.unique)+'/32 · 重复 '+num(r.duplicates)+' · 异常 '+num(r.corrupt));
-	} else if (r && states[r.state]) {
-		fields.push((['queued','running'].includes(r.state)?'':'上次 · ')+states[r.state]);
-		if (valid(r.ppe) && valid(r.copies)) fields.push('PPE'+r.ppe+' 回执 '+num(r.copies));
-		if (valid(r.tdma) && valid(r.wdma)) fields.push('同轮 TDMA '+num(r.tdma)+' 帧（无线 '+num(r.wdma)+'）');
-	}
-	return fields.join(' · ');
-}
-
 function rate(n) {
 	return n == null ? '—' : n < 1 ? num(n * 1000) + ' kbps' :
 		n >= 1000 ? (n / 1000).toFixed(2) + ' Gbps' : num(n) + ' Mbps';
@@ -298,11 +275,6 @@ return view.extend({
 		const quality=help('截断帧数','等待采样'), pathsHelp=help('硬件路径','等待采样');
 		const observationLabel=label('硬件路径 · 仅抽样');
 		const hardware=div('dp-observation',[observationLabel,pathsHelp.host]);
-		const probeState=label('—'), probeFeedback=div('dp-feedback');
-		probeFeedback.setAttribute('role','status');
-		const probeBox=div('dp-probe',[probeState,
-			action('probe','单次采样',probeFeedback,null,'',
-				'只在下一轮短时抽选一条合格的新路由流，不更改转发端口。硬件副本路径尚待实机核验，确认执行？')]);
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
 		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
@@ -311,7 +283,7 @@ return view.extend({
 			]);
 		}
 		const services=div('dp-card dp-services',[
-			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip,probeBox,probeFeedback]),
+			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip]),
 			panel('eip','EIP-197',eipState,[eipModules,eipCounters]),
 			panel('guard','PassWall',guardState,[guardText])
 		]);
@@ -669,15 +641,7 @@ return view.extend({
 			}
 			filterPanel.hidden=!filter;
 			npu.textContent=c.npu==='full'?'表已满':'有空位';
-			probeBox.hidden=probeFeedback.hidden=!monitoring || c.monitor?.source==='dpdkmirror0';
-			setText(probeState,probeText(c.monitor ? c.probe : null));
-			if ((c.probe?.last || !monitoring) && probeFeedback.dataset.queued) {
-				delete probeFeedback.dataset.queued;
-				probeFeedback.textContent='';
-			}
-			allowed={probe:monitoring && !!c.monitor && c.probe?.gate==='ready' &&
-				c.hnat && !c.pair_active && !blocks.includes('DMA'),
-				monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
+			allowed={monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
 				start:c.mode==='normal'&&!c.hnat&&!blocks.length&&c.engine&&c.isolated&&c.uio&&pairReady,
 				stop:['monitor','isolated','conflict'].includes(c.mode)||(c.mode==='normal'&&!!c.saved_source),lookup:filter,add:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU'),
 				del:filter&&c.mode==='normal'&&blocks.every(b=>b==='NPU')};
@@ -718,16 +682,11 @@ return view.extend({
 				busy=true;serial++;renderMode();
 				for (const b of Object.values(buttons)) b.disabled=true;
 				mac.disabled=port.disabled=true;
-				delete target.dataset.queued;
 				target.textContent='正在执行…';
 				try {
 					const r=await api[key](...args);
 					if (!r?.ok) throw new Error(r?.error);
 					switch(key) {
-					case 'probe':
-						target.dataset.queued='1';
-						target.textContent='已申请，等待下一轮';
-						break;
 					case 'lookup': target.textContent=args[0]+' · '+r.result;break;
 					case 'add': case 'del':
 						target.textContent=(key==='add'?'已添加':'已删除')+'并回读驱动表 · '+args[0]+' · 位 '+args[1];break;
@@ -741,7 +700,6 @@ return view.extend({
 					}
 				} catch(e) {
 					target.textContent=e.message==='busy'?'已有操作正在执行，请稍后再试。':e.message==='timeout'?'请求超时，请刷新核对状态。':
-						key==='probe'?'未能申请，请核对旁路、负载和驱动状态。':
 						key==='lookup'?'未找到条目或查询失败。':'操作失败，请检查接口、权限和系统日志。';
 				} finally {busy=false;await refresh();}
 			};

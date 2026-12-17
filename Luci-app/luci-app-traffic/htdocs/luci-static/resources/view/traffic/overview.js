@@ -6,8 +6,6 @@
 
 var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
 var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus' });
-var setIdentification = rpc.declare({ object: 'luci.traffic', method: 'setIdentification', params: ['mode'], reject: true });
-var callWindow = rpc.declare({ object: 'luci.traffic', method: 'getWindow', reject: true });
 var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary' });
 var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', params: [ 'hours', 'cursor', 'offset' ] });
 var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', params: [ 'range' ] });
@@ -238,7 +236,8 @@ function headlineTotals(s) {
 	return { down: d, up: u, total: d + u, source: 'totals' };
 }
 
-/* Verified address to device name from the current identity snapshot.  The archive stores the address it saw; turning that into a
+/* Address to device name, taken from the live snapshot, which carries the names
+ * a DHCP lease gave.  The archive stores the address it saw; turning that into a
  * name is presentation, and the live map is the one place that knows it. */
 var clientNames = {};
 function clientName(v) { return (v && clientNames[v]) ? clientNames[v] : (v || ''); }
@@ -251,66 +250,6 @@ function rememberNames(s) {
 
 /* A row is only worth drawing when something was actually measured. */
 function hasTraffic(item) { return (item.down + item.up) > 0; }
-
-/* Observers have independent scopes and cannot be summed as Wi-Fi traffic.
- * Keep an absent or inconsistent optional group distinct from a measured zero. */
-function wifiMirrorCoverage(s) {
-	var valid = function(n, max) { return Number.isSafeInteger(n) && n >= 0 && n <= max; };
-	var q = s.mirror_observation;
-	var usable = function(k) { return !q || q[k] === 'valid' || q[k] === 'limited'; };
-	var p = usable('ingress') && s.path_l2, c = usable('ppe') && s.ppe_copies;
-	var t = usable('tdma') && (!s.rx_observer || s.rx_observer === 'sampled') && s.tdma_rx;
-	var ingress = p && valid(p.frames, 128) && valid(p.wdma, p.frames) ? p.wdma : null;
-	// The path reader also returns an empty Wi-Fi slot when the copy
-	// reader was busy. Require independent evidence of its window.
-	var observed = c && valid(c.observed, 4096) && valid(c.sampled, c.observed) &&
-		valid(c.keepalive, c.observed) && c.observed === c.keepalive + c.sampled && valid(c.wdma, c.observed);
-	var ppe = usable('wifi') && observed && ingress !== null && valid(p.wifi, Math.min(32, c.wdma)) &&
-		p.frames + p.wifi <= 128 && valid(p.wifi_sampled, Math.min(p.wifi, c.sampled)) &&
-		p.wifi - p.wifi_sampled <= c.keepalive ? p.wifi_sampled : null;
-	var tdma = t && ((t.valid_rings === undefined && t.attempted_rings === undefined) ||
-		(valid(t.attempted_rings, Math.min(4, t.attempts)) && valid(t.valid_rings, t.attempted_rings) && t.valid_rings > 0)) &&
-		valid(t.attempts, 2048) && t.attempts > 0 && valid(t.frames, t.attempts) &&
-		valid(t.rejected, t.attempts - t.frames) && (t.frames > 0 || !(t.rejected || t.partial)) &&
-		valid(t.wdma, t.frames) && valid(t.from_wdma, t.wdma) && valid(t.to_wdma, t.wdma) &&
-		valid(t.both, Math.min(t.from_wdma, t.to_wdma)) &&
-		t.from_wdma + t.to_wdma - t.both === t.wdma;
-	return [ ingress, ppe, tdma ? t.from_wdma : null, tdma ? t.to_wdma : null ];
-}
-
-// These are observation windows, not a ratio of captured traffic.
-function mirrorQuality(s) {
-	var q = s.mirror_observation, t = s.tdma_rx;
-	var states = { valid: _('Valid window'), limited: _('Limited'), idle: _('No attempts'),
-		incomplete: _('No valid samples'), invalid: _('Invalid window'), unavailable: _('Unavailable'),
-		local: _('Disabled'), throttled: _('Load protection'), load_unknown: _('Awaiting load') };
-	var labels = [ _('Ingress'), 'PPE', _('Wi-Fi copies'), 'TDMA' ];
-	var keys = ['ingress', 'ppe', 'wifi', 'tdma'];
-	var reasons = [];
-	if (s.limited) reasons.push(_('Sample limit reached'));
-	if (s.socket_drops > 0) reasons.push(_('Capture socket drops'));
-	if (s.reduced) reasons.push(_('Load protection'));
-	if (q && (q.ingress === 'limited' || q.ppe === 'limited' || (s.path_l2 && s.path_l2.wifi === 32) || (t && t.limit_rings)))
-		reasons.push(_('Window limit'));
-	if (t && Number.isInteger(t.stride) && t.stride > 1 && t.stride <= 256 && !(t.stride & (t.stride - 1)))
-		reasons.push('TDMA 1/' + t.stride);
-	if (t && (t.partial || t.rejected)) reasons.push(_('Interrupted or rejected'));
-	var limited = s.limited || s.reduced || s.socket_drops > 0 || (q && keys.some(function(k) { return q[k] === 'limited' || q[k] === 'throttled'; }));
-	var missingDirection = q && (q.tdma === 'valid' || q.tdma === 'limited') && wifiMirrorCoverage(s)[2] === null;
-	var gaps = q && (missingDirection || keys.some(function(k) { return q[k] !== 'valid' && q[k] !== 'limited'; }));
-	var status = gaps ? _('Observer gaps') : limited ? _('Limited sampling') : !q ? _('Samples only') : _('Valid window');
-	var parts = keys.map(function(k) {
-		return q && Object.prototype.hasOwnProperty.call(states, q[k]) ? states[q[k]] : '—';
-	});
-	if (missingDirection) parts[3] = _('Direction unavailable');
-	if (q && t && Number.isInteger(t.valid_rings) && t.valid_rings >= 0 && t.valid_rings <= 4 &&
-	    Number.isInteger(t.attempted_rings) && t.attempted_rings >= t.valid_rings && t.attempted_rings <= 4)
-		parts[3] += ' · ' + _('Valid queues') + ' ' + t.valid_rings + '/4';
-	if (q && t && Number.isInteger(t.moved_rings) && t.moved_rings >= 0 && t.moved_rings <= 4)
-		reasons.push(_('TDMA queues with index changes') + ' ' + t.moved_rings + '/4');
-	var info = q ? labels.map(function(label, i) { return label + ' ' + parts[i]; }) : [];
-	return [status, info.concat(reasons).join(' · '), [parts[0], parts[2], parts[3], parts[3]]];
-}
 
 function fmtBytes(n) {
 	n = Number(n) || 0;
@@ -1251,31 +1190,6 @@ return view.extend({
 	render: function(summary) {
 		this.summary = summary || {};
 		var self = this;
-		this.savingMode = this.awaitingMode = null;
-		this.identityError = false;
-		this.identityStatus = el('span', { 'class': 'tf-source', 'role': 'status' });
-		this.identityPicker = makeRangePicker([
-			{ value: 'auto', label: _('Automatic identification') },
-			{ value: 'adguard', label: _('AdGuard Home only') },
-			{ value: 'independent', label: _('Independent accounting') }
-		], this.summary.identification || 'auto', function(mode) {
-			if (self.savingMode) { self.identityPicker.set(self.savingMode); return; }
-			self.savingMode = mode;
-			self.identityError = false;
-			setText(self.identityStatus, _('Saving…'));
-			setIdentification(mode).then(function(reply) {
-				if (!reply || reply.ok !== true) throw new Error('mode');
-				self.savingMode = null;
-				self.awaitingMode = mode;
-				self.modeDeadline = Date.now() + Math.max(30000, (self.summary.interval || 10) * 3000);
-				setText(self.identityStatus, _('Waiting for next sample'));
-			}).catch(function() {
-				self.savingMode = null;
-				self.identityError = true;
-				self.identityPicker.set(self.awaitingMode || self.summary.identification || 'auto');
-				setText(self.identityStatus, _('Could not save mode'));
-			});
-		});
 
 		this.rateDown = el('b', {}, [ '—' ]);
 		this.rateUp   = el('b', {}, [ '—' ]);
@@ -1369,8 +1283,7 @@ return view.extend({
 			el('div', { 'class': 'tf-mid' }, [
 			el('div', { 'class': 'tf-card tf-chart-card' }, [
 				el('div', { 'class': 'tf-chart-head' }, [
-					el('h3', {}, [ _('Throughput') ]),
-					this.identityStatus, this.identityPicker.node
+					el('h3', {}, [ _('Throughput') ])
 				]),
 				el('div', { 'class': 'tf-chart-sub' }, [
 					this.chartNote,
@@ -1407,8 +1320,8 @@ return view.extend({
 			]),
 			]),
 
-			el('div', { 'class': 'tf-card tf-list-card' }, [
-				el('table', { 'class': 'table tf-table' }, [
+			this.listCardEl = el('div', { 'class': 'tf-card tf-list-card' }, [
+				el('table', { 'class': 'tf-table' }, [
 					/* the column widths: under fixed layout these are what the
 					 * browser actually uses, and no theme rule on th/td can
 					 * override them */
@@ -1441,13 +1354,10 @@ return view.extend({
 				])
 			]),
 
-			this.windowEl = el('details', { 'class': 'tf-card tf-tops-card tf-interval' }, [
-				el('summary', { 'class': 'tf-tops-head' }, [ _('Clients · applications and websites') ]),
-				this.windowBody = el('div', {}, [ _('Waiting for data') ])
-			]),
 			this.diagCardEl
 		]);
 
+		this.listCardEl.hidden = true;
 		injectCss();
 		/* which icons exist, shipped and fetched: one small request each, so the
 		 * page never asks for an icon that is not there */
@@ -1456,8 +1366,6 @@ return view.extend({
 		watchTheme(node);
 		this.refresh(false);
 		this.loadSeries();
-		this.windowEl.addEventListener('toggle', L.bind(this.pollWindow, this));
-		poll.add(L.bind(this.pollWindow, this), 10);
 		this.pollMirror();
 		poll.add(L.bind(this.pollMirror, this), 2);
 		this.pollTops();
@@ -1483,36 +1391,6 @@ return view.extend({
 	},
 
 	/* Read a single window. Never feed these observations into WAN accounting. */
-	pollWindow: function() {
-		if (!this.windowEl.open || document.hidden || this.windowBusy) return;
-		this.windowBusy = true;
-		var self = this;
-		function missing() {
-			self.windowId = null;
-			dom.content(self.windowBody, [ _('No current conntrack sample') ]);
-		}
-		return callWindow().then(function(s) {
-			if (!s || s.schema !== 1 || !s.id || !Array.isArray(s.rows) || !(s.end > s.start) ||
-			    s.coverage === 'unavailable') return missing();
-			if (self.windowId === s.id) return;
-			var span = new Date(s.start * 1000).toLocaleTimeString() + ' – ' + new Date(s.end * 1000).toLocaleTimeString();
-			var status = s.coverage === 'limited' ? _('Partial conntrack sample') : _('Conntrack');
-			var rows = [ el('tr', {}, [ _('Client'), _('Application'), _('Website'), _('Protocol'), _('Sent'), _('Received') ]
-				.map(function(label) { return el('th', {}, [label]); })) ];
-			s.rows.forEach(function(r) {
-				var who = r.evidence === 'overflow' ? _('Other flows') : r.device || _('Unconfirmed');
-				var site = r.site ? r.site + (r.evidence === 'client_dns' ? ' (DNS)' : '') : '—';
-				rows.push(el('tr', {}, [ who, r.application || '—', site, r.protocol || '—',
-					fmtBytes(r.up), fmtBytes(r.down) ].map(function(value) {
-					return el('td', {}, [document.createTextNode(String(value))]);
-				})));
-			});
-			dom.content(self.windowBody, [ el('p', {}, [span + ' · ' + status]),
-				s.rows.length ? el('table', { 'class': 'table' }, rows) : el('p', {}, [ _('No measured client flows') ]) ]);
-			self.windowId = s.id;
-		}).catch(missing).finally(function() { self.windowBusy = false; });
-	},
-
 	pollMirror: function() {
 		var card = this.mirrorCard;
 		if (document.hidden) return Promise.resolve();
@@ -1524,11 +1402,6 @@ return view.extend({
 			if (this.mirrorCard !== card || !this.mirrorFields) return;
 			setText(this.topsReturnsEl, '—');
 			this.mirrorFields.caption.textContent = _('Snapshot out of date');
-			setText(this.mirrorFields.status, '—');
-			setText(this.mirrorFields.deltaStatus, '—');
-			this.mirrorFields.deltaValues.forEach(function(v) { setText(v, '—'); });
-			this.mirrorFields.quality.forEach(function(v) { setText(v, '—'); });
-			setText(this.mirrorFields.hint, _('Samples may overlap and do not count toward traffic totals.'));
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
 		}, this);
 		var stop = L.bind(function() {
@@ -1580,57 +1453,6 @@ return view.extend({
 			if (s.ppe_delta && s.ppe_delta.cx0_disabled === true)
 				caption += ' · ' + _('PPE verification failed, using CPU');
 			if (tuples && flow.errors) caption += ' · ' + _('Tuple verification failed, using CPU');
-			// Cumulative PPE diagnostics are independent of the sample window.
-			var hw = r.ppe;
-			var ppe = hw && ['mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
-				'read_error', 'unknown_loss_events', 'unowned_bytes', 'paused', 'quarantine'].every(function(k) {
-				return Number.isSafeInteger(hw[k]) && hw[k] >= 0;
-			});
-			metrics.push([_('PPE bytes read (cumulative)'), ppe ? fmtBytes(hw.mib_read_bytes) : '—'],
-				[_('PPE conntrack writeback (cumulative)'), ppe ? fmtBytes(hw.ct_written_bytes) : '—'],
-				[_('Unattributed PPE bytes (cumulative)'), ppe ? fmtBytes(hw.unowned_bytes) : '—'],
-				[_('PPE unknown loss events'), ppe ? hw.unknown_loss_events : '—'],
-				[_('Active conntrack slots'), ppe ? hw.poll_active_owned_slots : '—'],
-				[_('Bridged PPE bytes (cumulative)'), ppe && Number.isSafeInteger(hw.bridge_bytes) &&
-					hw.bridge_bytes >= 0 && hw.bridge_bytes <= hw.mib_read_bytes - hw.ct_written_bytes - hw.unowned_bytes ? fmtBytes(hw.bridge_bytes) : '—'],
-				[_('Active bridge slots'), ppe && Number.isSafeInteger(hw.bridge_active) && hw.bridge_active >= 0 ? hw.bridge_active : '—'],
-				[_('PPE read errors (cumulative)'), ppe ? hw.read_error : '—']);
-			if (ppe && (hw.paused || hw.quarantine)) caption += ' · ' + _('PPE accounting interrupted');
-			// One system-wide MIB window. These bytes already overlap CT and
-			// interface counters. Never extrapolate or merge into the ledger.
-			var batch = s.ppe_delta;
-			var nonnegative = function(n) { return Number.isSafeInteger(n) && n >= 0; };
-			var balanced = batch && ['total', 'ms', 'tcp', 'udp', 'records', 'skipped', 'unknown',
-				'npu', 'cpu', 'errors', 'clients', 'missed', 'packets', 'reads'].every(function(k) {
-					return nonnegative(batch[k]);
-				}) && batch.ms > 0 && batch.ms <= 5000 && batch.records <= 1024 && batch.reads > 0 && batch.reads >= batch.records + batch.missed &&
-				batch.cpu + batch.npu === batch.records && batch.clients <= batch.records &&
-				batch.tcp + batch.udp + batch.skipped === batch.total && batch.unknown <= batch.total - batch.skipped &&
-				Array.isArray(batch.top) && batch.top.length === Math.min(5, batch.clients) &&
-				batch.top.every(function(row) {
-					return Array.isArray(row) && row.length === 2 && typeof row[0] === 'string' &&
-						/^[a-f0-9:.]{2,45}$/i.test(row[0]) && nonnegative(row[1]);
-				}) && batch.top.reduce(function(n, row) { return n + row[1]; }, 0) <=
-					batch.total - batch.skipped - batch.unknown &&
-				(batch.rules === null || (Array.isArray(batch.rules) && batch.rules.length === 9 &&
-					batch.rules.every(nonnegative) && batch.rules.reduce(function(n, v) { return n + v; }, 0) ===
-					batch.total - batch.skipped));
-			var deltaLabels = ['TCP', 'UDP', _('PPE packets'), _('CX0 / CPU records'), _('Unclassified bytes'),
-				_('No LAN attribution'), _('Bucket overflows'), _('Failed batches'), _('MIB reads'), _('LAN addresses'), _('Rule bytes'), _('Top LAN addresses')];
-			var deltaValues = balanced ? [
-				fmtBytes(batch.tcp), fmtBytes(batch.udp), batch.packets, batch.npu + ' / ' + batch.cpu,
-				fmtBytes(batch.skipped), fmtBytes(batch.unknown), batch.missed, batch.errors, batch.reads, batch.clients,
-				batch.rules_error === true ? _('Rule file unavailable or invalid') :
-				batch.rules ? batch.rules.map(function(n, i) {
-					return n ? (i || _('Unmatched')) + ' · ' + fmtBytes(n) : '';
-				}).filter(Boolean).join(' / ') || fmtBytes(0) : '—',
-				batch.top.map(function(row) { return row[0] + ' · ' + fmtBytes(row[1]); }).join(' / ') || '—'
-			] : [];
-			var coverage = wifiMirrorCoverage(s), wifiStart = metrics.length;
-			[ _('WDMA observed at kernel ingress'), _('PPE Wi-Fi samples (excluding keepalives)'),
-			  _('TDMA observed from Wi-Fi'), _('TDMA observed toward Wi-Fi') ].forEach(function(label, i) {
-				metrics.push([label, coverage[i] === null ? '—' : coverage[i]]);
-			});
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
@@ -1640,10 +1462,8 @@ return view.extend({
 			var fields = this.mirrorFields;
 			if (!fields || fields.card !== card) {
 				fields = this.mirrorFields = { card: card, values: [],
-					status: el('span', { 'class': 'tf-mirror-status' }),
-					quality: [],
 					caption: el('span', { 'class': 'tf-tops-subtitle' }) };
-				var hint = fields.hint = el('span', { 'class': 'tf-mirror-tip', id: 'tf-mirror-tip', role: 'tooltip' },
+				var hint = el('span', { 'class': 'tf-mirror-tip', id: 'tf-mirror-tip', role: 'tooltip' },
 					[ _('Samples may overlap and do not count toward traffic totals.') ]);
 				var help = el('button', { 'class': 'tf-mirror-help', type: 'button', 'aria-describedby': 'tf-mirror-tip',
 					'aria-label': _('DPDK passive sample'), 'aria-expanded': 'false' }, [ 'ⓘ' ]);
@@ -1691,47 +1511,16 @@ return view.extend({
 					var value = el('b', { 'class': 'tf-tops-value' });
 					fields.values.push(value);
 					var content = [ el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value ];
-					if (fields.values.length > wifiStart) {
-						var status = el('span', { 'class': 'tf-mirror-quality' });
-						fields.quality.push(status);
-						content.push(status);
-					}
 					return el('div', { 'class': 'tf-tops-metric' }, content);
 				}
-				fields.deltaStatus = el('span', { 'class': 'tf-mirror-status' });
-				fields.deltaValues = [];
-				fields.delta = el('details', { 'class': 'tf-mirror-wifi tf-delta' }, [
-					el('summary', {}, [ _('PPE deltas (system-wide)'), fields.deltaStatus ]),
-					el('div', { 'class': 'tf-tops-metrics' }, deltaLabels.map(function(label, i) {
-						var value = el('b', { 'class': 'tf-tops-value' });
-						fields.deltaValues.push(value);
-						return el('div', { 'class': 'tf-tops-metric' + (i >= 10 ? ' tf-wide' : '') }, [
-							el('span', { 'class': 'tf-tops-label' }, [ label ]), value
-						]);
-					}))
-				]);
 				dom.content(card, [
 					el('summary', { 'class': 'tf-tops-head tf-mirror-head' }, [
 						el('span', { 'class': 'tf-tops-title' }, [ _('DPDK passive sample') ]),
 						anchor, fields.caption, hint
 					]),
-					el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(0, wifiStart).map(metric)),
-					fields.delta,
-					el('details', { 'class': 'tf-mirror-wifi' }, [
-						el('summary', {}, [ _('Wi-Fi path samples (system-wide)'), fields.status ]),
-						el('div', { 'class': 'tf-tops-metrics' }, metrics.slice(wifiStart).map(metric))
-					])
+					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(metric))
 				]);
 			}
-			if (batch || ppe) fields.hasDelta = true;
-			fields.delta.style.display = fields.hasDelta ? '' : 'none';
-			setText(fields.deltaStatus, balanced ? fmtBytes(batch.total) + ' · ' + batch.ms + ' ms' : '—');
-			fields.deltaValues.forEach(function(v, i) { setText(v, balanced ? String(deltaValues[i]) : '—'); });
-			var quality = mirrorQuality(s);
-			setText(fields.status, quality[0]);
-			fields.quality.forEach(function(v, i) { setText(v, quality[2][i]); });
-			setText(fields.hint, (quality[1] ? quality[1] + ' · ' : '') +
-				_('Samples may overlap and do not count toward traffic totals.'));
 			if (fields.caption.textContent !== caption) fields.caption.textContent = caption;
 			metrics.forEach(function(pair, i) {
 				var text = String(pair[1]);
@@ -2125,27 +1914,6 @@ return view.extend({
 	 * "no traffic yet" from "the service is not running" or "the query log path
 	 * is wrong". */
 	drawStatus: function(s, items, sessionScope) {
-		if (this.identityPicker && !this.savingMode && s) {
-			var mode = s.identification || 'auto';
-			if (this.awaitingMode === mode) this.awaitingMode = null;
-			if (this.awaitingMode && Date.now() > this.modeDeadline) {
-				this.awaitingMode = null;
-				this.identityError = true;
-				this.identityPicker.set(mode);
-				setText(this.identityStatus, _('Mode not confirmed'));
-			}
-			if (!this.awaitingMode && !this.identityError) {
-				this.identityPicker.set(mode);
-				var info = s.evidence || {}, src = Array.isArray(info.sources) ? info.sources : [];
-				var labels = { passive: _('Visible packets'), adguard: 'AdGuard Home', dnsmasq: 'dnsmasq' };
-				var active = src.filter(function(k) { return labels[k]; }).map(function(k) { return labels[k]; });
-				if (info.cx0 > 0) active.push('CX0');
-				this.identityStatus.title = active.join(' · ');
-				var missing = mode === 'adguard' && src.indexOf('adguard') < 0;
-				setText(this.identityStatus, info.unavailable ? _('Identification unavailable') : missing ? _('AdGuard log unavailable') :
-					src.length ? (src.length === 1 ? labels[src[0]] : _('Multiple sources')) : _('Counters only'));
-			}
-		}
 		var now = Math.floor(Date.now() / 1000);
 		var at = Number(s.collected_at) || 0;
 		var age = at ? (now - at) : -1;
@@ -2202,8 +1970,6 @@ return view.extend({
 				diag.push({ cap: rule[1], val: port + reading.rate.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + rule[2], warn: true });
 			});
 		}
-		if (Number(s.pending) > 0)
-			diag.push({ cap: _('Waiting to resolve'), val: String(Number(s.pending)), warn: true });
 		if (!s.acct && s.acct_error)
 			diag.push({ cap: _('Counter error'), val: s.acct_error, warn: true });
 		/* The counters hang on the netfilter hooks and the firewall offloads: the
@@ -2331,7 +2097,7 @@ return view.extend({
 		});
 
 		/* The three kinds partition the client traffic, so the shares add up to
-		 * 100%. Keep historical cross-client bytes separate from new matches. */
+		 * 100%.  exact/any only says which client's DNS answer did the naming. */
 		var namedE = Number(t.exact) || 0, namedA = Number(t.any) || 0;
 		var bucket = Number(t.bucket) || 0, residual = Number(t.residual) || 0;
 		var named = namedE + namedA;
@@ -2386,7 +2152,7 @@ return view.extend({
 				warn: share < 0.5 });
 		}
 		/* How much of the traffic the page managed to name, which is the only
-		 * reading that covers all configured sources. */
+		 * reading that says whether the DNS lookup is working at all. */
 		diag.push(
 			{ cap: _('Domain identified'), val: pct(named),
 			  title: _('Same client or connection') + ': ' + pct(namedE) + ', ' + _('Legacy matches') + ': ' + pct(namedA) },
@@ -2787,6 +2553,7 @@ return view.extend({
 			order.forEach(function(n) { self.rowsEl.appendChild(self.rowCache[n].tr); });
 		}
 
+		if (this.listCardEl) this.listCardEl.hidden = false;
 		if (!apps.length && !this.emptyRow) {
 			this.emptyRow = el('tr', {}, [ el('td', { 'colspan': 6, 'class': 'tf-empty' }, [ _('No traffic recorded yet.') ]) ]);
 			this.rowsEl.appendChild(this.emptyRow);
@@ -3012,6 +2779,9 @@ function injectCss() {
 		 * is 100%, so it takes a line of its own and the two halves share the next.
 		 * They are a row rather than three blocks because the two halves have to
 		 * sit side by side and be the same height. */
+		/* Argon gives the first div under #view a column flex layout.
+		 * Keep the app table at its natural height, outside the chart row. */
+		'#view > div.tf-page:first-child{display:block;}',
 		'.tf-page .tf-mid{display:flex;flex-wrap:wrap;align-items:stretch;}',
 		/* Keep card widths independent of the theme's box-sizing defaults. */
 		'.tf-page,.tf-page *,.tf-page *:before,.tf-page *:after{box-sizing:border-box;}',
@@ -3026,9 +2796,6 @@ function injectCss() {
 		'-webkit-backdrop-filter:blur(14px) saturate(150%);padding:1rem 1.15rem;margin-bottom:1rem;}',
 		/* TOPS belongs to the same card surface; avoid theme h3/table headers
 		 * which otherwise turn the compact status pane into a second banner. */
-		'.tf-page .tf-interval>div{overflow:auto;max-height:24rem;}',
-		'.tf-page .tf-interval td,.tf-page .tf-interval th{white-space:nowrap;text-align:left;}',
-		'.tf-page .tf-interval td:nth-last-child(-n+2){text-align:right;font-variant-numeric:tabular-nums;}',
 		'.tf-page .tf-tops-card{order:4;flex:0 0 100%;max-width:100%;}',
 		'.tf-page .tf-tops-head{display:flex;gap:.4rem;align-items:center;min-height:2.75rem;list-style:none;cursor:pointer;}',
 		'.tf-page .tf-tops-head::-webkit-details-marker{display:none;}',
@@ -3049,14 +2816,6 @@ function injectCss() {
 		'.tf-page button.tf-mirror-help:hover,.tf-page button.tf-mirror-help[aria-expanded="true"]{color:var(--tf-down);background:var(--tf-chip);}',
 		'.tf-page button.tf-mirror-help:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
 		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
-		'.tf-page .tf-delta>summary::after{content:"";display:block;clear:both;}',
-		'.tf-page .tf-delta .tf-tops-metrics{margin-inline:0;}.tf-page .tf-delta .tf-wide{flex-basis:100%;}.tf-page .tf-wide .tf-tops-value{font-size:.88rem;overflow-wrap:anywhere;}',
-		'.tf-page .tf-mirror-wifi{border-top:1px solid var(--tf-card-brd);font-size:.85rem;}',
-		'.tf-page .tf-mirror-wifi>summary{padding:.7rem 0;cursor:pointer;font-weight:600;color:var(--tf-fg);}',
-		'.tf-page .tf-mirror-status{float:right;margin-left:.4rem;color:var(--tf-dim);font-size:.78rem;font-weight:500;}',
-		'.tf-page .tf-mirror-quality{display:block;color:var(--tf-dim);font-size:.76rem;line-height:1.5;min-height:1.5em;overflow-wrap:anywhere;}',
-		'@media(max-width:39rem){.tf-page .tf-mirror-quality{flex-basis:100%;}}',
-		'.tf-page .tf-mirror-wifi>summary:focus-visible{outline:2px solid var(--tf-down);}',
 		'.tf-page .tf-mirror-tip.tf-above{position:absolute;bottom:calc(100% + 6px);z-index:30;}',
 		'.tf-page .tf-mirror-tip{flex:none;width:23rem;box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;white-space:normal;',
 		'background:var(--tf-menu);color:var(--tf-fg);font-size:.82rem;line-height:1.6;padding:.6rem .8rem;',
@@ -3152,11 +2911,6 @@ function injectCss() {
 		 * colour key on the next: the title used to sit alone with the controls
 		 * on the row below, which left the top of the card looking empty. */
 		'.tf-page .tf-chart-head{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin-bottom:.3rem;}',
-		'.tf-page .tf-chart-head .tf-source{margin-left:auto;font-size:.77rem;color:var(--tf-dim);}',
-		'.tf-page .tf-chart-head .tf-dd-menu{min-width:max-content;}',
-		'.tf-page .tf-chart-head .tf-dd{margin-left:auto;}',
-		'.tf-page .tf-chart-head .tf-range{min-width:0;}',
-		'@media(max-width:38rem){.tf-page .tf-chart-head .tf-source{order:3;width:100%;min-height:1.15em;}}',
 		'.tf-page .tf-chart-head h3{margin:0;font-size:.95rem;font-weight:600;}',
 		'.tf-page .tf-chart-sub{display:flex;align-items:center;gap:.6rem 1rem;flex-wrap:wrap;margin-bottom:.45rem;}',
 		'.tf-page .tf-chart-note{font-size:.76rem;color:var(--tf-dim);font-variant-numeric:tabular-nums;}',
@@ -3232,6 +2986,7 @@ function injectCss() {
 
 		/* layout: the donut card is a full-width block above the table, so these
 		 * are ordinary cards rather than the two flexible columns they used to be */
+		'.tf-page .tf-list-card[hidden]{display:none!important;}',
 		'.tf-page .tf-list-card{min-width:0;padding-bottom:.4rem;overflow-x:auto;}',
 		'.tf-page .tf-donut-wrap{display:flex;align-items:center;gap:1.1rem 1.6rem;flex-wrap:wrap;}',
 		/* the ring is a fixed 168px figure, so it is the positioned box and the

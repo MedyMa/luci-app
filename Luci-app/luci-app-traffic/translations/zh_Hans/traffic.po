@@ -223,9 +223,6 @@ msgid "DNS mappings"
 msgstr "域名映射"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
-msgid "Waiting to resolve"
-msgstr "待解析"
-
 #: htdocs/luci-static/resources/view/traffic/overview.js
 msgid "Query log"
 msgstr "查询日志"
@@ -716,9 +713,6 @@ msgstr "尚未关联隧道"
 msgid "Tunnel state changed or pending"
 msgstr "隧道状态已变化或待同步"
 
-msgid "Unavailable"
-msgstr "不可用"
-
 msgid "No connection tracking"
 msgstr "无连接跟踪"
 
@@ -836,179 +830,14 @@ msgstr "限流转 CPU 帧数"
 msgid "Tuple verification failed, using CPU"
 msgstr "五元组校验异常，已转 CPU"
 
-msgid "PPE bytes read (cumulative)"
-msgstr "PPE 累计读取流量"
-
-msgid "PPE conntrack writeback (cumulative)"
-msgstr "PPE 累计写回连接跟踪"
-
 msgid "Active PPE slots"
 msgstr "PPE 活跃槽位"
-
-msgid "PPE read errors (cumulative)"
-msgstr "PPE 累计读取错误"
-
-msgid "PPE accounting interrupted"
-msgstr "部分 PPE 统计暂停或隔离"
-
-msgid "Unattributed PPE bytes (cumulative)"
-msgstr "PPE 累计未归属流量"
-
-msgid "PPE unknown loss events"
-msgstr "PPE 未知损失事件"
-
-msgid "WDMA observed at kernel ingress"
-msgstr "内核入口 · WDMA 样本"
-
-msgid "PPE Wi-Fi samples (excluding keepalives)"
-msgstr "PPE · Wi-Fi 采样副本（不含保活）"
-
-msgid "TDMA observed from Wi-Fi"
-msgstr "TDMA · 来自 Wi-Fi 的观察帧"
-
-msgid "TDMA observed toward Wi-Fi"
-msgstr "TDMA · 发往 Wi-Fi 的观察帧"
-
-msgid "Wi-Fi path samples (system-wide)"
-msgstr "Wi-Fi 路径抽样（全机）"
-
-msgid "Valid window"
-msgstr "观测有效"
-
-msgid "Limited"
-msgstr "受限"
-
-msgid "No attempts"
-msgstr "无观察机会"
-
-msgid "No valid samples"
-msgstr "无有效样本"
-
-msgid "Invalid window"
-msgstr "数据无效"
-
-msgid "Disabled"
-msgstr "未启用"
-
-msgid "Load protection"
-msgstr "负载保护"
-
-msgid "Awaiting load"
-msgstr "等待负载"
-
-msgid "Ingress"
-msgstr "入口"
-
-msgid "Wi-Fi copies"
-msgstr "无线副本"
-
-msgid "Window limit"
-msgstr "已达采样上限"
-
-msgid "Interrupted or rejected"
-msgstr "提前结束或拒收"
-
-msgid "Samples only"
-msgstr "仅抽样"
-
-msgid "Limited sampling"
-msgstr "采样受限"
-
-msgid "Observer gaps"
-msgstr "观测不全"
-
-msgid "Valid queues"
-msgstr "有效队列"
-
-msgid "Direction unavailable"
-msgstr "方向缺测"
-
-msgid "PPE deltas (system-wide)"
-msgstr "PPE 增量（全机）"
-
-msgid "PPE packets"
-msgstr "PPE 包数"
-
-msgid "CX0 / CPU records"
-msgstr "CX0 / CPU 记录数"
-
-msgid "Unclassified bytes"
-msgstr "未分类流量"
-
-msgid "No LAN attribution"
-msgstr "未归属 LAN 的流量"
-
-msgid "Bucket overflows"
-msgstr "分桶溢出次数"
-
-msgid "Failed batches"
-msgstr "异常回退批次"
-
-msgid "Rule bytes"
-msgstr "规则流量"
-
-msgid "Top LAN addresses"
-msgstr "LAN 地址流量前五"
-
-msgid "Unmatched"
-msgstr "未命中"
-
-msgid "MIB reads"
-msgstr "MIB 成功读取次数"
-
-msgid "LAN addresses"
-msgstr "已归属 LAN 地址数"
 
 msgid "Rule file unavailable or invalid"
 msgstr "规则读取失败或格式无效"
 
 msgid "PPE verification failed, using CPU"
 msgstr "PPE 汇总校验失败，已切换至 CPU"
-
-msgid "TDMA queues with index changes"
-msgstr "TDMA 指针有变化的队列"
-
-msgid "Active conntrack slots"
-msgstr "连接跟踪活跃槽位"
-
-msgid "Bridged PPE bytes (cumulative)"
-msgstr "PPE 累计桥接流量"
-
-msgid "Active bridge slots"
-msgstr "桥接活跃槽位"
-
-msgid "Automatic identification"
-msgstr "自动识别"
-
-msgid "AdGuard Home only"
-msgstr "仅 AdGuard Home"
-
-msgid "Independent accounting"
-msgstr "独立统计"
-
-msgid "Saving…"
-msgstr "正在保存…"
-
-msgid "Waiting for next sample"
-msgstr "等待下一次采样"
-
-msgid "Could not save mode"
-msgstr "模式保存失败"
-
-msgid "Mode not confirmed"
-msgstr "模式尚未确认"
-
-msgid "Visible packets"
-msgstr "可见报文"
-
-msgid "AdGuard log unavailable"
-msgstr "AdGuard 日志不可用"
-
-msgid "Multiple sources"
-msgstr "多来源识别"
-
-msgid "Counters only"
-msgstr "仅计量"
 
 msgid "Name hints"
 msgstr "名称线索"
@@ -1018,36 +847,3 @@ msgstr "同客户端或连接"
 
 msgid "Legacy matches"
 msgstr "历史匹配"
-
-msgid "Identification unavailable"
-msgstr "识别暂不可用"
-
-msgid "Clients · applications and websites"
-msgstr "客户端 · 应用与网站"
-
-msgid "Waiting for data"
-msgstr "等待采样"
-
-msgid "No current conntrack sample"
-msgstr "当前连接跟踪采样不可用"
-
-msgid "Partial conntrack sample"
-msgstr "连接跟踪 · 覆盖不完整"
-
-msgid "Conntrack"
-msgstr "连接跟踪"
-
-msgid "Client"
-msgstr "客户端"
-
-msgid "Website"
-msgstr "网站"
-
-msgid "Other flows"
-msgstr "其余连接"
-
-msgid "Unconfirmed"
-msgstr "身份未确认"
-
-msgid "No measured client flows"
-msgstr "本次没有可计量的客户端连接"

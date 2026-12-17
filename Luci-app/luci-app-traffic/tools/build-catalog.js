@@ -842,7 +842,7 @@ function iconSlug(name) {
 const BRAND_ALIAS = {
 	/* Every target below was checked against the sets this generator actually
 	 * queries - dashboard-icons, simple-icons, selfhst/icons and the iconify
-	 * collections - with tools/_probe-slugs.js, so each one exists and can be
+	 * collections - so each one exists and can be
 	 * fetched.  A target that was checked and found absent is NOT recorded here:
 	 * a dead alias is a comment that lies, and the name keeps its letter avatar,
 	 * which is the honest answer.  simple-icons has withdrawn a number of

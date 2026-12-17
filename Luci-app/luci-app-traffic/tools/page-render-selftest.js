@@ -288,9 +288,8 @@ chk(summaryFirst.stripMeta.children.filter(n=>n.className.includes('tf-stat-vers
 view.drawStatus.call(summaryFirst,{collected_at:Math.floor(Date.now()/1000),interval:20,flows:1,dnsmap_lines:2,acct:1},items);
 chk(txt(summaryFirst.stripRefresh)==='Updates every 20 seconds ','更新提示随实际采集间隔变化');
 console.log('=== 注释行：条件性读数不进条 ===');
-chk(txt(v5.diagEl).indexOf('Waiting to resolve')>=0, `待解析在注释行（${txt(v5.diagEl).trim()}）`);
-chk(txt(v5.diagEl).indexOf('3')>=0, '待解析数量可见');
-chk(v5.diagCardEl.style.display==='', '注释行有内容时显示');
+chk(!txt(v5.diagEl).includes('Waiting to resolve'), '待解析计数不显示在页面上');
+chk(v5.diagCardEl.style.display==='none', '仅待解析时不留下空条');
 const v9=freshView();
 view.drawStatus.call(v9,{collected_at:Math.floor(Date.now()/1000),interval:10,flows:1,
   dnsmap_lines:1,pending:0,acct:1,version:'0.1.23-r1'},items);
@@ -348,7 +347,7 @@ chk(flat(live.rateDown)==='—' && flat(live.packetsDown)==='—','过期样本�
 view.renderRealtime.call(live,null);
 chk(flat(live.rateUp)==='—' && flat(live.packetsUp)==='—','失败不回退到统计周期均值');
 
-console.log('=== 页面结构：识别模式与时间范围、列宽在 colgroup ===');
+console.log('=== 页面结构：时间范围、列宽在 colgroup ===');
 const page=view.render.call(Object.assign(Object.create(view),freshView()),{});
 const colClasses=[]; walk(page,n=>{ if(n.tag==='col') colClasses.push((n.attrs||{}).class); });
 chk(colClasses.length===6, `表格有 6 个 <col>（${colClasses.length}）`);
@@ -358,12 +357,13 @@ chk(colClasses[0]==='tf-col-app', `首个 <col> 是名称列（${colClasses[0]}�
 const selects=[]; walk(page,n=>{ if(n.tag==='select') selects.push(n); });
 chk(selects.length===0, `页面不再有原生 <select>（${selects.length} 个）`);
 const ddBtn=[]; walk(page,n=>{ if(n.tag==='button'&&/tf-dd-btn/.test((n.attrs||{}).class||'')) ddBtn.push(n); });
-chk(ddBtn.length===2, `模式和范围控件是自绘按钮（${ddBtn.length} 个）`);
+chk(ddBtn.length===1, `范围控件是自绘按钮（${ddBtn.length} 个）`);
 chk(/listbox/.test(String((ddBtn[0]&&ddBtn[0].attrs||{}).role||'')+String((ddBtn[0]&&ddBtn[0].attrs||{})['aria-haspopup']||'')),
     '自绘下拉带 listbox 语义');
 const ddItems=[]; walk(page,n=>{ if(/tf-dd-item/.test((n.attrs||{}).class||'')) ddItems.push(n); });
-chk(ddItems.length===8 && ddItems.slice(5).map(flat).join('|')===
-    'Automatic identification|AdGuard Home only|Independent accounting', '时间范围和三种识别方式各自独立');
+chk(ddItems.length===5, '保留原来的五个时间范围');
+chk(!src.includes('getWindow') && !src.includes('tf-interval') && !src.includes('dpi_id'),
+    '主页面不创建也不轮询客户端核验卡片');
 // The hero lays its three captions out on one row and the three readings on the
 // next.  Three caption/reading pairs as their own columns read worse: with the
 // bottoms aligned the captions come out at three different heights, because a
@@ -771,14 +771,14 @@ chk(txt(vR.diagEl).indexOf('Attributed')===-1,
 chk(offloadWords(txt(vR.diagEl)).length===0,
     `范围视图也没有卸载文案（${txt(vR.diagEl).trim()||'（诊断区为空）'}）`);
 // vR 这份快照的诊断区本来就是空的，「没有告警」在空集上恒真，所以再造一份诊断区
-// 非空的：pending>0 会写出「等待解析」，而卸载文案仍然不出现。顺带确认范围视图的
+// 非空的：计数器故障会显示错误，而卸载文案仍然不出现。顺带确认范围视图的
 // 协议桶也走应用表那条路（上面 vPH 只查了表，这里查了完整的一轮绘制）
-const RSU2=sumOf({iface:IFACE,offload:1,pending:5});
+const RSU2=Object.assign(sumOf({iface:IFACE,offload:1,pending:5}),{acct:0,acct_error:'backend unavailable'});
 const vR2=mkView({summary:RSU2});
 view.renderHourly.call(vR2,{hours:[{hour:'h0',apps:[{name:'YouTube',down:36000,up:18000},
   {name:'QUIC',down:1000,up:500}],clients:[{ip:'192.168.2.5',bytes:50000}],router:0}]});
 view.drawStatus.call(vR2, RSU2, vR2.lastItems||[]);
-chk(txt(vR2.diagEl).indexOf('Waiting to resolve')>=0,
+chk(txt(vR2.diagEl).indexOf('backend unavailable')>=0,
     `范围视图诊断区确实非空，下面的「没有告警」才不是空集（${txt(vR2.diagEl).trim()}）`);
 chk(offloadWords(txt(vR2.diagEl)).length===0,
     `范围视图诊断区非空时同样没有卸载文案（${txt(vR2.diagEl).trim()}）`);

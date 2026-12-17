@@ -12,7 +12,8 @@ each card’s state until the page is reloaded.
 ## Accounting and identification
 
 WAN interface counters, connection deltas and optional host counters run in all
-modes. Select the identification mode next to Throughput. A saved change takes
+modes. Use the existing Traffic RPC to set the identification mode, e.g.
+`ubus call luci.traffic setIdentification '{"mode":"auto"}'`. A saved change takes
 effect on the next collector round and preserves byte baselines and history.
 
 | Identification | Query logs | Visible packets |
@@ -24,8 +25,8 @@ effect on the next collector round and preserves byte baselines and history.
 Traffic never changes the resolver, turns on query logging or restarts PassWall.
 DNS log offsets, passive sessions and connection associations have a separate
 scope per mode. Switching clears active hints. Previous measurements keep their
-original attribution. The status beside the mode shows available sources and
-falls back to counters when observations fail.
+original attribution. The getSummary response includes the active mode and
+available sources. Counters remain available when observations fail.
 
 ## How it works
 
@@ -138,10 +139,11 @@ and IPv6 addresses only when the MAC agrees. The underlying history retains
 address totals. A detected IP owner change invalidates associations for that
 address and suppresses the ambiguous name for the session.
 
-If a recent complete utilization sample and the loaded CX0 mirror interface
-are available, the collector checks one batch of up to eight TCP/UDP tuples
+For each eligible batch the collector checks MCU readiness and reads all five
+cores with mtk-npu-usage, even when LuCI is closed. With the CX0 mirror
+interface available, the collector checks up to eight TCP/UDP tuples
 against common protocol rules. Every result is verified on the CPU. At 95%
-mean utilization or CX0 load, or on stale telemetry, the CPU handles the
+mean utilization or CX0 load, or on incomplete or failed readings, the CPU handles the
 classification. A mismatched batch disables new attempts until reboot.
 No NPU firmware or forwarding mode is loaded or changed by Traffic.
 
@@ -628,23 +630,13 @@ Not installed, but shipped in the repository for regeneration and verification:
 | `tools/collector-selftest.sh` | offline regression: every attribution path, the box's own addresses, the state schema |
 | `tools/page-render-selftest.js` | offline rendering check (SVG namespace, chart, status strip) |
 
-### Wi-Fi 镜像观察
+### 旁路采样
 
-DPDK 旁路采样卡片默认折叠无线统计。展开后可分别查看内核入口、已有 PPE 采样副本和 TDMA 的 WDMA 来源与目的帧数。有效空窗口显示 0，缺测或过期显示 —。这些观察值可能重叠，不计入 WAN、应用或站点流量。刷新保留展开状态。
-
-r23 在折叠栏显示观察状态。展开后每项显示其窗口状态，悬浮或点击信息按钮可查看限制原因。TDMA 的有效队列数仅代表本轮有可靠观测的队列，不能用于估算流量覆盖率。旧版数据缺少方向时不会将其补零。可在源码目录使用 Node.js 运行 `node tools/mirror-selftest.cjs`，存在同级 DPDK 源码时会调用 Python 3 加载其 RPC 解析器核对两页。
-
-### PPE 增量（全机）
-
-r24 与 DPDK r32、支持 flow_deltas 的 HNAT 配合使用。展开旁路采样中的 PPE 增量可查看
-本窗口成功读取的 TCP、UDP、规则和 LAN 地址前五，以及未分类、无法归属、溢出和回退情况。
-每个地址独立排名，IPv4 和 IPv6 地址不会自动合并为同一设备。CX0 与 CPU 分开显示处理记录数，
-只有各类字节合计和记录数对账通过才显示数据。缺测显示横线，成功读取的零值保留。
-这些数据可能与接口、连接跟踪及采样重叠，不写入历史账本，也不用于推算硬件镜像覆盖率。
+PPE 增量与 Wi-Fi 路径观察由 DPDK 后台保留。Traffic 只显示基本采样统计，样本不重复计入 WAN 和历史账本。
 
 ## Client application and website interval (r32)
 
-Open the collapsed client interval on the Traffic page or call
+Read the interval through
 `ubus call luci.traffic getWindow` with Traffic read access. The router
 keeps one private RAM snapshot. Treat `id` as an opaque deduplication
 key. `start`, `end` and `expires` are Unix seconds. `up` and `down` are
@@ -666,3 +658,23 @@ unavailable.
 The snapshot stays on this device. The BE14 AP inform channel continues
 to carry wireless statistics. Import of external application or website
 usage into UniFi Network requires a supported controller ingestion API.
+
+### UniFi catalogue and client paths
+
+The local window can join an exported UniFi DPI application catalogue. Pipe the
+complete JSON array of ordered GET /v1/dpi/applications pages (offset, count,
+totalCount, data) to `python3 -B /usr/share/traffic/unifi.py`. Each data row
+needs an integer id and a name. The importer atomically replaces
+`/etc/traffic/unifi-applications.json` only after a complete import. Refresh it
+when changing controllers. Direct unique names take priority over a small
+list of explicit aliases. The local getWindow response records dpi_match as name or alias.
+The overview neither polls this endpoint nor displays diagnostic identifiers.
+Missing, unknown or ambiguous names leave both dpi_id and dpi_match unset.
+The catalogue does not establish traffic recognition or category membership.
+No controller credentials or uploads are needed by Traffic.
+
+The window's wifi field is true for verified local stations, false for a
+unique physical bridge path and null for conflicting or missing evidence.
+A wired path may lead to another AP. Recent MLD affiliations from be14-ucg
+are scoped to the same bridge and a currently associated link. Neither link
+counters nor AP uplink bytes are added to the conntrack window.

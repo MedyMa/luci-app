@@ -4,7 +4,7 @@
 # The collector already writes everything the UI needs into
 # /tmp/traffic/summary.json, so this backend stays thin: it re-emits that
 # snapshot (which also validates it, because jshn has to parse it), aggregates
-# the hourly history on demand, and exposes the effective settings.
+# the hourly history on demand, and handles identification settings.
 
 . /usr/share/libubox/jshn.sh
 
@@ -259,24 +259,6 @@ set_identification() {
     fi
 }
 
-get_config() {
-	json_init
-	json_add_boolean enabled "$(uci -q get traffic.settings.enabled)"
-	json_add_string interval "$(uci -q get traffic.settings.interval)"
-	json_add_string datadir "$(datadir)"
-	json_add_string identification "$(uci -q get traffic.settings.identification || echo auto)"
-	json_add_string querylog "$(uci -q get traffic.settings.querylog)"
-	json_add_string lan4 "$(uci -q get traffic.settings.lan4)"
-	json_add_string lan6 "$(uci -q get traffic.settings.lan6)"
-	json_add_string appmap "$(uci -q get traffic.settings.appmap)"
-	json_add_string retention_days "$(uci -q get traffic.settings.retention_days)"
-	json_add_string top_apps "$(uci -q get traffic.settings.top_apps)"
-	json_add_string top_clients "$(uci -q get traffic.settings.top_clients)"
-	json_add_string resolve_interval "$(uci -q get traffic.settings.resolve_interval)"
-	json_add_string dnsmap_max "$(uci -q get traffic.settings.dnsmap_max)"
-	json_dump
-}
-
 # Throughput history, in the three tiers the collector maintains:
 #   1h  - one point per sampling interval (10 s by default), sharp
 #   12h - one point per minute, half of the day tier
@@ -386,39 +368,6 @@ get_hourly_chunk() {
 	[ "$done" != true ] || rm -f "$HOURLY_FILE"
 }
 
-reset_stats() {
-	rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
-	local what="$1"
-	rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" "$STATE_DIR/stat.tsv" \
-	      "$STATE_DIR/ac.tsv" "$STATE_DIR/conflicts.json" "$STATE_DIR/pins.tsv" "$STATE_DIR/arch/ac.tsv"
-	: > "$STATE_DIR/totals.tsv"
-	: > "$STATE_DIR/clients.tsv"
-	printf '0\n' > "$STATE_DIR/router.tsv"
-	: > "$STATE_DIR/ac.tsv"
-	# The per-host counters live in the kernel.  Dropping the accumulated copy
-	# and the rule set (so the next round rebuilds it) is what makes a reset
-	# actually start from zero; keeping the absolute baseline would instead
-	# count every counter again from where it stands.
-	rm -f "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" "$STATE_DIR/acct.dev"
-	# The interface counters are what the published total is, so a reset has to
-	# start them over as well.  The baseline is dropped rather than zeroed: the
-	# next round then takes a fresh baseline instead of measuring a delta against
-	# a reading from before the reset.
-	rm -f "$STATE_DIR/wan.abs" "$STATE_DIR/wan.delta"
-	printf '0\n0\n' > "$STATE_DIR/wan.tsv"
-	printf '0\t0\t0\t0\n' > "$STATE_DIR/stat.tsv"
-	# the sharp tier belongs to the session, the coarse one to the history
-	: > "$STATE_DIR/series10.tsv"
-	printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv"
-	if [ "$what" = "history" ]; then
-		rm -f "$(datadir)/hourly.tsv"
-		: > "$(datadir)/series60.tsv"
-	fi
-	json_init
-	json_add_boolean result 1
-	json_dump
-}
-
 # The page's realtime meter.  The collector rewrites live.json every second, but
 # only while someone is watching - and rpcd is what tells it that someone is:
 # the timestamp written here is read by live.sh, which exits after two stat()
@@ -508,7 +457,6 @@ case "$1" in
 		json_add_string "cursor" "string"
 		json_add_string "offset" "integer"
 		json_close_object
-		json_add_object "getConfig"; json_close_object
 		json_add_object "getSeries"
 		json_add_string "range" "string"
 		json_close_object
@@ -516,16 +464,12 @@ case "$1" in
 		json_add_object "setIdentification"
 		json_add_string "mode" "string"
 		json_close_object
-		json_add_object "resetStats"
-		json_add_string "what" "string"
-		json_close_object
 		json_dump
 		;;
 	call)
 		read -r input
 		json_load "$input" 2>/dev/null
 		json_get_var arg_hours hours
-		json_get_var arg_what what
 		json_get_var arg_mode mode
 		json_get_var arg_range range
 		json_get_var arg_cursor cursor
@@ -543,11 +487,9 @@ case "$1" in
 			getNpuStatus) get_npu_status ;;
 			getHourly)  get_hourly_safe "$arg_hours" ;;
 			getHourlyChunk) get_hourly_chunk "$arg_hours" "$arg_cursor" "$arg_offset" ;;
-			getConfig)  get_config ;;
 			getSeries)  get_series "$arg_range" ;;
 			resolveNow) resolve_now ;;
 			setIdentification) set_identification "$arg_mode" ;;
-			resetStats) reset_stats "$arg_what" ;;
 			*) json_init; json_add_string "error" "unknown method" ; json_dump ;;
 		esac
 		;;
