@@ -976,3 +976,27 @@ msgstr "PPE 累计桥接流量"
 
 msgid "Active bridge slots"
 msgstr "桥接活跃槽位"
+
+msgid "Unicast copies"
+msgstr "单播副本"
+
+msgid "Copied bytes"
+msgstr "副本流量"
+
+msgid "Analysis skipped"
+msgstr "跳过分析帧数"
+
+msgid "Observed destination MACs"
+msgstr "可见无线目的 MAC 数"
+
+msgid "Largest observed destinations"
+msgstr "已记录目的流量前三"
+
+msgid "TOPS unicast (excluded from totals)"
+msgstr "TOPS 单播观测（不计入总量）"
+
+msgid "TOPS forwarding fault"
+msgstr "TOPS 转发故障"
+
+msgid "Check loaded rules"
+msgstr "请核对已加载规则"

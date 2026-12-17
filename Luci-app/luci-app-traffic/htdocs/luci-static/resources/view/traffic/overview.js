@@ -1300,6 +1300,8 @@ return view.extend({
 		this.topsReturnsEl = el('span', {}, [ '—' ]);
 		if (this.mirrorFields) this.mirrorFields.closeHint();
 		this.mirrorCard = hardwareCard();
+		this.unicastCard = hardwareCard();
+		this.unicastFields = null;
 		/* One day by default: it is the window that answers "what has been
 		 * happening", where the hour view is mostly the last few minutes. */
 		/* the chart tier is derived from the range, never chosen separately */
@@ -1354,6 +1356,7 @@ return view.extend({
 
 			statCard,
 			this.topsCardEl,
+			this.unicastCard,
 			this.mirrorCard,
 
 			/* The composition sits above the table rather than beside it: the two
@@ -1478,6 +1481,7 @@ return view.extend({
 		}, this);
 		return callDpdkSnapshot().then(L.bind(function(r) {
 			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
+			if (this.unicastCard && r && r.ok === true) this.renderUnicast(r.unicast, performance.now() - started);
 			if (r && r.ok === true && r.monitoring === false) return stop();
 			var s = r && r.stats;
 			var age = r && r.age_ms + performance.now() - started;
@@ -1681,6 +1685,71 @@ return view.extend({
 			this.mirrorExpiry = setTimeout(stale, 8000 - age);
 			this.mirrorRemoval = setTimeout(stop, 30000 - age);
 		}, this)).catch(function() { /* Existing freshness timers stay armed. */ });
+	},
+
+	/* Cumulative observations on an exclusive TOPS image. This card has no
+	 * connection to the ledger, the WAN curves or the sample window. */
+	renderUnicast: function(u, age) {
+		var card = this.unicastCard;
+		if (!card) return;
+		function stop() { card.style.display = 'none'; }
+		if (!u) {
+			clearTimeout(this.unicastExpiry);
+			clearTimeout(this.unicastRemoval);
+			return stop();
+		}
+		var f = this.unicastFields;
+		if (!f) {
+			f = this.unicastFields = { badge: el('span', { 'class': 'tf-mirror-status' }), values: [] };
+			var labels = [_('Unicast copies'), _('Copied bytes'), 'TCP', 'UDP', _('Tuple cache hits'),
+				_('Analysis skipped'), _('Observed destination MACs'), _('Attributed traffic'),
+				_('Largest observed destinations'), _('Rule bytes')];
+			dom.content(card, [
+				el('summary', { 'class': 'tf-tops-head' }, [
+					el('span', { 'class': 'tf-tops-title' }, [ _('TOPS unicast (excluded from totals)') ]), f.badge
+				]),
+				el('div', { 'class': 'tf-tops-metrics' }, labels.map(function(label, i) {
+					var value = el('b', { 'class': 'tf-tops-value' });
+					f.values.push(value);
+					return el('div', { 'class': 'tf-tops-metric' + (i >= 8 ? ' tf-wide' : '') }, [
+						el('span', { 'class': 'tf-tops-label' }, [ label ]), value
+					]);
+				}))
+			]);
+		}
+		function valid(n) { return Number.isSafeInteger(n) && n >= 0; }
+		function expire() {
+			setText(f.badge, _('Snapshot out of date'));
+			f.values.forEach(function(v) { setText(v, '—'); });
+		}
+		if (u.state === 'unavailable') return;
+		if (u.state === 'failed') {
+			clearTimeout(this.unicastExpiry);
+			clearTimeout(this.unicastRemoval);
+			expire();
+			setText(f.badge, _('TOPS forwarding fault'));
+			card.style.display = '';
+			return;
+		}
+		if (age >= 8000 || u.state !== 'active' || !['copies', 'bytes', 'tcp', 'udp', 'hits',
+			'limited', 'destinations', 'attributed', 'pending'].every(function(k) { return valid(u[k]); }) ||
+			u.attributed > u.bytes || u.destinations > 12 || u.pending > 128 ||
+			!Array.isArray(u.leaders) || u.leaders.length !== Math.min(3, u.destinations) ||
+			!u.leaders.every(valid) || u.leaders.reduce(function(a,b) { return a+b; }, 0) > u.attributed)
+			return;
+		var rules = u.rules_current === true && Array.isArray(u.rule_bytes) &&
+			u.rule_bytes.length === 8 && u.rule_bytes.every(valid) &&
+			u.rule_bytes.reduce(function(a,b) { return a+b; }, 0) <= u.bytes;
+		var values = [u.copies, fmtBytes(u.bytes), u.tcp, u.udp, u.hits, u.limited,
+			u.destinations, fmtBytes(u.attributed), u.leaders.map(function(n) { return fmtBytes(n); }).join(' / ') || '—',
+			rules ? u.rule_bytes.map(function(n,i) { return (i+1) + ' · ' + fmtBytes(n); }).join(' / ') : '—'];
+		f.values.forEach(function(v,i) { setText(v, values[i]); });
+		setText(f.badge, u.rules_current ? _('Pending') + ' ' + u.pending : _('Check loaded rules'));
+		card.style.display = '';
+		clearTimeout(this.unicastExpiry);
+		clearTimeout(this.unicastRemoval);
+		this.unicastExpiry = setTimeout(expire, 8000 - age);
+		this.unicastRemoval = setTimeout(stop, 30000 - age);
 	},
 
 	/* Optional provider, metadata only. Never contributes to totals/rates. */

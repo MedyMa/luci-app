@@ -1248,15 +1248,116 @@ def snapshot():
     mode, pid = service()
     record = current_sample(pid) if mode == 'monitor' else None
     if record:
-        return dict(ppe=ppe_snapshot(), **{k: record[k] for k in ('name', 'source', 'stats', 'age_ms')})
-    return {'monitoring': mode == 'monitor'}
+        return dict(ppe=ppe_snapshot(), unicast=unicast_status(), **{k: record[k] for k in ('name', 'source', 'stats', 'age_ms')})
+    return {'monitoring': mode == 'monitor', 'unicast': unicast_status()}
+
+
+def unicast_report(text, receipts=False):
+    """One root-only snapshot. Expose aggregates, not station MACs or prefixes."""
+    rows = text.splitlines()
+    if rows == ['active=0 failed=1']:
+        return {'state': 'failed'}
+    if len(rows) != 10 or not text.endswith('\n'):
+        raise ValueError
+
+    def fields(line, names):
+        fields = line.split(' ')
+        if len(fields) != len(names) or any(not re.fullmatch(key + r'=[0-9]{1,20}', item)
+                                            for key, item in zip(names, fields)):
+            raise ValueError
+        vals = [int(item.split('=')[1]) for item in fields]
+        if any(x >= 1 << (64 if k in ('bytes', 'bindings') else 32) for k, x in zip(names, vals)):
+            raise ValueError
+        return dict(zip(names, vals))
+
+    head = fields(rows[0], 'active fault bindings submitted completed'.split())
+    if head['active'] != 1 or head['fault']:
+        return {'state': 'failed'}
+    mask = 0xffffffff
+    queued = (head['submitted'] - head['completed']) & mask
+    if queued > 128 or not re.fullmatch('flow_v1=[a-f0-9]{384}', rows[5]):
+        raise ValueError
+    rules, bank = ppe_rules()
+    same = rules is not None and bank.hex() == rows[5][8:]
+    totals = dict.fromkeys(('copies', 'bytes', 'tcp', 'udp', 'unknown', 'hits', 'limited'), 0)
+    rings, clients, matches, sizes = [], {}, [0] * 9, [0] * 9
+    evidence = dict(up=0, down=0, peer=0, duplicates=0, corrupt=0)
+    seen = received = 0
+    for i in range(4):
+        r = fields(rows[i + 1], 'ring rx group wired copies bytes from to peer ipv4 ipv6 other tagged fault'.split())
+        if r['ring'] != i or r['fault'] or any((sum(r[k] for k in keys) - r['copies']) & mask
+                                                for keys in (('from', 'to', 'peer'), ('ipv4', 'ipv6', 'other'))):
+            raise ValueError
+        line = rows[6 + i]
+        if ((r['rx'] - r['group'] - r['wired'] - r['copies']) & mask or
+                not re.fullmatch('report%d=[a-f0-9]{432}' % i, line)):
+            raise ValueError
+        v = [int(line[j:j + 8], 16) for j in range(8, len(line), 8)]
+        if evidence.setdefault('token', v[48]) != v[48]:
+            raise ValueError
+        for key, bitmap in zip(('up', 'down', 'peer'), v[49:52]):
+            evidence['duplicates'] += bin(bitmap & seen).count('1')
+            evidence[key] |= bitmap
+            seen |= bitmap
+        evidence['duplicates'] += v[52]
+        evidence['corrupt'] += v[53]
+        received += r['rx']
+        tcp, udp, unknown, hits, limited, busy, elapsed, peak, depth = v[:9]
+        if ((tcp + udp + unknown + limited - r['copies']) & mask or
+                (sum(v[9:18]) - tcp - udp) & mask or busy > elapsed or depth > 32):
+            raise ValueError
+        def pair(j):
+            return v[j] | (v[j + 1] << 32)
+        rule_bytes = [pair(18 + 2 * j) for j in range(9)]
+        used = 0
+        for j in range(36, 48, 4):
+            addr = v[j] << 16 | v[j + 1]
+            value = pair(j + 2)
+            if v[j + 1] > 65535 or bool(addr) != bool(value) or (addr >> 40) & 1:
+                raise ValueError
+            if value:
+                clients[addr] = clients.get(addr, 0) + value
+                used += value
+        if max(sum(rule_bytes), used) > r['bytes']:
+            raise ValueError
+        for j in range(9):
+            matches[j] += v[9 + j]
+            sizes[j] += rule_bytes[j]
+        r.update(tcp=tcp, udp=udp, unknown=unknown, hits=hits, limited=limited)
+        for k in totals:
+            totals[k] += r[k]
+        rings.append(dict(copies=r['copies'], bytes=r['bytes'], depth=depth, peak_cycles=peak,
+                          busy_milli=max(1, busy * 100000 // elapsed) if busy else (0 if elapsed else None)))
+    if receipts:
+        # A live snapshot can straddle submissions. Require quiet endpoints
+        # and a fresh token for each run. Never infer end-to-end delivery here.
+        return dict(evidence, received=received & mask, submitted=head['submitted'],
+                    completed=head['completed'], copies=totals['copies'], limited=totals['limited'])
+    return dict(state='active', bindings=head['bindings'], pending=queued, rings=rings,
+                rules_current=same, matches=matches[1:] if same and rules else None,
+                rule_bytes=sizes[1:] if same and rules else None, unmatched=sizes[0],
+                destinations=len(clients), attributed=sum(clients.values()),
+                leaders=sorted(clients.values(), reverse=True)[:3], **totals)
+
+
+def unicast_status(receipts=False):
+    paths = glob.glob('/sys/bus/platform/drivers/mt7988-unicast/*/stats')
+    if not paths:
+        return None
+    if len(paths) == 1:
+        try:
+            with open(paths[0], encoding='ascii') as f:
+                return unicast_report(f.read(4097), receipts)
+        except (OSError, ValueError):
+            pass
+    return {'state': 'unavailable'}
 
 
 def conflicts():
     groups = {'HNAT': ('mtkhnat', 'mtk_hnat'),
               'WHNAT / WARP': ('warp', 'whnat', 'mtk_warp', 'mt_wifi', 'mt_wifi7',
                               'mtk_hwifi', 'mtk_wed', 'en_npu'),
-              'NPU': ('npu', 'mtk_npu')}
+              'NPU': ('npu', 'mtk_npu', 'mtk_wdma_copy')}
     if not os.access('/sys/module', os.R_OK | os.X_OK):
         return ['sysfs']
     present = set(os.listdir('/sys/module'))
@@ -1363,7 +1464,7 @@ def status():
         mode = 'conflict'
     hw = ppe_snapshot() if record else None
     return dict(mode=mode, saved_source=saved_source(), monitor=record, ppe=hw,
-                probe=probe_status(record, hw), pair_active=active,
+                probe=probe_status(record, hw), pair_active=active, unicast=unicast_status(),
                 passwall=passwall_status(), eip=eip_status(),
                 dma_reserved=reserved, dma_registered=dma,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
@@ -1473,7 +1574,17 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['verify-tdma']:
+    if sys.argv[1:] == ['unicast-receipt']:
+        report = unicast_status(True)
+        if not report or not report.get('token'):
+            sys.exit('No active unicast observation')
+        print(json.dumps(report))
+    elif sys.argv[1:] == ['unicast-rules']:
+        rules, bank = ppe_rules()
+        if rules is None:
+            sys.exit('Cannot read or parse /etc/dpdk-flow.rules')
+        print(bank.hex())
+    elif sys.argv[1:] == ['verify-tdma']:
         try:
             print(json.dumps(train_request()), flush=True)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
