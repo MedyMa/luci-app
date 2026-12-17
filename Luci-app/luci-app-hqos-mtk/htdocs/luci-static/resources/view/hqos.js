@@ -176,6 +176,9 @@ return view.extend({
 		s.anonymous = true;
 		o = s.option(form.Flag, 'enabled', _('启用限速'));
 		o.default = '0'; o.rmempty = false;
+		o = s.option(form.Flag, 'fq_codel', _('软件队列主动管理（FQ-CoDel）'));
+		o.default = '0'; o.rmempty = false;
+		o.description = _('只管理软件限速规则下的排队延迟，不改变硬件队列和分流标记。');
 		o = s.option(form.ListValue, 'lan', _('LAN 网络'));
 		o.rmempty = false;
 		interfaces.forEach(function(item) { if (item.interface !== 'loopback') o.value(item.interface, item.interface + (item.l3_device ? ' · ' + item.l3_device : '')); });

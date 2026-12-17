@@ -172,6 +172,26 @@ local function hardware_verify(state)
 	end
 	return true
 end
+-- Check the actual leaves. HTB may exist while a leaf was removed.
+local function verify_leaves(plan, dev)
+	local found = {}
+	for _, target in ipairs({ dev, IFB }) do
+		local dump = capture({ "/sbin/tc", "qdisc", "show", "dev", target }, 32768)
+		if not dump then return false end
+		found[target] = {}
+		for parent in dump:gmatch("qdisc fq_codel [^\n]- parent ([%x:]+)%s") do
+			found[target][parent] = true
+		end
+	end
+	for index, rule in ipairs(plan.rules) do
+		if rule.path == "software" then
+			local parent = HANDLE .. string.format("%x", index + 1)
+			if (rule.upload > 0 and not found[IFB][parent]) or
+			   (rule.download > 0 and not found[dev][parent]) then return false end
+		end
+	end
+	return true
+end
 local function verify(state)
 	local ok, message = hardware_verify(state)
 	if not ok then return nil, message end
@@ -179,6 +199,9 @@ local function verify(state)
 	if state.plan.software then
 		local owned = decode(STATE .. "/tc.json")
 		if not owned or not fs.stat("/sys/class/net/" .. IFB) then return nil, "软件整形接口不可用" end
+		if state.plan.fq_codel and not verify_leaves(state.plan, owned.dev) then
+			return nil, "软件限速规则的 FQ-CoDel 队列未就绪"
+		end
 	end
 	if not run({ "/usr/sbin/nft", "list", "table", "inet", "mtk_hqos" }) then return nil, "限速标记规则不可用" end
 	return true
@@ -230,6 +253,14 @@ local function tc_apply(plan)
 				local target = direction == "up" and IFB or dev
 				local class = string.format("%x", index + 1)
 				must({ "/sbin/tc", "class", "add", "dev", target, "parent", HANDLE, "classid", HANDLE .. class, "htb", "rate", limit .. "kbit", "ceil", limit .. "kbit" })
+				if plan.fq_codel then
+					-- Scale the target with serialization delay, bounded
+					-- for the CoDel clock. Only modify our own HTB classes.
+					local delay = math.min(500, math.max(5, math.ceil(12000 / limit)))
+					must({ "/sbin/tc", "qdisc", "replace", "dev", target, "parent", HANDLE .. class,
+						"fq_codel", "limit", "1024", "flows", "128", "memory_limit", "1mb",
+						"target", delay .. "ms", "interval", math.max(100, delay * 2) .. "ms", "ecn" })
+				end
 				local addresses = rule.addresses
 				if rule.mac and direction == "up" then addresses = { { family = "ip", mac = rule.mac }, { family = "ip6", mac = rule.mac } } end
 				if rule.kind == "port" and #addresses == 0 then addresses = { { family = "ip" }, { family = "ip6" } } end
@@ -323,6 +354,10 @@ function M.apply(refresh)
 	local fingerprint = core.nft(plan) .. "\n" .. plan.lan[1]
 	for _, rule in ipairs(plan.rules) do fingerprint = fingerprint .. "\n" .. rule.id .. ":" .. rule.path .. ":" .. rule.download .. ":" .. rule.upload end
 	fingerprint = fingerprint .. ":" .. plan.total_up .. ":" .. plan.total_down .. ":" .. tostring(plan.control)
+	if plan.software and core.enabled(config.global.fq_codel) then
+		plan.fq_codel = true
+		fingerprint = fingerprint .. ":fq_codel"
+	end
 	if previous and previous.fingerprint == fingerprint and verify(previous) then
 		local changed = false
 		for index, rule in ipairs(plan.rules) do
