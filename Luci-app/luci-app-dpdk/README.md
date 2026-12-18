@@ -323,3 +323,20 @@ unknown 或 refused 时不要按零流量处理。以上结果无法证明所有
 unchecked_moved 表示指针变化却未获检查的队列数，此时证据受限。
 rx-seen 和 wdma-seen 仅说明接收端看到了样本。要确认硬件复制，还需
 相同编号的发送、接收及原出口送达记录。状态不会暴露给网页 RPC。
+
+### 同一窗口的 PPE 与 TDMA 回执
+
+r47 起，管理员可在单次操作结束后 60 秒内用
+`/usr/libexec/rpcd/luci.dpdk probe-result` 查看当前旁路进程最近一次结果。
+只读，下一次操作会覆盖。window 中的 host_wdma 和 ppe_sampled 是同轮主机观察，
+各自的观察起止时刻可略有差异。只有 TDMA 接收检查能证明队列活动。
+attempts 为 0 时没有接收检查，序号位图为空不能据此判定丢包或复制率。
+
+配套 HNAT 的 selection 只计入探针允许选择期间经过记账发布路径的绑定方向。
+published 为发布次数，eligible 为合格次数，wireless 为其中任一端涉及 WDMA 的次数。
+miss 细分为 no-publication（没有发布）、ineligible（未通过筛选）和
+hash-miss（通过筛选但未被 1/16 哈希选中）。旧内核没有此字段。
+这些计数不能作为连接数或包数。探针仍仅对一个合格绑定设置 PS，不选定 TDMA 出口。
+
+配套 RX r44 的 observe-unicast 对已到达 TDMA 且二层头完整的短单播帧也执行分块核验，
+例如无线侧未补齐到 60 字节的 IPv4 TCP ACK。只处理当前描述符已有的字节。

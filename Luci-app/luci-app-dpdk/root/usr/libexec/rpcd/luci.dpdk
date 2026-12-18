@@ -829,6 +829,9 @@ def probe_status(record, hw):
     if job and 'token' in job:
         job.pop('token')
         job['train'] = True
+    if job:
+        job.pop('selection', None)
+        job.pop('window', None)
     return dict(gate=gate, last=job)
 
 
@@ -893,7 +896,7 @@ def unicast_result(job, rx, hardware):
         if (not 0 < gen < 0xffffffff or gen != t.get('generation') or
                 not n <= t['wdma'] <= t['frames'] <= t['attempts'] <= 2048 or
                 up > t['from_wdma'] - t['both'] or down > t['to_wdma'] - t['both'] or
-                peer > t['both'] or not 60*n <= size <= 1600*n or
+                peer > t['both'] or not 16*n <= size <= 1600*n or
                 not 16*(t['wdma']-n) <= t['wifi_bytes']-size <= 1600*(t['wdma']-n) or
                 tcp + udp > min(n, t['wifi_ipv4'] + t['wifi_ipv6']) or
                 partial != t['partial'] or rejected != t['rejected']):
@@ -1015,6 +1018,28 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
         job['state'] = 'refused'
 
 
+def probe_result(ledger):
+    # The extended result is sampled atomically. Only ENOTTY means an
+    # older kernel. Never re-arm or retry a failed observation.
+    import errno
+    import struct
+    try:
+        raw = fcntl.ioctl(ledger, 0x801c5279, bytes(28))
+    except OSError as exc:
+        if exc.errno != errno.ENOTTY:
+            raise
+        return (*struct.unpack('=4I', fcntl.ioctl(ledger, 0x80105279, bytes(16))), None)
+    gen, code, ppe, copies, published, eligible, wireless = struct.unpack('=7I', raw)
+    if not wireless <= eligible <= published or (code >= 3 and not eligible):
+        raise ValueError
+    reason = None
+    if code == 2:
+        reason = ('no-publication' if not published else
+                  'ineligible' if not eligible else 'hash-miss')
+    return gen, code, ppe, copies, dict(published=published, eligible=eligible,
+                                        wireless=wireless, miss=reason)
+
+
 def finish_probe(job, ledger, hardware, rx=None):
     import struct
     if job['state'] == 'armed' and 'token' in job:
@@ -1025,8 +1050,7 @@ def finish_probe(job, ledger, hardware, rx=None):
     elif job['state'] == 'armed':
         job['state'] = 'unknown'
         try:
-            gen, code, ppe, copies = struct.unpack('=IIII', fcntl.ioctl(
-                ledger, 0x80105279, bytes(16)))
+            gen, code, ppe, copies, selection = probe_result(ledger)
             t = hardware.get('tdma_rx')
             if (t and 0 < gen < 0xffffffff and t.get('generation') == gen and
                     ppe <= 2 and (code != 2 or not (ppe or copies)) and
@@ -1037,10 +1061,22 @@ def finish_probe(job, ledger, hardware, rx=None):
                 if t.get('attempts') and (t['frames'] or not (
                         t.get('rejected') or t.get('partial') or t.get('unchecked_moved') or t.get('limit_rings'))):
                     job.update(tdma=t['frames'], wdma=t['wdma'])
+                if selection is not None:
+                    job['selection'] = selection
                 if code != 2:
                     job.update(ppe=ppe, copies=copies)
         except (OSError, ValueError, struct.error):
             pass
+    # Keep contemporaneous host evidence with the sealed RX generation.
+    # Do not infer native replication or original delivery from these counts.
+    t = hardware.get('tdma_rx')
+    if t and job.get('generation') and job['generation'] == t.get('generation'):
+        path = hardware.get('path_l2') or {}
+        ppe = hardware.get('ppe_copies') or {}
+        job['window'] = dict(host_wdma=path.get('wdma'), ppe_sampled=ppe.get('sampled'),
+                             attempts=t.get('attempts'), moved_rings=t.get('moved_rings'),
+                             unchecked_moved=t.get('unchecked_moved'), partial=t.get('partial'),
+                             rejected=t.get('rejected'), limit_rings=t.get('limit_rings'))
     try:
         with open(LOCK, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1777,6 +1813,17 @@ if __name__ == '__main__':
             print(json.dumps(tdma_status()))
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             sys.exit('TDMA status unavailable')
+    elif sys.argv[1:] == ['probe-result']:
+        # No ubus method or ACL. Read only the current worker's short-lived result.
+        if os.geteuid() != 0:
+            sys.exit('Requires root')
+        mode, pid = service()
+        rec = current_sample(pid) if mode == 'monitor' else None
+        row = probe_read(rec['stats'].get('ps_session')) if rec else None
+        if not row:
+            sys.exit('No recent result for this monitor')
+        print(json.dumps({k: v for k, v in row.items()
+                          if k not in ('session', 'token', 'stamp', 'armed')}))
     elif sys.argv[1:] == ['ppe-clients']:
         mode, pid = service()
         record = current_sample(pid, local=True) if mode == 'monitor' else None
