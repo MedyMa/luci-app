@@ -1069,6 +1069,45 @@ assert scan(29, 36900, 1000)["coverage"] == "unavailable"
 PYTHON
 chk "29 窗口边界连续、重放不变、断档不发布" "0" "$?"
 
+# Never access a real NPU. Check the exact reply layout including 64-bit sums.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(dirname "$COLLECTOR")" python3 - <<'PYTHON'
+import errno, ipaddress, struct, time
+from unittest.mock import patch
+import identity
+
+a = ipaddress.ip_address("192.0.2.1")
+b = ipaddress.ip_address("198.51.100.1")
+batch = [(str(i), a, b, 2000+i, 443, 6, 2**32) for i in range(32)]
+def reply(fd, cmd, buf, mutate=True):
+    if cmd == 0xc2085273:
+        struct.pack_into("<II", buf, 0, 8, 0x11111111)
+        return 0
+    assert cmd == 0xc8445274 and len(buf) == 2116
+    for index in (0, 32, 35):
+        struct.pack_into("<Q", buf, 1732 + index*8, 32 * 2**32)
+    buf[2080:2112] = bytes([1])*32
+    return 0
+
+with patch.object(identity.fcntl, "ioctl", side_effect=reply) as call:
+    expected = [(str(i), "SSL/TLS") for i in range(32)]
+    assert identity.assist(0, batch, 0) == [] and not call.called
+    assert identity.assist(0, batch, time.monotonic()+5) == expected and call.call_count == 1
+    def old(fd, cmd, buf, *args):
+        if cmd == 0xc8445274:
+            raise OSError(errno.ENOTTY, "old driver")
+        return reply(fd, cmd, buf)
+    call.side_effect = old
+    assert identity.assist(0, batch, time.monotonic()+5) == expected[:8]
+    call.side_effect = lambda *args: 0
+    try:
+        identity.assist(0, batch, time.monotonic()+5)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted corrupt accounting reply")
+PYTHON
+chk "30 CX0 批量校验、过期、旧驱动和错误回执" "0" "$?"
+
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"

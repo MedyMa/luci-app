@@ -141,8 +141,13 @@ address and suppresses the ambiguous name for the session.
 
 For each eligible batch the collector checks MCU readiness and reads all five
 cores with mtk-npu-usage, even when LuCI is closed. With the CX0 mirror
-interface available, the collector checks up to eight TCP/UDP tuples
-against common protocol rules. Every result is verified on the CPU. At 95%
+interface available, the collector selects up to 32 eligible TCP/UDP tuples
+from the first 1,024 delta rows. One request uses the v5 cache for up to
+eight tuples or the v6 reducer for a larger batch. A driver without the
+v6 command can still process the first eight. The CPU verifies every
+match, source-address subtotal, protocol and rule sum in a v6 reply.
+Only verified protocol labels can be used as a fallback. Byte counters
+stay in the original conntrack ledger. At 95%
 mean utilization or CX0 load, or on incomplete or failed readings, the CPU handles the
 classification. A mismatched batch disables new attempts until reboot.
 No NPU firmware or forwarding mode is loaded or changed by Traffic.

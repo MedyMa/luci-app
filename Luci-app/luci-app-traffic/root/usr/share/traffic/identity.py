@@ -2,6 +2,7 @@
 """Optional per-round enrichment. Never owns a byte counter."""
 import base64
 import datetime
+import errno
 import fcntl
 import glob
 import ipaddress
@@ -344,23 +345,56 @@ def ready():
             load['schema'] == 1 and load_safe(load))
 
 
-def assist(device, batch):
-    rules = b''.join(struct.pack('!BBBBHH16x', v, 0, p, 0, port, port) for v, p, port, _ in RULES)
-    tuples = bytearray()
-    expected = 0
-    for i, (key, src, dst, sp, dp, proto) in enumerate(batch):
-        peer = ipaddress.ip_address(dst)
-        tuples.extend(struct.pack('!BBHH16s16s2x', peer.version, proto, sp, dp,
-                                  ipaddress.ip_address(src).packed, peer.packed))
-        match = next((j for j, r in enumerate(RULES, 1) if r[:3] == (peer.version, proto, dp)), 0)
-        expected |= match << (i * 4)
-    payload = bytearray(struct.pack('=II', len(batch), 0) + rules + tuples.ljust(320, b'\0'))
-    fcntl.ioctl(device, 0xc2085273, payload)
-    count, result = struct.unpack_from('=II', payload)
-    if count != len(batch) or result != expected:
-        raise ValueError('CX0 mismatch')
-    return [(row[0], RULES[hit - 1][3]) for i, row in enumerate(batch)
-            if (hit := result >> (4*i) & 15)]
+RULE_BANK = b''.join(struct.pack('!BBBBHH16x', v, 0, p, 0, port, port)
+                     for v, p, port, _ in RULES)
+RULE_IDS = {r[:3]: i for i, r in enumerate(RULES, 1)}
+
+
+def assist(device, batch, deadline):
+    # Small windows keep the v5 tuple cache. Larger windows share the v6
+    # reducer with DPDK, with one source slot per address in this batch.
+    # Check every counter and match before accepting any protocol label.
+    wide = len(batch) > 8
+    payload = bytearray(2116 if wide else 520)
+    struct.pack_into('<I', payload, 0, len(batch))
+    start = 4 if wide else 8
+    payload[start:start + 192] = RULE_BANK
+    clients, sums, hits = {}, [0] * 43, bytearray(32)
+    for i, (_, src, dst, sp, dp, proto, size) in enumerate(batch):
+        hits[i] = RULE_IDS[src.version, proto, dp]
+        offset = start + 192 + i * (48 if wide else 40)
+        struct.pack_into('!BBHH16s16s', payload, offset, src.version, proto, sp, dp,
+                         src.packed, dst.packed)
+        if wide:
+            slot = clients.setdefault(src, len(clients))
+            payload[offset + 38] = slot
+            struct.pack_into('<Q', payload, offset + 40, size)
+            sums[slot] += size
+            sums[32 + (proto == 17)] += size
+            sums[34 + hits[i]] += size
+    if time.monotonic() >= deadline:
+        return []
+    if wide:
+        try:
+            rc = fcntl.ioctl(device, 0xc8445274, payload, True)
+        except OSError as exc:
+            # Older drivers reject the command before touching the mailbox.
+            if exc.errno == errno.ENOTTY:
+                return assist(device, batch[:8], deadline)
+            raise
+        best = max(range(32), key=sums.__getitem__)
+        expected = struct.pack('<43QI32s4x', *sums, best, hits)
+        if rc or payload[1732:] != expected:
+            raise ValueError('CX0 accounting mismatch')
+        matches = payload[2080:2080+len(batch)]
+    else:
+        rc = fcntl.ioctl(device, 0xc2085273, payload)
+        count, result = struct.unpack_from('<II', payload)
+        expected = sum(hit << (4*i) for i, hit in enumerate(hits[:len(batch)]))
+        if rc or count != len(batch) or result != expected:
+            raise ValueError('CX0 mismatch')
+        matches = [(result >> (4*i)) & 15 for i in range(count)]
+    return [(row[0], RULES[hit - 1][3]) for row, hit in zip(batch, matches)]
 
 
 def cx0(directory):
@@ -372,17 +406,28 @@ def cx0(directory):
             for i, row in enumerate(flows):
                 if i >= 1024:
                     break
-                key = row.split('\t')[0]
+                key, up, down = row.rstrip('\n').split('\t')
                 family, proto, src, sp, dst, dp = key.split('|')[:6]
                 if proto not in ('tcp', 'udp') or dp not in ('443', '80', '53'):
                     continue
-                batch.append((key, src, dst, int(sp), int(dp), 6 if proto == 'tcp' else 17))
-                if len(batch) == 8:
+                src, dst = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+                proto = 6 if proto == 'tcp' else 17
+                sp, dp = int(sp), int(dp)
+                if (src.version != dst.version or family != 'ipv' + str(src.version) or
+                        (src.version, proto, dp) not in RULE_IDS or not 0 <= sp <= 65535 or
+                        not up.isdecimal() or not down.isdecimal()):
+                    continue
+                size = int(up) + int(down)
+                if not 0 < size < 1 << 48:
+                    continue
+                batch.append((key, src, dst, sp, dp, proto, size))
+                if len(batch) == 32:
                     break
+        deadline = time.monotonic() + 5
         if batch and ready():
             with open('/proc/npu/mirror', 'rb', buffering=0) as device:
                 try:
-                    return assist(device, batch)
+                    return assist(device, batch, deadline)
                 except ValueError:
                     save(directory+'/cx0.fault', int(time.time()))
     except (OSError, ValueError, struct.error):
