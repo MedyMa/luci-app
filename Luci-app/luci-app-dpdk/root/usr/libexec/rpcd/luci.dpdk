@@ -832,10 +832,16 @@ def probe_status(record, hw):
     if job:
         job.pop('selection', None)
         job.pop('window', None)
+        for key in ('request_id', 'arm_id', 'rx_witness'):
+            job.pop(key, None)
     return dict(gate=gate, last=job)
 
 
 def train_request(unicast=False):
+    # Optional framing on this local CLI stream only. Keep legacy two-line output.
+    request = None if unicast else os.environ.get('S07_REQUEST_ID')
+    if request is not None and not re.fullmatch('[0-9a-f]{32}', request):
+        raise ValueError('无效请求编号')
     # Local root diagnostic only, never an RPC. Share the existing queue
     # with the PPE probe, but do not touch PPE or request a second RX fd.
     with open(LOCK, 'a') as lock:
@@ -860,22 +866,33 @@ def train_request(unicast=False):
             raise ValueError('请重新生成测试编号')
         stamp = int(time.monotonic() * 1000)
         job = dict(session=session, stamp=stamp, state='queued', token=token)
+        if request:
+            job['request_id'] = request
         if unicast:
             job['unicast'] = True
         probe_write(job)
     announced = False
     while time.monotonic() * 1000 - stamp < PROBE_TTL + 6000:
         row = probe_read(session)
-        if not row or row.get('token') != token or row['stamp'] != stamp:
+        if (not row or row.get('token') != token or row['stamp'] != stamp or
+                row.get('request_id') != request):
             raise ValueError('监测会话已变化')
         if not unicast and row.get('armed') and row['state'] == 'running' and not announced:
-            print(json.dumps(dict(token=token, state='armed')), flush=True)
+            ack = dict(token=token, state='armed')
+            if request:
+                if not row.get('arm_id'):
+                    raise ValueError('监测进程缺少本次接收窗口凭据')
+                ack.update(request_id=request, arm_id=row['arm_id'])
+            print(json.dumps(ack), flush=True)
             announced = True
         if row['state'] not in ('queued', 'running'):
             if unicast:
                 return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed', 'token')}
             if not announced and row['state'] in ('seen','absent','invalid','unobserved','limited'):
                 raise ValueError('接收窗口已结束，未确认发包时机')
+            witness = row.pop('rx_witness', None)
+            if request and witness:
+                print(json.dumps(witness), flush=True)
             return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed')}
         time.sleep(0.03)
     raise ValueError('核验窗口超时')
@@ -1009,6 +1026,11 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
                     return
                 cmd = 0x4008527c if job.get('unicast') else 0x4008527a
                 fcntl.ioctl(rx.fileno(), cmd, struct.pack('=II', token, fresh))
+                if job.get('request_id'):
+                    # Fresh for every successful arm, even within one worker session.
+                    import hashlib
+                    job['arm_id'] = hashlib.sha256(
+                        bytes.fromhex(job['session']) + os.urandom(16)).hexdigest()[:32]
                 probe_write(dict(job, state='running', armed=True))
             else:
                 fcntl.ioctl(ledger, 0x40085278, struct.pack('=II', rx.fileno(), fresh))
@@ -1046,6 +1068,14 @@ def finish_probe(job, ledger, hardware, rx=None):
         if job.get('unicast'):
             unicast_result(job, rx, hardware)
         else:
+            # hardware_counts obtained progress from this sealed RX fd.
+            # Freeze it before reading the independent train ioctl on the same fd.
+            if rx is not None and job.get('arm_id'):
+                expected = (hardware.get('tdma_rx') or {}).get('generation')
+                if type(expected) is int and 0 < expected < 0xffffffff:
+                    job['rx_witness'] = dict(state='rx-progress', generation=expected,
+                                             token=job['token'], request_id=job['request_id'],
+                                             arm_id=job['arm_id'])
             train_result(job, rx, hardware)
     elif job['state'] == 'armed':
         job['state'] = 'unknown'
@@ -1088,7 +1118,8 @@ def finish_probe(job, ledger, hardware, rx=None):
         with open(LOCK, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             current = probe_read(job['session'])
-            if current and current['stamp'] == job['stamp'] and current['state'] == 'running':
+            if (current and current['stamp'] == job['stamp'] and current['state'] == 'running' and
+                    all(current.get(k) == job.get(k) for k in ('token', 'request_id', 'arm_id'))):
                 probe_write(job)
     except OSError:
         pass  # The consumed request remains non-replayable.
@@ -1830,7 +1861,8 @@ if __name__ == '__main__':
         if not row:
             sys.exit('No recent result for this monitor')
         print(json.dumps({k: v for k, v in row.items()
-                          if k not in ('session', 'token', 'stamp', 'armed')}))
+                          if k not in ('session', 'token', 'stamp', 'armed',
+                                       'request_id', 'arm_id', 'rx_witness')}))
     elif sys.argv[1:] == ['ppe-clients']:
         mode, pid = service()
         record = current_sample(pid, local=True) if mode == 'monitor' else None
