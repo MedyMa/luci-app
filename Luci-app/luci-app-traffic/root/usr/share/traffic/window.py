@@ -60,7 +60,7 @@ def publish(mode, interval):
         return
     current = owners()
     save('window.state', dict(end=end, tick=tick, epoch=epoch, owners=current, paths=1))
-    if (end <= last_end or duration <= 0 or duration > (2 * interval + 5) * 1000 or
+    if (last_end <= 0 or end <= last_end or duration <= 0 or duration > (2 * interval + 5) * 1000 or
             (tick and last_tick and tick - last_tick != duration) or
             abs(end - last_end - duration / 1000) > 2):
         save('window.json', dict(coverage='unavailable', rows=[]))
@@ -118,8 +118,11 @@ def publish(mode, interval):
         partial = True
         rows.append(dict(evidence='overflow', up=omitted[0], down=omitted[1]))
     totals = {k: sum(row[k] for row in rows) for k in ('up', 'down')}
+    # Wall times are whole seconds. Subtracting a monotonic duration from
+    # a rounded end creates overlaps or gaps between consecutive scans.
     obj = dict(schema=1, id=os.urandom(12).hex(), source='conntrack', mode=mode, dpi_catalogue=catalogue,
-               start=end - duration / 1000, end=end, expires=end + expiry, rows=rows,
+               start=last_end, end=end, interval_ms=duration,
+               expires=end + expiry, rows=rows,
                coverage='limited' if partial else 'observed', **totals)
     # Bound the UTF-8/JSON payload for rpcd without dropping any bytes.
     while len(json.dumps(obj, separators=(',', ':'))) > 55000:

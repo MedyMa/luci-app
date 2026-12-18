@@ -1041,6 +1041,34 @@ chk "27n 设备消失后会话总量不再增长"         "5000/1000" \
 )
 chk "28 计数单向归零与同名接口重建" "0/0/2/20/2/20/4/21/" "$(cat "$T/identity-results")"
 
+# Rounded wall seconds and monotonic milliseconds must share scan boundaries.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(dirname "$COLLECTOR")" python3 - "$T" <<'PYTHON'
+import json, os, sys, time
+from pathlib import Path
+import window
+
+os.chdir(sys.argv[1])
+Path("epoch").write_text("test")
+Path("devices.tsv").touch()
+Path("window.tsv").touch()
+window.unifi.load = lambda: ("missing", {})
+base = int(time.time()) - 30
+def scan(end, tick, duration):
+    Path("conntrack.json").write_text(json.dumps(dict(available=True, sampled_at=base+end,
+        sample_mono_ms=tick, interval_ms=duration)))
+    window.publish("auto", 10)
+    return json.loads(Path("window.json").read_text())
+
+assert scan(0, 10000, 0)["coverage"] == "unavailable"
+a = scan(13, 22530, 12530)
+b = scan(26, 35890, 13360)
+assert a["start"] == base and a["end"] == b["start"] == base+13
+assert b["end"] == base+26 and b["interval_ms"] == 13360
+assert scan(26, 35890, 13360) == b
+assert scan(29, 36900, 1000)["coverage"] == "unavailable"
+PYTHON
+chk "29 窗口边界连续、重放不变、断档不发布" "0" "$?"
+
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"

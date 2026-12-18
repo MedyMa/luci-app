@@ -639,7 +639,9 @@ PPE 增量与 Wi-Fi 路径观察由 DPDK 后台保留。Traffic 只显示基本�
 Read the interval through
 `ubus call luci.traffic getWindow` with Traffic read access. The router
 keeps one private RAM snapshot. Treat `id` as an opaque deduplication
-key. `start`, `end` and `expires` are Unix seconds. `up` and `down` are
+key. `start`, `end` and `expires` are Unix seconds. Since r41, each
+window starts at the preceding scan’s recorded end. Use `interval_ms`
+for the elapsed time measured by the monotonic clock. `up` and `down` are
 bytes from the client perspective. Rows and totals describe the same
 conntrack interval, including a possible remainder row. Keep them separate
 from WAN counters, Wi-Fi station totals, hardware samples and history.
