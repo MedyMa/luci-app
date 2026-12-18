@@ -905,6 +905,12 @@ def unicast_result(job, rx, hardware):
                    attempts=t['attempts'], tdma=t['frames'], wdma=t['wdma'],
                    copies=n, bytes=size, up=up, down=down, peer=peer,
                    partial=partial, rejected=rejected, tcp=tcp, udp=udp, other=n-tcp-udp)
+        # Preserve real zeroes from a clean check and positive evidence
+        # from a partial one. An idle ring supplies no packet counts.
+        if not t['attempts'] or (limited and not t['frames']):
+            for name in ('tdma', 'wdma', 'copies', 'bytes', 'up', 'down', 'peer',
+                         'tcp', 'udp', 'other'):
+                job[name] = None
     except (OSError, AttributeError, KeyError, ValueError, struct.error):
         pass
 
@@ -987,6 +993,12 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
         with open(LOCK, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if stopping() or probe_read(job['session']) != dict(job, state='running'):
+                return
+            # Do not arm from stale telemetry after checking device ownership
+            # and reading the queued request. Retain the original deadline.
+            now = time.monotonic()
+            if (not 0 <= now - load_at < 5 or
+                    not 0 <= int(now * 1000) - job['stamp'] < PROBE_TTL or stopping()):
                 return
             if 'token' in job:
                 token = job['token']
