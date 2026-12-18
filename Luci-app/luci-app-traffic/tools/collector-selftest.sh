@@ -107,7 +107,17 @@ echo "collector syntax OK"
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin"
+mkdir -p "$T/bin" "$T/collector-bin" "$T/blocked" || exit 1
+# Do not discover or change the runner's firewall or network interfaces.
+# Only phases with explicit fixtures can resolve nft or ip.
+for tool in awk basename bash cat chmod cmp cp cut date dd diff dirname env expr find grep head \
+            ln ls md5sum mkdir mktemp mv paste printf python3 readlink rm sed seq sh \
+            sleep sort stat tail tee timeout touch tr uniq wc; do
+    path=$(type -P "$tool") || continue
+    ln -s "$path" "$T/collector-bin/$tool" || exit 1
+done
+PATH="$T/collector-bin"
+export PATH
 
 # Generate real AGH wire answers so the production decoder is exercised.
 python3 - > "$T/ql" <<'PYTHON'
@@ -623,6 +633,16 @@ run_collector_at 30 "$T/state6" "$T/data6" "$T/ct" "$T/ql" TRAFFIC_SELF="192.168
 chk "23l 无 nft 时降级并如实上报"           "0"                 "$(grep -o '"acct":[0-9]*' "$T/state6/summary.json" | cut -d: -f2)"
 chk "23m 降级原因写入快照"                  "nft is not installed" "$(grep -o '"acct_error":"[^"]*"' "$T/state6/summary.json" | cut -d'"' -f4)"
 chk "23n 降级时客户端总量仍由 conntrack 给出" "72600"           "$(awk -F'\t' '$1=="192.168.2.138"{print $2}' "$T/state6/clients.tsv")"
+
+# Also reproduce a runner with nft installed but without firewall access.
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$T/blocked/nft"
+chmod +x "$T/blocked/nft"
+run_collector_at 30 "$T/state-denied" "$T/data-denied" "$T/ct" "$T/ql" \
+    "PATH=$T/blocked:$PATH" TRAFFIC_SELF="192.168.2.1"
+chk "23o nft 缺权限时说明建表失败" "the counter table could not be set up" \
+    "$(grep -o '"acct_error":"[^"]*"' "$T/state-denied/summary.json" | cut -d'"' -f4)"
+chk "23p 建表失败仍由 conntrack 计量" "72600" \
+    "$(awk -F'\t' '$1=="192.168.2.138"{print $2}' "$T/state-denied/clients.tsv")"
 
 echo
 echo "=== 快照结构（页面读取的字段必须在这一层）==="
