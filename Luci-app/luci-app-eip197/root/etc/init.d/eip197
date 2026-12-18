@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+START=96
+
+# Package installation invokes start. Only system boot restores the policy.
+boot() {
+	[ -z "$IPKG_INSTROOT" ] || return 0
+	[ -s /etc/config/eip197 ] || return 0
+	local result
+	result=$(/usr/libexec/rpcd/luci.eip197 restore 2>&1) ||
+		logger -t eip197 -p daemon.warn "$result"
+}

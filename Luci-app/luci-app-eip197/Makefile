@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-eip197
 PKG_VERSION:=1.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root
 include $(INCLUDE_DIR)/package.mk
@@ -12,7 +12,7 @@ define Package/luci-app-eip197
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI MTK EIP-197
-  DEPENDS:=@TARGET_mediatek @aarch64 +luci-base +rpcd +python3-light +python3-openssl +ubox +kmod-tls
+  DEPENDS:=@TARGET_mediatek @aarch64 +luci-base +rpcd +uci +python3-light +python3-openssl +ubox +kmod-tls
   PKGARCH:=all
 endef
 
@@ -22,7 +22,22 @@ endef
 define Build/Compile
 endef
 
+define Package/luci-app-eip197/conffiles
+/etc/config/eip197
+endef
+
+define Package/luci-app-eip197/postinst
+#!/bin/sh
+# Upgrades from r8 add the init script for the first time.
+if [ -z "$$IPKG_INSTROOT" ] && [ "$$PKG_UPGRADE" = 1 ]; then
+	/etc/init.d/eip197 enable
+fi
+endef
+
 define Package/luci-app-eip197/install
+	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d
+	$(INSTALL_CONF) ./root/etc/config/eip197 $(1)/etc/config/
+	$(INSTALL_BIN) ./root/etc/init.d/eip197 $(1)/etc/init.d/
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/mtk $(1)/usr/libexec/rpcd
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./htdocs/luci-static/resources/view/mtk/eip197.js $(1)/www/luci-static/resources/view/mtk/

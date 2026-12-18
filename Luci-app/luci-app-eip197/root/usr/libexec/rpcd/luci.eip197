@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -B
 # SPDX-License-Identifier: GPL-2.0-only
-"""No autoload on boot, opening LuCI or polling. Never unload an inline driver."""
+"""Restore explicitly saved preferences at boot. Polling is read-only. Never unload an inline driver."""
 import fcntl
 import glob
 import hashlib
@@ -14,7 +14,8 @@ import time
 
 BASE = '/sys/module/crypto_eip_inline'
 PARAM = BASE + '/parameters/'
-LOCK = '/var/lock/eip197.lock'
+LOCK = '/var/run/eip197.lock'
+GUARD = '/etc/eip197.loading'
 ATTEMPT = '/var/run/eip197.load'
 MODULE = '/lib/modules/' + os.uname().release + '/crypto-eip-inline.ko'
 POLICY = '/var/run/mtk-trojan-tx'
@@ -71,7 +72,7 @@ def status():
         if match:
             out[field] = match[1].decode()
     if not loaded:
-        return dict(out, block=preflight())
+        return dict(out, block=preflight(), interrupted=os.path.lexists(GUARD))
     data = read(PARAM + 'tls_tx_stats')
     if re.fullmatch(rb'[01]( [0-9]{1,19}){4}\n', data):
         out.update(zip(('tls_registered', 'tls_hw', 'tls_bytes', 'tls_cpu', 'tls_busy'), data.decode().split()))
@@ -119,33 +120,96 @@ def load():
     return ''
 
 
-def apply(data):
-    if set(data) != {'mode', 'load'} or type(data['load']) is not bool or data['mode'] not in ('cpu', 'auto'):
-        return 'invalid'
-    if data['load'] and data['mode'] != 'auto':
-        return 'invalid'
-    with open(LOCK, 'a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        current = status()
-        if not current['loaded']:
-            if not data['load']:
-                return 'confirm'
+def uci(*args):
+    return subprocess.check_output(['/sbin/uci', '-q', *args], timeout=3).decode().strip()
+
+
+def preferences():
+    mode, tx_mode = (uci('get', 'eip197.main.' + key) for key in ('mode', 'tx_mode'))
+    if mode not in ('cpu', 'auto') or tx_mode not in TX_MODES:
+        raise ValueError
+    return mode, tx_mode
+
+
+def save(key, value):
+    # Never commit unrelated pending edits from a concurrent UCI session.
+    if uci('changes', 'eip197'):
+        raise BlockingIOError
+    if uci('get', 'eip197.main.' + key) != value:
+        uci('set', 'eip197.main.' + key + '=' + value)
+        try:
+            uci('commit', 'eip197')
+        except Exception:
+            uci('revert', 'eip197.main.' + key)
+            raise
+
+
+def set_mode(mode):
+    with open(PARAM + 'prefer_hw', 'w') as param:
+        param.write('1\n' if mode == 'auto' else '0\n')
+
+
+def apply(mode, allow_load, boot=False):
+    current = status()
+    if not current['loaded']:
+        if mode == 'cpu':
+            if not boot:
+                save('mode', mode)
+            return ''
+        if not allow_load:
+            return 'confirm'
+        if current['block']:
+            return current['block']
+        # A hard reset during unattended module insertion must not loop.
+        if boot:
+            if os.path.lexists(GUARD):
+                return 'interrupted'
+            with open(GUARD, 'x') as marker:
+                os.fsync(marker.fileno())
+            sync_etc()
+        try:
             error = load()
             if error:
                 return error
             current = status()
-        if not current.get('mode'):
-            return 'legacy'
-        if data['mode'] == 'auto' and current['state'] != 'ready':
-            return 'health'
-        with open(PARAM + 'prefer_hw', 'w') as param:
-            param.write('1\n' if data['mode'] == 'auto' else '0\n')
+        finally:
+            if boot:
+                clear_guard()
+    previous = current.get('mode')
+    if not previous:
+        return 'legacy'
+    if mode == 'auto' and current['state'] != 'ready':
+        return 'health'
+    success = False
+    try:
+        if previous != mode:
+            set_mode(mode)
         check = status()
-        if check.get('mode') != data['mode']:
+        if check.get('mode') != mode:
             return 'verify'
-        if data['mode'] == 'auto' and check['state'] != 'ready':
+        if mode == 'auto' and check['state'] != 'ready':
             return 'health'
+        if not boot:
+            save('mode', mode)
+        success = True
         return ''
+    finally:
+        if not success and previous != mode:
+            set_mode(previous)
+
+
+def sync_etc():
+    fd = os.open(os.path.dirname(GUARD), os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def clear_guard():
+    if os.path.lexists(GUARD):
+        os.unlink(GUARD)
+        sync_etc()
 
 
 def supports_policy(path, seen):
@@ -192,33 +256,71 @@ def compatible_core():
     return bool(paths) and all(supports_policy(path, seen) for path in paths)
 
 
-def tx(data):
-    if set(data) != {'mode'} or data['mode'] not in TX_MODES:
-        return 'invalid'
-    mode = data['mode']
+def tx(mode, boot=False):
+    if mode in ('ktls', 'eip'):
+        state = status()
+        if 'tx_sw' not in state:
+            return 'tls'
+        if mode == 'eip' and (state.get('tls_registered') != '1' or
+                              state.get('mode') != 'auto' or state['state'] != 'ready'):
+            return 'health'
+    if mode != 'native' and not compatible_core():
+        return 'core'
+    previous = status()['tx_mode']
+    if previous != mode:
+        publish(mode)
+    if not boot:
+        try:
+            save('tx_mode', mode)
+        except Exception:
+            if previous != mode:
+                publish(previous)
+            raise
+    return ''
+
+
+def publish(mode):
+    # Publish exactly one complete policy, readable by an unprivileged client.
+    tmp = POLICY + '.' + str(os.getpid())
+    with open(tmp, 'x') as f:
+        try:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(mode + '\n')
+            f.flush()
+            os.replace(tmp, POLICY)
+        finally:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+
+
+def restore():
+    if uci('changes', 'eip197'):
+        return 'busy'
+    mode, policy = preferences()
+    error = apply(mode, mode == 'auto', boot=True)
+    if policy == 'eip' and (error or mode != 'auto'):
+        return error
+    tx_error = tx(policy, boot=True)
+    return error or tx_error
+
+
+def run_locked(action, data):
     with open(LOCK, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if mode in ('ktls', 'eip'):
-            state = status()
-            if 'tx_sw' not in state:
-                return 'tls'
-            if mode == 'eip' and (state.get('tls_registered') != '1' or
-                                  state.get('mode') != 'auto' or state['state'] != 'ready'):
-                return 'health'
-        if mode != 'native' and not compatible_core():
-            return 'core'
-        # Publish exactly one complete policy, readable by an unprivileged client.
-        tmp = POLICY + '.' + str(os.getpid())
-        with open(tmp, 'x') as f:
-            try:
-                os.fchmod(f.fileno(), 0o644)
-                f.write(mode + '\n')
-                f.flush()
-                os.replace(tmp, POLICY)
-            finally:
-                if os.path.lexists(tmp):
-                    os.unlink(tmp)
-    return ''
+        if action == 'restore':
+            return restore()
+        if action == 'tx':
+            if set(data) != {'mode'} or data['mode'] not in TX_MODES:
+                return 'invalid'
+            return tx(data['mode'])
+        if set(data) != {'mode', 'load'} or type(data['load']) is not bool or data['mode'] not in ('cpu', 'auto'):
+            return 'invalid'
+        if data['load'] and data['mode'] != 'auto':
+            return 'invalid'
+        error = apply(data['mode'], data['load'])
+        if not error:
+            clear_guard()
+        return error
 
 
 def main():
@@ -233,15 +335,23 @@ def main():
         if not isinstance(data, dict):
             raise ValueError
         data.pop('ubus_rpc_session', None)
-        error = tx(data) if sys.argv[2] == 'tx' else apply(data)
+        error = run_locked(sys.argv[2], data)
     except BlockingIOError:
         error = 'busy'
     except subprocess.TimeoutExpired:
         error = 'timeout'
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.CalledProcessError):
         error = 'io'
     return dict(ok=not error, error=error)
 
 
 if __name__ == '__main__':
-    print(json.dumps(main()))
+    if sys.argv[1:] == ['restore']:
+        try:
+            error = run_locked('restore', {})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            error = 'io'
+        if error:
+            sys.exit('EIP-197 restore failed: ' + error)
+    else:
+        print(json.dumps(main()))

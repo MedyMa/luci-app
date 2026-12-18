@@ -16,7 +16,7 @@ const messages = {
 	attempt:'本次启动已尝试加载，请检查系统日志', legacy:'需要配套的受管驱动，无法在线切换旧驱动',
 	health:'硬件未通过检查，请检查专用环和软件回退计数', firmware:'EIP 固件缺失或校验失败',
 	load:'驱动加载失败，请检查内核日志', busy:'正在切换模式', timeout:'驱动响应超时，请检查系统日志',
-	verify:'模式回读不一致', io:'无法写入驱动参数', confirm:'请确认首次加载'
+	verify:'模式回读不一致', io:'无法写入驱动参数或保存配置', confirm:'请确认首次加载'
 };
 const states = {idle:'未加载',off:'未启用',testing:'自检中',ready:'已就绪',reset:'已复位',failed:'故障',quarantine:'已隔离 · 需重启'};
 const modeLabels = {cpu:'软件模式',auto:'硬件优先'};
@@ -26,7 +26,7 @@ const isTime = v=>Number.isSafeInteger(v) && v>=0;
 function runtime(s, activity) {
 	// Driver health, applied policy and observed work are independent.
 	if (!s.ok) return ['读取失败','warn','状态读取失败，稍后自动重试'];
-	if (!s.loaded) return ['未加载','',messages[s.block]||''];
+	if (!s.loaded) return ['未加载','',messages[s.block]||(s.interrupted?'上次加载中断，已暂停自动加载。请重新选择模式并应用。':'')];
 	const unmanaged=!s.mode?'无法读取受管模式，请检查驱动接口。':'';
 	switch (s.state) {
 	case 'failed': return ['硬件故障','warn',messages.health];
@@ -127,7 +127,7 @@ return view.extend({
 			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r8'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
-				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','状态反映专用环；吞吐按相邻采样计算，含受管和纯硬件请求，不含 IPsec。软件模式下仍可能有硬件吞吐。模式仅控制受管 AES-GCM 和专用 TLS 发送，按需加载，仅本次开机有效。')])
+				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','状态反映专用环；吞吐按相邻采样计算，含受管和纯硬件请求，不含 IPsec。软件模式下仍可能有硬件吞吐。模式仅控制受管 AES-GCM 和专用 TLS 发送，保存后在重启和保留配置升级时恢复。')])
 			]),
 			div('ei-card ei-speed',[
 				div('ei-row ei-card-head',[E('h3',{},'硬件吞吐'),E('small',{},'最近 1 分钟')]),
@@ -141,7 +141,7 @@ return view.extend({
 				]),
 				div('ei-setting ei-tx',[
 					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，设备重启后恢复 Go。kTLS 仅用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送，接收仍由 Go 处理。不修改或重启 PassWall。')])]),
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 仅用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送，接收仍由 Go 处理。不修改或重启 PassWall。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
 				])
 			]),
@@ -196,10 +196,11 @@ return view.extend({
 				'先启用硬件优先并通过自检。':'';
 			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
-			txApply.disabled=txMode.disabled || txMode.value===current?.tx_mode ||
+			txApply.disabled=txMode.disabled || (!txSelected && txMode.value===current?.tx_mode) ||
 				(kernel && current?.tx_sw==null) || (txMode.value==='eip' && !hw);
-			mode.disabled=busy || !writable || !current || !!current.block || (current.loaded && !current.mode);
-			apply.disabled=mode.disabled || mode.value===(current?.mode||'cpu') ||
+			mode.disabled=busy || !writable || !current || (current.loaded && !current.mode);
+			apply.disabled=mode.disabled || (!selected && mode.value===(current?.mode||'cpu') && !current?.interrupted) ||
+				(mode.value==='auto' && !!current?.block) ||
 				(mode.value==='auto' && current.loaded && current.state!=='ready');
 			apply.textContent=busy?'处理中…':!writable?'只读':current && !current.loaded && mode.value==='auto'?'加载并启用':'应用模式';
 		}
@@ -233,7 +234,7 @@ return view.extend({
 			finally { reading=false; }
 		}
 		async function save(load) {
-			if (apply.disabled || busy || !current || load===current.loaded) return;
+			if (apply.disabled || busy || !current || (load && current.loaded)) return;
 			busy=true; generation++; controls();
 			try {
 				const r=await applyMode(mode.value,load);
@@ -255,9 +256,9 @@ return view.extend({
 		};
 		mode.onchange=()=>{ selected=true;controls(); };
 		apply.onclick=()=>{
-			if (current.loaded) return save(false);
+			if (current.loaded || mode.value==='cpu') return save(false);
 			ui.showModal('首次加载 EIP-197',[
-				E('p',{},'将按需加载 PCE 和共享网络驱动并执行硬件自检。存在网络中断或内核无响应风险，请确保可以通过串口或断电恢复。不会设为开机加载。'),
+				E('p',{},'将按需加载 PCE 和共享网络驱动并执行硬件自检。存在网络中断或内核无响应风险，请确保可以通过串口或断电恢复。启用后将在重启和保留配置升级时自动加载并自检。'),
 				div('right',[E('button',{'class':'btn',click:()=>ui.hideModal()},'取消'),' ',
 					E('button',{'class':'btn cbi-button-action',click:()=>{ui.hideModal();save(true);}},'确认加载')])
 			]);

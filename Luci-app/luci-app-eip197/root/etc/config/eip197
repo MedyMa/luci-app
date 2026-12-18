@@ -1,0 +1,3 @@
+config settings 'main'
+	option mode 'cpu'
+	option tx_mode 'native'
