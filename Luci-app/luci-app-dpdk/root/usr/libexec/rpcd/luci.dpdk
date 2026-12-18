@@ -612,7 +612,7 @@ def ppe_rows(raw, lan):
                       bridge_bytes=bridge_bytes if bridge else None)
 
 
-def ppe_batch(rows, rules, bank, device):
+def ppe_batch(rows, rules, bank, device, allowed):
     import struct
     clients = {}
     sums = [0] * 43
@@ -634,7 +634,8 @@ def ppe_batch(rows, rules, bank, device):
     best = max(range(32), key=sums.__getitem__)
     expected = struct.pack('<43QI32s4x', *sums, best, matches)
     state = 'cpu'
-    if device is not None:
+    # The worker may be stopped or paused while building the batch.
+    if device is not None and allowed():
         try:
             rc = fcntl.ioctl(device, PPE_IOCTL, buf, True)
             if not rc and buf[1732:] == expected:
@@ -655,7 +656,7 @@ def ppe_batch(rows, rules, bank, device):
 ppe_health = 'untested'
 
 
-def ppe_selftest(device):
+def ppe_selftest(device, allowed):
     import ipaddress as ip
     rules, bank = ppe_bank([(ip.ip_network('192.0.2.0/25'), 6, 443, 443),
                             (ip.ip_network('2001:db8::/48'), 17, 53, 53)])
@@ -663,10 +664,11 @@ def ppe_selftest(device):
     rows = [(0, a, a, 1, 443, 6, 0, 0xffffffff, 1),
             (1, b, b, 2, 53, 17, 1, 0x100000004, 1),
             (0, a, a, 3, 80, 6, 1, 2, 1)]
-    return ppe_batch(rows, rules, bank, device)[0]
+    return ppe_batch(rows, rules, bank, device, allowed)[0]
 
 
-def ppe_window(raw, load, lan, flow=None, client_bytes=None, review=None):
+def ppe_window(raw, load, lan, flow=None, client_bytes=None, review=None, *,
+               load_at, stopping):
     global ppe_health
     rows, report = ppe_rows(raw, lan)
     rules, bank = ppe_rules(flow)
@@ -683,16 +685,22 @@ def ppe_window(raw, load, lan, flow=None, client_bytes=None, review=None):
     # Space submissions, never retry a batch. Bound added mailbox
     # latency and share the driver's 4 ms rate limit with all observers.
     with ExitStack() as stack:
+        # Count the load measurement, LAN lookup and parsing against the
+        # same five-second limit as the packet sampler. Never renew on retry.
+        deadline = min(time.monotonic() + 0.05, sample_deadline(load, load_at) / 1e9)
+
+        def allowed():
+            return not stopping() and time.monotonic() < deadline
+
         device = None
-        if rows and ppe_health != 'disabled' and type(load) is int and 0 <= load < 95000:
+        if rows and ppe_health != 'disabled' and allowed():
             try:
                 device = stack.enter_context(open(PPE_DEVICE, 'rb', buffering=0))
             except OSError:
                 pass
-        deadline = time.monotonic() + 0.05
         earliest = 0
         if device and ppe_health == 'untested':
-            state = ppe_selftest(device)
+            state = ppe_selftest(device, allowed)
             if state == 'cx0':
                 ppe_health = 'verified'
                 earliest = time.monotonic() + 0.004
@@ -701,18 +709,18 @@ def ppe_window(raw, load, lan, flow=None, client_bytes=None, review=None):
                     ppe_health = 'disabled'
                 if state == 'busy':
                     busy = len(rows)
-                else:
+                elif state != 'cpu':
                     errors = 1
                 device = None
         for start in range(0, len(rows), 32):
             part = rows[start:start + 32]
-            if device and earliest < deadline:
+            if device and earliest < deadline and allowed():
                 wait = earliest - time.monotonic()
                 if wait > 0:
                     time.sleep(wait)
-            if earliest >= deadline or time.monotonic() >= deadline:
+            if earliest >= deadline or not allowed():
                 device = None
-            state, sums, keys = ppe_batch(part, rules, bank, device)
+            state, sums, keys = ppe_batch(part, rules, bank, device, allowed)
             earliest = time.monotonic() + 0.004
             if state == 'cx0':
                 verified += len(part)
@@ -1250,7 +1258,9 @@ def monitor_loop(key):
                     lan = ppe_lan()
                     if stopping:
                         break
-                    stats['ppe_delta'] = ppe_window(raw, load, lan, flow, client_bytes, review)
+                    stats['ppe_delta'] = ppe_window(
+                        raw, load, lan, flow, client_bytes, review,
+                        load_at=load_at, stopping=lambda: stopping)
                     if (not review or not policy_before or policy_before['mode'] != 'guard' or
                             passwall_status(private=True) != policy_before):
                         review = None
