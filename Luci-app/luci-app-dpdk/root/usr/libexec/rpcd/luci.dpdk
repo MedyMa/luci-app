@@ -1077,6 +1077,13 @@ def finish_probe(job, ledger, hardware, rx=None):
                              attempts=t.get('attempts'), moved_rings=t.get('moved_rings'),
                              unchecked_moved=t.get('unchecked_moved'), partial=t.get('partial'),
                              rejected=t.get('rejected'), limit_rings=t.get('limit_rings'))
+        if rx is not None:
+            try:
+                gen, crx, drx, batches = struct.unpack('=4I', fcntl.ioctl(rx.fileno(), 0x80105276, bytes(16)))
+                if gen == t['generation'] and (crx | drx) < 16:
+                    job['window']['cx0_batches'] = batches
+            except (OSError, AttributeError, ValueError, struct.error):
+                pass  # Older RX drivers only return cursor masks.
     try:
         with open(LOCK, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

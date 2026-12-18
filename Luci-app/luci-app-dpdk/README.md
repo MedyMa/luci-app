@@ -330,6 +330,9 @@ r47 起，管理员可在单次操作结束后 60 秒内用
 `/usr/libexec/rpcd/luci.dpdk probe-result` 查看当前旁路进程最近一次结果。
 只读，下一次操作会覆盖。window 中的 host_wdma 和 ppe_sampled 是同轮主机观察，
 各自的观察起止时刻可略有差异。只有 TDMA 接收检查能证明队列活动。
+配套 RX r44 的 window.cx0_batches 只统计该接收窗口内通过核验的 CX0 邮箱应答批次。
+旧驱动省略此字段。批次大于零也无法证明 CX0 处理了同一包或 WDMA 已复制到 TDMA。
+S07 排除二层组播和广播，避免把组播分发算作单播副本。
 attempts 为 0 时没有接收检查，序号位图为空不能据此判定丢包或复制率。
 
 配套 HNAT 的 selection 只计入探针允许选择期间经过记账发布路径的绑定方向。
