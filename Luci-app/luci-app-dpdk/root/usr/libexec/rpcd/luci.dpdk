@@ -166,54 +166,43 @@ def sample(pid, *, local=False):
     return None
 
 
-def usage(value, *, nested=False):
+def usage(value):
+    # Keep the five-core mean for display. The classifier runs on Core0,
+    # which can be saturated even when the other four cores are idle.
     if (not isinstance(value, dict) or value.get('available') is not True or
-            ((not nested or 'schema' in value) and
-             (type(value.get('schema')) is not int or value['schema'] != 1)) or
+            type(value.get('schema')) is not int or value['schema'] != 1 or
             value.get('coverage') != 'complete' or value.get('unit') != 'mean_core_busy_percent' or
             type(value.get('core_count')) is not int or value['core_count'] != 5 or
             type(value.get('percent_milli')) is not int or
             not 0 <= value['percent_milli'] <= 100000):
-        return None
-    if 'cores' in value:
-        cores = value['cores']
-        if (not isinstance(cores, dict) or set(cores) != {'Core0', 'Core1', 'Core2', 'Core3', 'CoreM'} or
-                any(type(v) is not int or not 0 <= v <= 100000 for v in cores.values())):
-            return None
-        total = sum(cores.values())
-        if value['percent_milli'] != (max(1, total // 5) if total else 0):
-            return None
-    return value['percent_milli']
+        return None, None
+    mean = value['percent_milli']
+    if 'cores' not in value:
+        # Legacy providers only support display and average-based backoff.
+        return mean, None
+    cores = value['cores']
+    if (not isinstance(cores, dict) or set(cores) != {'Core0', 'Core1', 'Core2', 'Core3', 'CoreM'} or
+            any(type(v) is not int or not 0 <= v <= 100000 for v in cores.values())):
+        return None, None
+    total = sum(cores.values())
+    if mean != (max(1, total // 5) if total else 0):
+        return None, None
+    return mean, max(mean, cores['Core0'])
 
 
-def npu_load():
-    # Traffic embeds the utilization fields under the status schema (4).
-    # Only the standalone helper returns a schema (1) of its own.
-    try:
-        with open('/tmp/traffic/npu.json') as f:
-            cache = json.loads(f.read(131073))
-        npu = cache['npu']
-        age = time.time() - cache['sampled_at']
-        if (type(cache['schema']) is int and cache['schema'] == 4 and
-                type(cache['sampled_at']) is int and 0 <= age < 15 and
-                npu['coverage'] == 'complete' and npu['status_node_present'] is True and
-                npu['firmware_ready'] is True and npu['mcu_alive'] is True):
-            cached = usage(npu['utilization'], nested=True)
-            if cached is not None:
-                return cached, 15 - age
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        pass
-    return live_load(), 15
-
-
-def live_load():
+def load_sample():
+    # A cached display sample cannot establish freshness for a new RX window.
     try:
         result = subprocess.run(['/usr/bin/mtk-npu-usage'], timeout=2,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True)
         return usage(json.loads(result.stdout))
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return None, None
+
+
+def live_load():
+    return load_sample()[1]
 
 
 def returns():
@@ -812,7 +801,7 @@ def probe_gate(record, hw):
         return 'blocked'
     if hw['ps_busy']:
         return 'busy'
-    if (type(stats.get('npu_milli')) is not int or not 0 <= stats['npu_milli'] < 95000
+    if (stats.get('reduced') or type(stats.get('npu_milli')) is not int or not 0 <= stats['npu_milli'] < 95000
             or record['age_ms'] >= 5000 or stats.get('classifier') not in ('active', 'ready')
             or stats.get('rx_observer') not in ('idle', 'sampled')
             or not isinstance(stats.get('tdma_rx'), dict)
@@ -847,7 +836,7 @@ def train_request(unicast=False):
         rx = stats.get('tdma_rx')
         load = stats.get('npu_milli')
         old = probe_read(session)
-        if (os.geteuid() != 0 or not session or record['source'] not in ('lan', 'wan') or
+        if (os.geteuid() != 0 or not session or stats.get('reduced') or record['source'] not in ('lan', 'wan') or
                 record['age_ms'] >= 5000 or not isinstance(rx, dict) or
                 not rx.get('generation') or rx.get('stride', 1) != 1 or
                 stats.get('rx_observer') not in ('idle', 'sampled') or
@@ -1055,7 +1044,8 @@ def arm_probe(ledger, rx, load, load_at):
             return
         # The preceding window's reading alone cannot arm a probe.
         fresh = live_load()
-        if type(fresh) is int and 0 <= fresh < 95000:
+        if (type(fresh) is int and 0 <= fresh < 95000 and
+                0 <= time.monotonic() - load_at < 5):
             import struct
             fcntl.ioctl(ledger, 0x40085275, struct.pack('=II', rx.fileno(), fresh))
     except (OSError, ValueError):
@@ -1227,12 +1217,12 @@ def monitor_loop(key):
                     raise ValueError
             # Read after the sampler has released the mailbox. On v4+ the
             # Traffic cache can predate the entire CX0 measurement window.
-            load = live_load() if os.path.exists('/proc/npu/mirror-load') else npu_load()[0]
+            load_at = time.monotonic()
+            mean, load = load_sample()
             if stopping:
                 break
             # Leave more headroom when TOPS is busy or a burst filled the ring budget.
-            load_at = time.monotonic()
-            slow = load is not None and load >= 95000
+            slow = (load if load is not None else mean or 0) >= 95000
             client_bytes, review = {}, {}
             stats.pop('ppe_delta', None)
             if raw is not None:
@@ -1250,7 +1240,7 @@ def monitor_loop(key):
                 break
             if flow is not None:
                 flow.pop('rule_bank', None)
-            stats.update(npu_milli=load, tops_returns=delta, reduced=slow)
+            stats.update(npu_milli=mean, tops_returns=delta, reduced=slow)
             if session:
                 stats['ps_session'] = session
             data = dict(pid=os.getpid(), time=int(time.monotonic()*1000), source=key,
