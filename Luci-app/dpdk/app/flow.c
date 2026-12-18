@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <time.h>
@@ -17,8 +18,11 @@ static struct {
     unsigned id;
 } cache[512];
 static int enabled, invalid;
+static unsigned rule_count;
 static unsigned pending[DPDK_FLOWS], copies[DPDK_FLOWS];
 static uint64_t next_try;
+/* A manually launched legacy monitor has no parent telemetry. */
+static uint64_t cx0_until = UINT64_MAX;
 
 static unsigned u16(const unsigned char *p)
 {
@@ -28,8 +32,14 @@ static unsigned u16(const unsigned char *p)
 static uint64_t stamp(void)
 {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+int cx0_allowed(void)
+{
+    uint64_t now = stamp();
+    return now && now < cx0_until;
 }
 
 /* Reject fragments, unsupported extension chains, invalid lengths and
@@ -104,8 +114,14 @@ static int rules(FILE *f)
     unsigned n = 0;
     char line[160], ip[48], tail;
     while (fgets(line, sizeof(line), f)) {
+        if (*line == '#') {
+            int c;
+            if (!strchr(line, '\n'))
+                while ((c = fgetc(f)) != EOF && c != '\n') {}
+            continue;
+        }
         if (!strchr(line, '\n') && !feof(f)) return -1;
-        if (*line == '#' || *line == '\n') continue;
+        if (*line == '\n' || !strcmp(line, "\r\n")) continue;
         unsigned bits, proto, first, last;
         if (n == DPDK_RULES ||
             sscanf(line,"%47[0-9a-fA-F:.]/%3u %3u %5u %5u %c",
@@ -129,12 +145,24 @@ static int rules(FILE *f)
 
 void flow_init(void)
 {
+    /* The managed sampler inherits an absolute CLOCK_MONOTONIC deadline.
+     * Check again after EAL setup and before every mailbox submission. */
+    const char *limit = getenv("MTK_CX0_UNTIL_NS");
+    if (limit) {
+        char *end;
+        errno = 0;
+        unsigned long long n = strtoull(limit, &end, 10);
+        uint64_t now = stamp();
+        cx0_until = !errno && *limit >= '0' && *limit <= '9' && !*end &&
+                    now && n > now && n - now <= 5000000000ULL ? n : 0;
+    }
     FILE *f = fopen("/etc/dpdk-flow.rules", "r");
-    if (!f) return;
+    if (!f) { invalid = 1; return; }
     int n = rules(f);
     fclose(f);
     invalid = n < 0;
     enabled = n > 0;
+    rule_count = enabled ? (unsigned)n : 0;
 }
 
 void flow_flush(int *fd)
@@ -145,7 +173,7 @@ void flow_flush(int *fd)
     for (unsigned i = 0; i < n; i++)
         ids |= reference(&batch.tuple[i]) << (4*i);
     uint64_t host = stamp() - start;
-    if (*fd >= 0 && !stats.mismatch && start >= next_try) {
+    if (*fd >= 0 && !stats.mismatch && start >= next_try && cx0_allowed()) {
         start = stamp();
         int rc = ioctl(*fd, DPDK_FLOW_CLASSIFY, &batch);
         int error = errno;
@@ -215,5 +243,11 @@ void flow_report(void)
            stats.hits, stats.verified, stats.mismatch, stats.throttle, stats.batches,
            stats.host_ns, stats.roundtrip_ns);
     for (unsigned i = 0; i < DPDK_RULES; i++) printf("%s%u",i?",":"",stats.matched[i]);
-    printf("]},");
+    /* Pass this exact rule snapshot to the PPE reducer. The parent
+     * removes it before publishing the monitor JSON. */
+    printf("],\"rule_bank\":\"");
+    const unsigned char *bank = (const unsigned char *)batch.rule;
+    for (unsigned i = 0; i < rule_count * sizeof(batch.rule[0]); i++)
+        printf("%02x", bank[i]);
+    printf("\"},");
 }

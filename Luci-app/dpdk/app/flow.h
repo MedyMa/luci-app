@@ -10,6 +10,7 @@ struct flow_stats {
 
 /* The monitor lives for one sample. No cache entry survives a rule reload. */
 void flow_init(void);
+int cx0_allowed(void);
 void flow_packet(int *fd, const unsigned char *p, unsigned captured, unsigned wire);
 void flow_flush(int *fd);
 void flow_report(void);

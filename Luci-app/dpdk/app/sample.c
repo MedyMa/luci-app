@@ -47,7 +47,7 @@ static int open_classifier(void)
             probe.frame[i].data[12] = pass ? 0x86 : 0x08;
             probe.frame[i].data[13] = pass ? 0xdd : 0x00;
         }
-        if (ioctl(fd, DPDK_CLASSIFY_VERIFIED, &probe) || probe.count != 8 ||
+        if (!cx0_allowed() || ioctl(fd, DPDK_CLASSIFY_VERIFIED, &probe) || probe.count != 8 ||
             probe.ipv4 != (pass ? 0 : 8) || probe.ipv6 != (pass ? 8 : 0) ||
             probe.arp || probe.tagged) {
             close(fd);
@@ -66,6 +66,10 @@ static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
     if (!n) return;
     struct counters expected = {0};
     for (unsigned i = 0; i < n; i++) classify_cpu(&b->frame[i], &expected);
+    if (*fd >= 0 && !cx0_allowed()) {
+        close(*fd);
+        *fd = -1;
+    }
     if (*fd >= 0) {
         int rc = ioctl(*fd, DPDK_CLASSIFY_VERIFIED, b);
         if (!rc && b->count == n &&
@@ -99,7 +103,7 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     unsigned count = 0;
     unsigned long long bytes = 0;
     flow_init();
-    int fd = open_classifier();
+    int fd = cx0_allowed() ? open_classifier() : -1;
     int verified = fd >= 0;
     uint64_t start = rte_get_timer_cycles(), hz = rte_get_timer_hz();
     while (!*quit && count < 65536 && rte_get_timer_cycles() - start < 2*hz) {

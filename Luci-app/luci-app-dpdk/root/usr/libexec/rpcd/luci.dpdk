@@ -990,6 +990,7 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
             else:
                 fcntl.ioctl(ledger, 0x40085278, struct.pack('=II', rx.fileno(), fresh))
         job['state'] = 'armed'
+        return True
     except (OSError, ValueError):
         job['state'] = 'refused'
 
@@ -1030,26 +1031,30 @@ def finish_probe(job, ledger, hardware, rx=None):
         pass  # The consumed request remains non-replayable.
 
 
-def arm_probe(ledger, rx, load, load_at):
+def arm_probe(ledger, rx, load, load_at, stopping):
     # The read-only ledger is always passive, including on the first
     # window. Only an opt-in module with a live RX epoch accepts this.
     if (ledger is None or rx is None or type(load) is not int or
             not 0 <= load < 95000 or load_at is None or
             not 0 <= time.monotonic() - load_at < 5):
-        return
+        return True  # No additional telemetry taken. Keep the normal sample gate.
     try:
         with open('/sys/module/mtkhnat/parameters/ps_flow_stride') as f:
             stride = int(f.read(16))
-        if stride < 16 or stride > 65536 or stride & (stride - 1):
-            return
-        # The preceding window's reading alone cannot arm a probe.
-        fresh = live_load()
-        if (type(fresh) is int and 0 <= fresh < 95000 and
-                0 <= time.monotonic() - load_at < 5):
-            import struct
-            fcntl.ioctl(ledger, 0x40085275, struct.pack('=II', rx.fileno(), fresh))
+    except (OSError, ValueError):
+        return True
+    if stride < 16 or stride > 65536 or stride & (stride - 1):
+        return True
+    # A fresh high/unknown reading also vetoes the ordinary classifier.
+    fresh = live_load()
+    if not sample_deadline(fresh, load_at) or stopping():
+        return False
+    try:
+        import struct
+        fcntl.ioctl(ledger, 0x40085275, struct.pack('=II', rx.fileno(), fresh))
     except (OSError, ValueError):
         pass
+    return True
 
 
 def save_clients(record, clients, review):
@@ -1074,6 +1079,13 @@ def save_clients(record, clients, review):
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def sample_deadline(load, load_at):
+    if (type(load) is not int or not 0 <= load < 95000 or load_at is None or
+            not 0 <= time.monotonic() - load_at < 5):
+        return 0
+    return int((load_at + 5) * 1_000_000_000)
 
 
 def monitor_loop(key):
@@ -1106,10 +1118,12 @@ def monitor_loop(key):
                 job = None
                 copies = rx = paths = ledger = raw = None
                 rx_state = 'local'
+                permitted = True
                 if key != MIRROR:
                     copies = observe(stack, '/sys/kernel/debug/hnat/mirror_copies')
                     # A fresh load reading is required for both optional windows.
-                    if type(load) is not int or load < 0 or time.monotonic() - load_at >= 5:
+                    if (type(load) is not int or load < 0 or load_at is None or
+                            not 0 <= time.monotonic() - load_at < 5):
                         rx_state = 'load_unknown'
                     elif load >= 95000:
                         rx_state = 'throttled'
@@ -1130,15 +1144,19 @@ def monitor_loop(key):
                     if not stopping:
                         job = take_probe(session)
                         if job:
-                            start_probe(job, ledger, rx if copies or 'token' in job else None,
-                                        load, load_at,
-                                        lambda: stopping)
+                            permitted = start_probe(
+                                job, ledger, rx if copies or 'token' in job else None,
+                                load, load_at, lambda: stopping)
                         else:
-                            arm_probe(ledger, rx, load, load_at)
+                            permitted = arm_probe(ledger, rx, load, load_at, lambda: stopping)
                 if stopping:
                     break
+                # Use the same boot clock in the child. An expired reading
+                # cannot become fresh again during EAL startup or a burst.
+                until = sample_deadline(load, load_at) if permitted else 0
+                env = dict(os.environ, MTK_CX0_UNTIL_NS=str(until))
                 child = stack.enter_context(subprocess.Popen(
-                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+                    cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
                 deadline = time.monotonic() + 5
                 try:
                     while not stopping:
@@ -1164,6 +1182,8 @@ def monitor_loop(key):
                 # Do not request that batch after cancellation or on failure.
                 if stopping:
                     break
+                if not until or time.monotonic_ns() >= until:
+                    paths = None  # Closing without reading avoids the L2 submission.
                 hardware = hardware_counts(copies, rx, paths)
                 if job:
                     finish_probe(job, ledger, hardware, rx)
