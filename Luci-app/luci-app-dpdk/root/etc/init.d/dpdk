@@ -15,6 +15,12 @@ start_service() {
 		IFS= read -r owner < "$file" || return 1
 		case "$owner" in mt7988-dma-v1|r4-mt7988-dma-v1) return 1 ;; esac
 	done
+	# Package postinst uses a plain start after stopping the old instance.
+	# Reuse the guarded boot path only for an enabled, saved monitor.
+	if [ "$#" -eq 0 ]; then
+		enabled && [ -f /etc/dpdk-monitor ] && [ ! -L /etc/dpdk-monitor ] || return 0
+		set -- restore
+	fi
 	if [ "$1" = restore ]; then
 		# One bounded, asynchronous attempt; never restart after a fault.
 		procd_open_instance restore
