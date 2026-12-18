@@ -74,7 +74,22 @@ def selector(src):
     return int.from_bytes(ipaddress.IPv4Address(src).packed, 'little')
 
 
-def router(src):
+def ordinary(state):
+    check(state['backend']==1 and not any(state[k] for k in
+          ('armed','owned','fault','split','restore','bound')), 'split not idle')
+
+
+def stock_binding(state,src):
+    ordinary(state)
+    check(all(type(state.get(k)) is int for k in ('stock','ingress','target','sender',
+          'members','engine','index','binding','mdb','epoch')) and
+          state['stock']==state['members']==1 and state['ingress'] in (8,9,13) and
+          state['sender']==int(ipaddress.IPv4Address(src)) and state['target']==10 and
+          0 <= state['engine'] <= 2 and state['index']>=0 and state['binding']>0,
+          'no single-listener WDMA to TDMA binding for this source')
+
+
+def router(src, passive=False):
     check(os.geteuid()==0, 'root required')
     rpc=runpy.run_path(RPC)['train_request'].__globals__
     if 'asm_source' not in rpc['train_request'].__code__.co_varnames:
@@ -85,12 +100,38 @@ def router(src):
         session=healthy(rpc)
         now=rpc['live_load']()
         check(type(now) is int and 0 <= now < 95000,'NPU load unknown or high')
-        check(rpc['probe_gate'](rpc['current_sample'](rpc['service']()[1]),rpc['ppe_snapshot']())=='ready',
-              'PPE unavailable, busy, quarantined or high load')
+        if not passive:
+            check(rpc['probe_gate'](rpc['current_sample'](rpc['service']()[1]),rpc['ppe_snapshot']())=='ready',
+                  'PPE unavailable, busy, quarantined or high load')
         job=rpc['probe_read'](session)
         check(not job or job['state'] not in ('running','queued'),'diagnostic busy')
         old=get_state()
         check(not any(old[k] for k in ('armed','owned','fault','split','restore')),'session active or fault')
+        if passive:
+            # Use only ordinary MDB membership and the normal stock consumer.
+            # Do not reserve PPE slots or change the global PPSE mapping.
+            ordinary(old)
+            check('stock' in old, 'requires HNAT stock binding readback')
+            emit(dict(state='warmup',source=src,mode='stock'))
+            until=time.monotonic()+6
+            while True:
+                before=get_state()
+                ordinary(before)
+                check(old['epoch']==before['epoch'], 'split changed during warmup')
+                if before.get('stock') and before.get('sender')==int(ipaddress.IPv4Address(src)):
+                    break
+                check(time.monotonic()<until,'no live WDMA to TDMA binding during warmup')
+                time.sleep(.05)
+            stock_binding(before,src)
+            healthy(rpc,session)
+            result=rpc['train_request'](asm_source=selector(src))
+            check(result.get('asm_source')==selector(src),'not an ASM observation')
+            healthy(rpc,session)
+            end=get_state()
+            stock_binding(end,src)
+            check(before==end,'stock binding changed during measurement')
+            emit(dict(result,mode='stock',before=before,after=end))
+            return
         set_state(src)
         try:
             until=time.monotonic()+6
@@ -133,7 +174,7 @@ def router(src):
         emit(dict(result, before=state, after=end, released=True))
 
 
-def send(src,path):
+def send(src,path,passive=False):
     import sequence as train
     import socket
     import select
@@ -157,7 +198,10 @@ def send(src,path):
                     sock.send(b'WARM'+bytes(60))
             raw,buf=buf.split(b'\n',1)
             return json.loads(raw)
-        check(line(time.monotonic()+15)==dict(state='warmup',source=src), 'wrong source or no arm')
+        ready=dict(state='warmup',source=src)
+        if passive:
+            ready['mode']='stock'
+        check(line(time.monotonic()+15)==ready, 'wrong source or no arm')
         ack=line(time.monotonic()+14,True)
         check(ack['state']=='armed' and type(ack['token']) is int and 0<ack['token']<2**32,
               'invalid arm')
@@ -171,7 +215,11 @@ def send(src,path):
         check(progress.get('state')=='rx-progress', 'no independent RX progress')
         print(json.dumps(progress),file=report,flush=True)
         row=line(time.monotonic()+4)
-        check(row['token']==ack['token'] and row['released'] is True,'wrong seal or no cleanup')
+        check(row['token']==ack['token'], 'wrong seal')
+        if passive:
+            check(row.get('mode')=='stock' and 'released' not in row,'wrong route mode')
+        else:
+            check(row['released'] is True and 'mode' not in row,'wrong mode or no cleanup')
         print(json.dumps(row),file=report,flush=True)
 
 
@@ -226,17 +274,38 @@ def compare(sent,sfp,lan,report):
             {k:r.get(k) for k in ('token','seq','side','size','sha256')}==
             train.receipt(token,i,train.packet(token,i),side) for i,r in enumerate(rows))
     check(ordered(sent,'tx'),'incorrect sender sequence')
-    plan(row['before'],src)
-    check(row['before']==row['after'] and row['released'] is True,'flow changed or not released')
-    check(all(r['source']==src for r in sent+sfp+lan),'sender changed')
+    rings=window.get('rings')
+    if rings is not None:
+        check(all(type(rings[k]) is int and 0<=rings[k]<16
+                  for k in ('frames','wdma','copies','marked','crx','drx')) and
+              rings['marked'] and rings['copies']==rings['marked'] and
+              not (rings['copies'] & ~rings['wdma'] or rings['wdma'] & ~rings['frames']),
+              'inconsistent ASM receipt masks')
+    if sfp is None:
+        check(row.get('mode')=='stock' and 'released' not in row, 'split result in stock test')
+        stock_binding(row['before'],src)
+        check(row['before']==row['after'], 'stock binding changed')
+        check(rings is not None, 'missing per-ring WDMA and TDMA evidence')
+        targets=[('wired',lan)]
+    else:
+        plan(row['before'],src)
+        check('mode' not in row and row['before']==row['after'] and row['released'] is True,
+              'flow changed or not released')
+        targets=[('sfp',sfp),('lan',lan)]
     seen={src}
-    for role,rows in [('sfp',sfp),('lan',lan)]:
+    for role,rows in targets:
+        check(all(r['source']==src for r in sent+rows),'sender changed')
         check(rows and all(r['role']==role and r['local']==rows[0]['local'] for r in rows),
               role+' missing or mixed receivers')
         local=address(rows[0]['local'])
         check(local not in seen,'receiver reused')
         seen.add(local)
         check(ordered(rows,'rx'),role+' order, count or payload mismatch')
+    if sfp is None:
+        return dict(scope='stock ASM reception',source=src,wired=32,tdma=32,
+                    generation=row['generation'],rings=rings,wdma=row['before']['ingress'],
+                    ppe=row['before']['engine'],split_verified=False,
+                    unicast_verified=False)
     return dict(scope='one ASM train',source=src,wdma=row['before']['sp'],
                 ppe=row['before']['ppe'],direct_gdm=3 if row['before']['mask']==0x88000 else 2,
                 sfp=32,lan=32,tdma=32,released=True,unicast_verified=False)
@@ -246,28 +315,35 @@ if __name__=='__main__':
     a=argparse.ArgumentParser()
     sub=a.add_subparsers(dest='cmd',required=True)
     p=sub.add_parser('router')
+    p.add_argument('--stock',action='store_true',help='observe without arming the PPE split')
     p.add_argument('source',type=address)
     p=sub.add_parser('send')
+    p.add_argument('--stock',action='store_true')
     p.add_argument('source',type=address)
     p.add_argument('report')
     p=sub.add_parser('receive')
-    p.add_argument('role',choices=('sfp','lan'))
+    p.add_argument('role',choices=('sfp','lan','wired'))
     p.add_argument('local',type=address)
     p.add_argument('source',type=address)
     p=sub.add_parser('compare')
     p.add_argument('files',nargs=4,metavar='LOG')
+    p=sub.add_parser('compare-stock')
+    p.add_argument('files',nargs=3,metavar='LOG')
     args=a.parse_args()
     try:
         if args.cmd=='router':
-            router(args.source)
+            router(args.source,args.stock)
         elif args.cmd=='send':
-            send(args.source,args.report)
+            send(args.source,args.report,args.stock)
         elif args.cmd=='receive':
             receive(args.local,args.source,args.role)
         else:
             def read(path):
                 with open(path,encoding='utf8') as f:
                     return [json.loads(line) for line in f]
-            emit(compare(*(read(x) for x in args.files)))
+            files=[read(x) for x in args.files]
+            if args.cmd=='compare-stock':
+                files.insert(1, None)
+            emit(compare(*files))
     except (OSError,ValueError,KeyError,TypeError,IndexError,ImportError) as e:
         sys.exit(str(e))

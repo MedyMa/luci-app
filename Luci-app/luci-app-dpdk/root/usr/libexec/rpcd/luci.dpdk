@@ -784,7 +784,7 @@ def probe_read(session):
         return None
     try:
         with open(PROBE) as f:
-            job = json.loads(f.read(1025))
+            job = json.loads(f.read(1537))
         if (isinstance(job, dict) and job.get('session') == session and
                 type(job.get('stamp')) is int and isinstance(job.get('state'), str)):
             age = int(time.monotonic() * 1000) - job['stamp']
@@ -914,8 +914,11 @@ def unicast_result(job, rx, hardware):
     if rx is None or not t or t.get('stride', 1) != 1:
         return
     try:
-        gen, size, up, down, peer, partial, rejected, tcp, udp = struct.unpack(
-            '=9I', fcntl.ioctl(rx.fileno(), 0x8024527d, bytes(36)))
+        if job.get('rule_count'):
+            values = struct.unpack('=27I', fcntl.ioctl(rx.fileno(), 0x806c527d, bytes(108)))
+        else:
+            values = struct.unpack('=9I', fcntl.ioctl(rx.fileno(), 0x8024527d, bytes(36)))
+        gen, size, up, down, peer, partial, rejected, tcp, udp = values[:9]
         n = up + down + peer
         if (not 0 < gen < 0xffffffff or gen != t.get('generation') or
                 not n <= t['wdma'] <= t['frames'] <= t['attempts'] <= 2048 or
@@ -925,6 +928,16 @@ def unicast_result(job, rx, hardware):
                 tcp + udp > min(n, t['wifi_ipv4'] + t['wifi_ipv6']) or
                 partial != t['partial'] or rejected != t['rejected']):
             return
+        if job.get('rule_count') and n:
+            count = job['rule_count']
+            hits, sizes = values[9:18], values[18:]
+            if (not 1 <= count <= 8 or any(hits[count+1:]) or sum(hits) != tcp + udp or
+                    any(not 16*f <= b <= 1600*f for f, b in zip(hits, sizes)) or
+                    not 16*(n-tcp-udp) <= size-sum(sizes) <= 1600*(n-tcp-udp)):
+                return
+            # The first bin contains unmatched TCP/UDP. Non-IP traffic,
+            # short headers and fragments have no application assignment.
+            job['rx_rules'] = dict(frames=hits[:count+1], bytes=sizes[:count+1])
         limited = partial or rejected or t['limit_rings'] or t.get('unchecked_moved') or (
             not t['attempts'] and t.get('moved_rings'))
         job.update(state=('limited' if limited else 'unobserved' if not t['attempts']
@@ -1032,6 +1045,7 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
     try:
         # Do not retry on a restarted worker or a mode change during
         # the potentially slow telemetry read.
+        rules, bank = ppe_rules() if job.get('unicast') else (None, None)
         fresh = live_load()
         now = time.monotonic()
         if (type(fresh) is not int or not 0 <= fresh < 95000 or
@@ -1058,6 +1072,16 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
                     if type(source) is not int or not 0 < source < 2**32 or job.get('unicast'):
                         return
                     fcntl.ioctl(rx.fileno(), 0x400c527a, struct.pack('=III', token, fresh, source))
+                elif rules:
+                    import errno
+                    header = struct.pack('=II', token, fresh)
+                    try:
+                        fcntl.ioctl(rx.fileno(), 0x40c8527c, header + bank)
+                        job['rule_count'] = len(rules)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOTTY:
+                            raise
+                        fcntl.ioctl(rx.fileno(), 0x4008527c, header)
                 else:
                     cmd = 0x4008527c if job.get('unicast') else 0x4008527a
                     fcntl.ioctl(rx.fileno(), cmd, struct.pack('=II', token, fresh))
@@ -1147,9 +1171,22 @@ def finish_probe(job, ledger, hardware, rx=None):
             job['window'][key] = job.pop('rx_copy')
         if rx is not None:
             try:
-                gen, crx, drx, batches = struct.unpack('=4I', fcntl.ioctl(rx.fileno(), 0x80105276, bytes(16)))
+                import errno
+                try:
+                    values = struct.unpack('=8I', fcntl.ioctl(rx.fileno(), 0x80205276, bytes(32)))
+                except OSError as exc:
+                    if exc.errno != errno.ENOTTY:
+                        raise
+                    values = struct.unpack('=4I', fcntl.ioctl(rx.fileno(), 0x80105276, bytes(16)))
+                gen, crx, drx, batches = values[:4]
                 if gen == t['generation'] and (crx | drx) < 16:
                     job['window']['cx0_batches'] = batches
+                    if len(values) == 8:
+                        frames, wdma, copies, marked = values[4:]
+                        if (frames < 16 and not (wdma & ~frames or copies & ~wdma or marked & ~copies)
+                                and bool(frames) == bool(t.get('frames')) and bool(wdma) == bool(t.get('wdma'))):
+                            job['window']['rings'] = dict(crx=crx, drx=drx, frames=frames,
+                                                          wdma=wdma, copies=copies, marked=marked)
             except (OSError, AttributeError, ValueError, struct.error):
                 pass  # Older RX drivers only return cursor masks.
     try:

@@ -276,6 +276,26 @@ r49 配合 NPU r45 在同一核验窗口内处理到达原厂 TDMA 的普通无�
 IPv4 UDP 47987 到 239.255.79.88 端口 47988，按来源及组播 MAC 匹配。
 该模式只统计合格序列，结果放在 window.asm_copy，不能用于单播验收。
 
+### 单接收端核对原厂 TDMA
+
+r50 配套 NPU r46 和 HNAT 组播绑定回读。在隔离的标准 BPI-R4 上，使用现有
+LAN/WAN 旁路、1:1 RX、HNAT 记账和 TOPS 组播后端。无线发送端和有线接收端需要
+在同一无标签网桥，启用组播侦听，只有一个 DSA 或直连 SFP 接收端加入该组。
+保留独立管理通道。将 multicast.py 放到备机 /tmp，两端将 sequence.py 放在脚本旁。
+示例中有线端先启动接收，Wi-Fi 端再启动 SSH 管道。收齐日志后执行最后一条。
+
+    python3 multicast.py receive wired 192.168.4.5 192.168.4.3 > wired.jsonl
+    ssh -T test-router python3 -B /tmp/multicast.py router --stock 192.168.4.3 | python3 multicast.py send --stock 192.168.4.3 stock.jsonl > sent.jsonl
+    python3 multicast.py compare-stock sent.jsonl wired.jsonl stock.jsonl
+
+该命令只读取 wdma_tdma_mcast，通过现有监测进程申请一次接收窗口。测试流量会触发
+正常的 MDB 学习和硬件建流。开始和结束均须命中同一 WDMA 来源、单订阅者、
+PPE 槽位、绑定代次和 TDMA 目标端口 10。超时先查后端、网桥 MDB 及 HNAT 资格。
+三份日志核对本次请求、32 个序号、原包载荷哈希、接收环和分块处理回执。
+结果只针对该组播序列。不能据此认定独立分叉、普通单播覆盖或长期无丢包。
+
+### 双接收端分流验证
+
 tools/s07/multicast.py 仅用于隔离的标准 BPI-R4 备机，不安装到固件。
 需要 NPU r45、DPDK r49、启用 HNAT 记账和组播后端、无 VLAN 的同一网桥、
 独立管理通道及两个实际订阅者。示例中 Wi-Fi 端为 192.168.4.3，
@@ -380,3 +400,18 @@ hash-miss（通过筛选但未被 1/16 哈希选中）。旧内核没有此字�
 
 配套 RX r44 的 observe-unicast 对已到达 TDMA 且二层头完整的短单播帧也执行分块核验，
 例如无线侧未补齐到 60 字节的 IPv4 TCP ACK。只处理当前描述符已有的字节。
+
+
+### 原厂 RX 任务内的规则处理
+
+r50 的本机 observe-unicast 在有有效规则时提交当前规则副本。r46 对已经到达
+TDMA 的无线单播私有首块匹配目的前缀、协议和目的端口，按首条命中计数。
+仅完整、通过复核的 TCP/UDP 帧进入 rx_rules，frames 和 bytes 的首项为未命中，
+其后按规则顺序排列。字节取 TDMA 帧长。分片、首块中缺少完整传输头的帧等归入
+other。规则来自启动该次核验时的快照，不能按后来编辑的规则解释。旧内核继续
+使用原命令，缺少规则或没有完成复制时不返回 rx_rules。
+
+window.rings 的 crx、drx、frames、wdma、copies、marked 分别是消费位置变化、
+生产位置变化、已确认帧、无线相关帧、已完成复制及有效测试帧的环位图。
+最低位为环 0。整圈回绕可能没有位置变化。位图只对当次已封存窗口有效。
+CX0 批次数仅表示该窗口内有已核验应答。上述结果不进入 Traffic 计量和 LuCI 页面。

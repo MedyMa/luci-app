@@ -123,7 +123,20 @@ def compare(sent, received, report, direction, *, request=None, progress=None):
                 not 16*n <= size <= 1600*n):
             raise ValueError('inconsistent unicast counters')
         total = dict(frames=n, bytes=size, other_frames=n-row['marked']+row['corrupt'])
-    return dict(unicast_copy=total, original_matches=original, receiver_ordered=r==s,
+    rings = window.get('rings') if complete and isinstance(window, dict) else None
+    if rings is not None:
+        if (not isinstance(rings, dict) or (total is None and row['tdma']) or
+                not all(type(rings.get(k)) is int and 0 <= rings[k] < 16
+                        for k in ('frames','wdma','copies','marked','crx','drx')) or
+                rings['marked'] & ~rings['copies'] or rings['copies'] & ~rings['wdma'] or
+                rings['wdma'] & ~rings['frames'] or
+                any(bool(rings[key]) != bool(count) or bin(rings[key]).count('1') > count
+                    for key, count in (('frames', row['tdma']), ('wdma', row['wdma']),
+                                       ('copies', total['frames'] if total else 0), ('marked', row['marked'])))):
+            raise ValueError('inconsistent unicast ring masks')
+        if any(window.get(k) for k in ('partial','rejected','limit_rings','unchecked_moved')):
+            raise ValueError('incomplete unicast observation')
+    return dict(unicast_copy=total, rings=rings, original_matches=original, receiver_ordered=r==s,
                 receiver_payloads_verified=bool(r) and payload_ok,
                 window_status=binding, tdma_matches=copy if complete else None,
                 state=row['state'], generation=row['generation'], direction=direction,
