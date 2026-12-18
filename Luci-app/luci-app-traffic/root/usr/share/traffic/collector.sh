@@ -409,7 +409,7 @@ init_state() {
         # flow from zero once.
         rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" \
               "$STATE_DIR/stat.tsv" "$STATE_DIR/ac.tsv" \
-              "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" \
+              "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" "$STATE_DIR/acct.ct-overlap" \
               "$STATE_DIR/wan.abs" "$STATE_DIR/wan.tsv" "$STATE_DIR/wan.delta"
         # the counters these snapshots were taken from are gone, so they would
         # only produce a clamped-to-zero delta for the hour they are lost in
@@ -651,15 +651,13 @@ poll_ct() {
         -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
         -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" \
         -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
-        -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@"); then
-        if mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
-            CT_CONTIGUOUS=1
-            WINDOW_OK=1
-        else
-            CT_NEW_CPS=
-        fi
+        -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@") &&
+       mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
+        CT_CONTIGUOUS=1
+        WINDOW_OK=1
     else
-        # Keep the previous baseline, so the next valid round spans this gap.
+        # Never classify a delta if the next scan will reuse its baseline.
+        CT_NEW_CPS=
         rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
         printf '{"available":false,"coverage":"incomplete_snapshot","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new"
     fi
@@ -985,9 +983,10 @@ read_client_counters() {
         return 0
     fi
     : > "$STATE_DIR/acct_delta.tsv" || return 0
+    : > "$STATE_DIR/acct.total.new" || return 0
 
     awk -F'\t' -v abs="$STATE_DIR/acct.abs" -v cum="$STATE_DIR/acct.tsv" \
-        -v dl="$STATE_DIR/acct_delta.tsv" '
+        -v nextcum="$STATE_DIR/acct.total.new" -v dl="$STATE_DIR/acct_delta.tsv" '
         BEGIN {
             while ((getline l < abs) > 0) { split(l, f, "\t"); old[f[1] "|" f[2]] = f[3] + 0 }
             close(abs)
@@ -1009,10 +1008,8 @@ read_client_counters() {
                 td[ip] += down[ip]; tu[ip] += up[ip]
                 if (down[ip] + up[ip] > 0) printf "%s\t%.0f\t%.0f\n", ip, down[ip], up[ip] > dl
             }
-            for (ip in td) printf "%s\t%.0f\t%.0f\n", ip, td[ip], tu[ip] > cum
+            for (ip in td) printf "%s\t%.0f\t%.0f\n", ip, td[ip], tu[ip] > nextcum
         }' "$STATE_DIR/acct.new" 2>/dev/null || return 0
-    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 0
-
     # One monotonically increasing client ledger across nft/conntrack
     # changes. Merge only this round, never replace history with nft totals.
     awk -F'\t' -v old="$STATE_DIR/clients.tsv" '
@@ -1026,8 +1023,26 @@ read_client_counters() {
         { total[$1]+=$2+$3; down[$1]+=$2; up[$1]+=$3 }
         END { for (ip in total) if (total[ip]>0)
             printf "%s\t%.0f\t%.0f\t%.0f\n", ip, total[ip], down[ip], up[ip] }
-    ' "$STATE_DIR/acct_delta.tsv" > "$STATE_DIR/clients.new" &&
-        mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv" && ACCT_ON=1
+    ' "$STATE_DIR/acct_delta.tsv" > "$STATE_DIR/clients.new" || return 0
+    # A later CT snapshot can span several nft rounds. Remember the
+    # directions already billed, even if the collector restarts in the gap.
+    if [ "${CT_CONTIGUOUS:-0}" != 1 ] && [ -s "$STATE_DIR/acct_delta.tsv" ]; then
+        local guard="$STATE_DIR/acct.ct-overlap"
+        [ -e "$guard" ] || : > "$guard" || return 0
+        awk -F'\t' '
+            $2 > 0 { down[$1]=1 }
+            $3 > 0 { up[$1]=1 }
+            { seen[$1]=1 }
+            END { for (ip in seen) print ip "\t" down[ip]+0 "\t" up[ip]+0 }
+        ' "$guard" "$STATE_DIR/acct_delta.tsv" > "$guard.new" || return 0
+        mv -f "$guard.new" "$guard" || return 0
+    fi
+    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 0
+    mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv" || return 0
+    ACCT_ON=1
+    # A failed diagnostic update must never switch billing back to CT.
+    mv -f "$STATE_DIR/acct.total.new" "$STATE_DIR/acct.tsv" ||
+        log "could not publish nft summary"
     return 0
 }
 
@@ -1208,6 +1223,14 @@ EOF
 
 # ---------------------------------------------------------------- attribution
 classify() {
+    local guard=
+    if [ "${CT_CONTIGUOUS:-0}" = 1 ] && [ -f "$STATE_DIR/acct.ct-overlap" ]; then
+        guard="$STATE_DIR/acct.ct-overlap"
+        if [ "$ACCT_ON" = 1 ] || [ ! -s "$STATE_DIR/flow.delta" ]; then
+            rm -f "$guard"
+            guard=
+        fi
+    fi
     if [ ! -s "$STATE_DIR/flow.delta" ]; then
         # No traffic this round is a fact worth recording: the series keeps a
         # point for it, so a quiet spell reads as zero rather than as a gap.
@@ -1221,7 +1244,7 @@ classify() {
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
         -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
-        -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" -v self="$CFG_SELF" -v acct="$ACCT_ON" '
+        -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" '
     '"$DNSKEY_AWK"'
     # A shared address is not evidence for whichever site resolved last.
     # Retain aliases only when their displayed kind and label agree.
@@ -1280,6 +1303,15 @@ classify() {
         return "Other"
     }
     BEGIN {
+        if (guard != "") {
+            while ((getline l < guard) > 0) {
+                split(l, f, "\t")
+                client=dnskey(tolower(f[1]))
+                if (f[2]+0) skipdown[client]=1
+                if (f[3]+0) skipup[client]=1
+            }
+            close(guard)
+        }
         # the router own LAN addresses: a flow sourced by one of them is the
         # box talking (mostly the outbound connections of a local proxy), not a
         # client, so it belongs with the tunnel rather than in the client list
@@ -1361,7 +1393,17 @@ classify() {
                 next
             }
         }
-        cb[src] += t; cdown[src] += d; cup[src] += u
+        # Never offset CT bytes with nft bytes measured at another layer.
+        # Only the client ledger can overlap. Applications remain CT-only.
+        if (!acct) {
+            cu=u; cd=d
+            if (guard != "") {
+                client=dnskey(tolower(src))
+                if (client in skipup) cu=0
+                if (client in skipdown) cd=0
+            }
+            cb[src] += cu+cd; cdown[src] += cd; cup[src] += cu
+        }
 
         dom=""; kind="transport"; site=""; evidence="transport"
         if (outbound && k[7]=="z:0") {
@@ -1445,6 +1487,10 @@ classify() {
             printf "%s\t%s\t%.0f\n", zp[1], zp[2], ac[z] > acnew
         }
     }' "$STATE_DIR/flow.delta" || return 1
+    if [ -n "$guard" ]; then
+        rm -f "$guard"
+        log "client accounting: excluded directions already billed during conntrack gap"
+    fi
     [ -f "$STATE_DIR/pins.new" ] && mv -f "$STATE_DIR/pins.new" "$STATE_DIR/pins.tsv"
     [ -f "$STATE_DIR/ac.new" ] && mv -f "$STATE_DIR/ac.new" "$STATE_DIR/ac.tsv"
     [ -f "$STATE_DIR/sample.new" ] && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
@@ -2107,7 +2153,8 @@ run() {
     # the service is not running.  Without it, a collector that starts and then
     # stalls in its first round looks identical to one that never started, which
     # is the state that is hardest to tell apart from the outside.
-    account_clients
+    # Only consume nft counters after poll_ct. Consuming the recovery
+    # baseline here would leave the first poll without a client delta.
     # The interface counters are read before anything publishes a snapshot, so
     # that even the very first one carries the total the box really carried
     # rather than an empty one the page would have to explain.

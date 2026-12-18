@@ -119,6 +119,15 @@ available sources. Counters remain available when observations fail.
    including hardware writeback where available. PPE and DPDK diagnostics
    are separate observations and never increase the WAN or application totals.
 
+   The collector publishes a connection delta only after saving its new
+   baseline. After a counter outage, the first successful nft read sets
+   a fresh baseline and conntrack covers that round when available.
+   If nft counted traffic while conntrack was unavailable and the collector
+   then switches to conntrack, the recovered delta can overlap earlier bills.
+   For that one scan it skips only the client addresses and directions nft
+   already counted. This can undercount new bytes in an inseparable interval.
+   Application totals still use the full conntrack delta.
+
 ### Identity and coverage
 
 The observer listens on the LAN device without promiscuous mode. A kernel filter
