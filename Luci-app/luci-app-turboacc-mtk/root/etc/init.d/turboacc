@@ -34,31 +34,47 @@ load_hnat_module() {
 	hnat_module_loaded || try_modprobe "mtkhnat" "mediatek_hnat"
 }
 
-# The two maintained MT7988 sources use different hnat_setting command IDs.
-# Prefer the driver's declared ABI; keep compatibility with existing images.
+# A backported HNAT can use different IDs on the same kernel release.
+# Prefer the running driver. Never reinterpret an unknown declared ABI.
 hnat_setting_command_ids() {
 	local hnat_path="${1:-/sys/kernel/debug/hnat}"
 	local abi schema
 
 	HNAT_IPV6_CMD=
 	HNAT_BIND_RATE_CMD=
-	if [ -r "$hnat_path/control_abi" ]; then
+	if [ -e "$hnat_path/control_abi" ]; then
 		abi=$(cat "$hnat_path/control_abi" 2>/dev/null) || return 1
 		schema=$(printf '%s\n' "$abi" | sed -n 's/^schema=//p')
 		[ "$schema" = 1 ] || return 1
 		HNAT_IPV6_CMD=$(printf '%s\n' "$abi" | sed -n 's/^ipv6_command=//p')
 		HNAT_BIND_RATE_CMD=$(printf '%s\n' "$abi" | sed -n 's/^bind_rate_command=//p')
 	else
+		# Require positive evidence before writing on pre-ABI firmware.
 		case "$(uname -r)" in
-		6.6.*) HNAT_IPV6_CMD=8; HNAT_BIND_RATE_CMD=11 ;;
-		6.12.*) HNAT_IPV6_CMD=11; HNAT_BIND_RATE_CMD=1 ;;
+		6.6.*|6.12.*) ;;
 		*) return 1 ;;
 		esac
+		if [ -e "$hnat_path/fallback_stats" ] || [ -e "$hnat_path/roaming" ] ||
+		   [ -e "$hnat_path/flow_deltas" ]; then
+			[ -e "$hnat_path/fallback_stats" ] && [ -e "$hnat_path/roaming" ] &&
+				[ -e "$hnat_path/flow_deltas" ] || return 1
+			[ ! -e "$hnat_path/mcast_hook_toggle" ] && [ ! -e "$hnat_path/l2br_toggle" ] &&
+				[ ! -e "$hnat_path/dpi_using" ] || return 1
+			HNAT_IPV6_CMD=8
+			HNAT_BIND_RATE_CMD=11
+		elif [ -e "$hnat_path/mcast_hook_toggle" ] &&
+		     [ -e "$hnat_path/l2br_toggle" ] && [ -e "$hnat_path/dpi_using" ]; then
+			HNAT_IPV6_CMD=11
+			HNAT_BIND_RATE_CMD=1
+		else
+			return 1
+		fi
 	fi
-
 	case "$HNAT_IPV6_CMD:$HNAT_BIND_RATE_CMD" in
 	8:11|11:1) return 0 ;;
 	esac
+	HNAT_IPV6_CMD=
+	HNAT_BIND_RATE_CMD=
 	return 1
 }
 
