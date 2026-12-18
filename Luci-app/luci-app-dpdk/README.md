@@ -266,6 +266,33 @@ policy_review 只在窗口两端的分流保护状态相同且启用、CX0 复�
 只能核对原包，缺少独立证据时 tdma_matches 为 null，train_matches 为 false。
 这项核对不能区分在当前窗口重放的相同 token 和相同内容的旧报文，也不能证明原生硬件分叉。
 
+r49 配合 NPU r45 在同一核验窗口内处理到达原厂 TDMA 的普通无线单播与测试序列。
+每帧只做一次分块复制，序列核验复用同一份数据。命令行的 window.unicast_copy
+给出完成复制的帧数和字节，包含已核验的测试帧，不能相加。配套 Mac 工具只在完整、
+同代的窗口里给出 unicast_copy，other_frames 是扣除测试帧（含重复）后的其余帧数。
+旧驱动、空闲、超限或证据不全时该汇总可为空。原包送达仍需独立接收端确认。
+这项功能不配置 WDMA 分叉，不改变队列所有权，也不加载第二套接管固件。
+隔离组播工具另用带来源的请求和独立回执。仅处理无 VLAN 的 WDMA 入站
+IPv4 UDP 47987 到 239.255.79.88 端口 47988，按来源及组播 MAC 匹配。
+该模式只统计合格序列，结果放在 window.asm_copy，不能用于单播验收。
+
+tools/s07/multicast.py 仅用于隔离的标准 BPI-R4 备机，不安装到固件。
+需要 NPU r45、DPDK r49、启用 HNAT 记账和组播后端、无 VLAN 的同一网桥、
+独立管理通道及两个实际订阅者。示例中 Wi-Fi 端为 192.168.4.3，
+SFP 和 LAN 端分别为 192.168.4.4、192.168.4.5。按实际地址替换。
+先在两个接收端各运行对应命令，再从 Wi-Fi 端通过已认证 SSH 启动路由端。
+将 multicast.py 放到备机 /tmp，端点保留同目录的 sequence.py。
+
+    python3 multicast.py receive sfp 192.168.4.4 192.168.4.3 > sfp.jsonl
+    python3 multicast.py receive lan 192.168.4.5 192.168.4.3 > lan.jsonl
+    ssh -T test-router python3 -B /tmp/multicast.py router 192.168.4.3 | python3 multicast.py send 192.168.4.3 router.jsonl > sent.jsonl
+    python3 multicast.py compare sent.jsonl sfp.jsonl lan.jsonl router.jsonl
+
+路由端临时启用已有的 wdma_tdma_mcast 双出口，结束后撤销。异常断线时
+内核会话期限为 30 秒，检查 /sys/module/mtkhnat/parameters/wdma_tdma_mcast
+的 armed、owned、split、restore、fault 均为零后再继续。两端监听 50 秒，
+完成后汇集四份记录执行最后一条命令。
+
 测试目的端口 47988。UDP 载荷为 ASCII TD，随后依次是小端 uint32 的非零 token、
 序号 0..31、载荷字节数 L。序号从 0 起，L 依次循环取 50、126、510、1402。
 剩余每个小端 uint32 为

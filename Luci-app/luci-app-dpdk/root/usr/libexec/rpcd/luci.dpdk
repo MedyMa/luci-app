@@ -824,7 +824,7 @@ def probe_status(record, hw):
     job = probe_read(session)
     if job and job['state'] in ('queued', 'running'):
         gate = 'busy'
-    if job and job.get('unicast'):
+    if job and (job.get('unicast') or 'asm_source' in job):
         job = None  # Local-only counters do not belong in LuCI status.
     if job and 'token' in job:
         job.pop('token')
@@ -837,7 +837,12 @@ def probe_status(record, hw):
     return dict(gate=gate, last=job)
 
 
-def train_request(unicast=False):
+def train_request(unicast=False, *, asm_source=None):
+    # The isolated HNAT split tool supplies a network-order IPv4 byte
+    # sequence packed as a little-endian word. No public RPC or auto-arm.
+    if asm_source is not None and (unicast or type(asm_source) is not int or
+                                   not 0 < asm_source < 2**32):
+        raise ValueError('无效组播来源')
     # Optional framing on this local CLI stream only. Keep legacy two-line output.
     request = None if unicast else os.environ.get('S07_REQUEST_ID')
     if request is not None and not re.fullmatch('[0-9a-f]{32}', request):
@@ -870,12 +875,14 @@ def train_request(unicast=False):
             job['request_id'] = request
         if unicast:
             job['unicast'] = True
+        if asm_source is not None:
+            job['asm_source'] = asm_source
         probe_write(job)
     announced = False
     while time.monotonic() * 1000 - stamp < PROBE_TTL + 6000:
         row = probe_read(session)
         if (not row or row.get('token') != token or row['stamp'] != stamp or
-                row.get('request_id') != request):
+                row.get('request_id') != request or row.get('asm_source') != asm_source):
             raise ValueError('监测会话已变化')
         if not unicast and row.get('armed') and row['state'] == 'running' and not announced:
             ack = dict(token=token, state='armed')
@@ -942,8 +949,19 @@ def train_result(job, rx, hardware):
     if rx is None or not t or t.get('stride', 1) != 1:
         return
     try:
-        gen, token, marked, corrupt, up, down, peer = struct.unpack(
-            '=7I', fcntl.ioctl(rx.fileno(), 0x801c527b, bytes(28)))
+        if 'asm_source' in job:
+            values = struct.unpack('=10I', fcntl.ioctl(rx.fileno(), 0x8028527b, bytes(40)))
+            if not values[9] or values[9] != job['asm_source']:
+                return
+        else:
+            import errno
+            try:
+                values = struct.unpack('=9I', fcntl.ioctl(rx.fileno(), 0x8024527b, bytes(36)))
+            except OSError as exc:
+                if exc.errno != errno.ENOTTY:
+                    raise
+                values = struct.unpack('=7I', fcntl.ioctl(rx.fileno(), 0x801c527b, bytes(28)))
+        gen, token, marked, corrupt, up, down, peer = values[:7]
         count = bin(up | down | peer).count('1')
         if (not 0 < gen < 0xffffffff or gen != t.get('generation') or token != job['token'] or
                 not 0 <= t['wdma'] <= t['frames'] <= t['attempts'] <= 2048 or
@@ -954,6 +972,17 @@ def train_result(job, rx, hardware):
                 bin(down).count('1') > t['to_wdma'] - t['both'] or
                 bin(peer).count('1') > t['both']):
             return
+        if len(values) >= 9:
+            n, size = values[7:9]
+            if 'asm_source' in job and (down or peer or n != marked-corrupt):
+                return
+            rest = t['wdma'] - n
+            if (not marked-corrupt <= n <= t['wdma']-corrupt or
+                    not 16*n <= size <= 1600*n or
+                    not 16*rest <= t['wifi_bytes']-size <= 1600*rest):
+                return
+            if t['frames']:
+                job['rx_copy'] = dict(frames=n, bytes=size)
         limited = bool(t['limit_rings'] or t['rejected'] or t.get('partial') or t.get('unchecked_moved') or
                        (not t['attempts'] and t.get('moved_rings')))
         job.update(state=('limited' if limited else 'unobserved' if not t['attempts']
@@ -1024,8 +1053,14 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
                 token = job['token']
                 if type(token) is not int or not 0 < token < 2**32:
                     return
-                cmd = 0x4008527c if job.get('unicast') else 0x4008527a
-                fcntl.ioctl(rx.fileno(), cmd, struct.pack('=II', token, fresh))
+                if 'asm_source' in job:
+                    source = job['asm_source']
+                    if type(source) is not int or not 0 < source < 2**32 or job.get('unicast'):
+                        return
+                    fcntl.ioctl(rx.fileno(), 0x400c527a, struct.pack('=III', token, fresh, source))
+                else:
+                    cmd = 0x4008527c if job.get('unicast') else 0x4008527a
+                    fcntl.ioctl(rx.fileno(), cmd, struct.pack('=II', token, fresh))
                 if job.get('request_id'):
                     # Fresh for every successful arm, even within one worker session.
                     import hashlib
@@ -1107,6 +1142,9 @@ def finish_probe(job, ledger, hardware, rx=None):
                              attempts=t.get('attempts'), moved_rings=t.get('moved_rings'),
                              unchecked_moved=t.get('unchecked_moved'), partial=t.get('partial'),
                              rejected=t.get('rejected'), limit_rings=t.get('limit_rings'))
+        if 'rx_copy' in job:
+            key = 'asm_copy' if 'asm_source' in job else 'unicast_copy'
+            job['window'][key] = job.pop('rx_copy')
         if rx is not None:
             try:
                 gen, crx, drx, batches = struct.unpack('=4I', fcntl.ioctl(rx.fileno(), 0x80105276, bytes(16)))
@@ -1119,7 +1157,7 @@ def finish_probe(job, ledger, hardware, rx=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             current = probe_read(job['session'])
             if (current and current['stamp'] == job['stamp'] and current['state'] == 'running' and
-                    all(current.get(k) == job.get(k) for k in ('token', 'request_id', 'arm_id'))):
+                    all(current.get(k) == job.get(k) for k in ('token', 'request_id', 'arm_id', 'asm_source', 'unicast'))):
                 probe_write(job)
     except OSError:
         pass  # The consumed request remains non-replayable.
@@ -1862,7 +1900,7 @@ if __name__ == '__main__':
             sys.exit('No recent result for this monitor')
         print(json.dumps({k: v for k, v in row.items()
                           if k not in ('session', 'token', 'stamp', 'armed',
-                                       'request_id', 'arm_id', 'rx_witness')}))
+                                       'request_id', 'arm_id', 'rx_witness', 'asm_source')}))
     elif sys.argv[1:] == ['ppe-clients']:
         mode, pid = service()
         record = current_sample(pid, local=True) if mode == 'monitor' else None

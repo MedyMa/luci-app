@@ -63,6 +63,8 @@ def compare(sent, received, report, direction, *, request=None, progress=None):
     if len(report) != 2 or report[0].get('state') != 'armed':
         raise ValueError('missing acknowledgement or seal')
     row = report[1]
+    if 'asm_source' in row or (isinstance(row.get('window'), dict) and 'asm_copy' in row['window']):
+        raise ValueError('multicast receipt in unicast test')
     token = row.get('token')
     if (type(token) is not int or not 0 < token < 2**32 or token != report[0]['token']
             or row.get('state') not in ('seen','invalid','absent','limited','unobserved')):
@@ -109,7 +111,19 @@ def compare(sent, received, report, direction, *, request=None, progress=None):
     copy = observed and matched == 0xffffffff
     binding = window_status(report[0], progress, row, request)
     complete = binding == 'matched' and row['state'] in ('seen','absent') and row['attempts'] > 0
-    return dict(original_matches=original, receiver_ordered=r==s,
+    # Same generation only. These totals INCLUDE the test datagrams.
+    window = row.get('window')
+    total = window.get('unicast_copy') if complete and isinstance(window, dict) else None
+    if total is not None:
+        if not isinstance(total, dict):
+            raise ValueError('invalid unicast counters')
+        n, size = total.get('frames'), total.get('bytes')
+        if (type(n) is not int or type(size) is not int or
+                not row['marked']-row['corrupt'] <= n <= row['wdma']-row['corrupt'] or
+                not 16*n <= size <= 1600*n):
+            raise ValueError('inconsistent unicast counters')
+        total = dict(frames=n, bytes=size, other_frames=n-row['marked']+row['corrupt'])
+    return dict(unicast_copy=total, original_matches=original, receiver_ordered=r==s,
                 receiver_payloads_verified=bool(r) and payload_ok,
                 window_status=binding, tdma_matches=copy if complete else None,
                 state=row['state'], generation=row['generation'], direction=direction,
