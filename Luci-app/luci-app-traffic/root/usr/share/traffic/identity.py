@@ -316,7 +316,8 @@ def load_safe(load):
             return False
         values = list(cores.values())
         return (load['available'] is True and load['coverage'] == 'complete' and
-                load['unit'] == 'mean_core_busy_percent' and load['core_count'] == 5 and
+                load['unit'] == 'mean_core_busy_percent' and
+                type(load['core_count']) is int and load['core_count'] == 5 and
                 all(type(x) is int and 0 <= x <= 100000 for x in values) and
                 type(load['percent_milli']) is int and
                 load['percent_milli'] == (max(1, sum(values)//5) if sum(values) else 0) and
@@ -339,7 +340,8 @@ def ready():
         load = json.loads(command('/usr/bin/mtk-npu-usage'))
     except (ValueError, RecursionError):
         return False
-    return isinstance(load, dict) and load.get('schema') == 1 and load_safe(load)
+    return (isinstance(load, dict) and type(load.get('schema')) is int and
+            load['schema'] == 1 and load_safe(load))
 
 
 def assist(device, batch):
@@ -388,6 +390,59 @@ def cx0(directory):
     return []
 
 
+def scope_hosts(directory, rows, state, now):
+    # A passive TCP hint survives for up to 120 s. Its expiry identifies the
+    # observation, including a new ClientHello on a reused port. Bind once
+    # to a unique CT lifetime, even if its final record later disappears.
+    previous = state.get('host_ids', {})
+    saved = {k: v for k, v in previous.items() if now < v[0] <= now + 120}
+    state['host_ids'] = saved
+    pending = {}
+    for src, host, dst, until, sp, dp in rows:
+        if not sp:
+            yield src, host, dst, sp, dp
+            continue
+        key = (src, dst, str(sp), str(dp))
+        pending[key] = (host, until)
+    if not pending:
+        return
+    ids = {}
+    try:
+        with open(directory + '/flow.delta') as stream:
+            for line in stream:
+                fields = line.partition('\t')[0].split('|')
+                if len(fields) not in (7, 8) or fields[1] != 'tcp' or fields[6] != 'z:0':
+                    continue
+                src, dst = fields[2], fields[4]
+                if ':' in src and (len(src) != 39 or len(dst) != 39):
+                    try:
+                        src, dst = address(src), address(dst)
+                    except ValueError:
+                        continue
+                key = (src, dst, fields[3], fields[5])
+                if key in pending:
+                    ident = fields[7] if len(fields) == 8 else 'legacy'
+                    add(ids, key, ident)
+    except OSError:
+        ids.clear()
+    for key, (host, until) in pending.items():
+        name = '|'.join(key)
+        old = previous.get(name)
+        if old and old[0] == until:
+            ident = old[1]
+        elif key in ids:
+            # Two lifetimes with the same tuple in this scan are ambiguous.
+            ident = ids[key]
+        else:
+            continue
+        if name not in saved and len(saved) >= 8192:
+            continue
+        saved[name] = [until, ident]
+        if ident:
+            src, dst, sp, dp = key
+            yield src, host, dst, sp, dp, ident
+
+
 def enrich(directory, mode, dev, agh, log, limit):
     os.umask(0o077)
     now = time.time()
@@ -417,8 +472,11 @@ def enrich(directory, mode, dev, agh, log, limit):
         conflicts.update(changed)
         save(directory+'/conflicts.json', sorted(conflicts)[-8192:])
     write(directory+'/devices.tsv', [(ip, *item[:3]) for ip, item in clients.items() if ip not in conflicts])
-    write(directory+'/affiliations.tsv', [(ip, hw, owner) for ip, (hw, _, path, owner) in clients.items()
-                                          if ip not in conflicts and path == '1' and hw != owner])
+    # Session totals stay anonymous after IP reuse. The short window can
+    # recover once two consecutive scans confirm the new owner.
+    write(directory+'/window-devices.tsv', [
+        (ip, owner, 'Wi-Fi ' + owner if hw != owner and name in (hw, 'Wi-Fi ' + hw) else name, path)
+        for ip, (hw, name, path, owner) in clients.items()])
     hints = {(src, host, dest): until for src, host, dest, until in state.get('logs', [])
              if now < until <= now + 600 and src not in changed}
     sources = []
@@ -449,14 +507,14 @@ def enrich(directory, mode, dev, agh, log, limit):
         # Discard the old observer epoch when an address changes owner.
         state['token'] = os.urandom(16).hex()
         save(control, [dev, mode, state['token']])
+    scoped = dict.fromkeys(scope_hosts(directory, rows, state, now))
     save(path, state)
     # Never share a previous mode or previous IP owner with lifetime pins.
     write(directory+'/epoch', [(state['token'],)])
 
     rules = cx0(directory)
     write(directory+'/cx0.tsv', rules)
-    write(directory+'/dnsmap.tsv', dict.fromkeys((src, host, dst, sp, dp)
-          for src, host, dst, until, sp, dp in rows))
+    write(directory+'/dnsmap.tsv', scoped)
     print(json.dumps(dict(sources=sources, cx0=len(rules)), separators=(',', ':')))
 
 

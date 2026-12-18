@@ -651,6 +651,10 @@ totals, each direction keeps its highest observed total across regressions.
 The affected interval reports limited coverage.
 A client requires a stable MAC on
 two consecutive observations. Unknown owners retain anonymous totals.
+The short window can recover after IP reuse once the new owner is stable.
+Session totals for a reused address stay anonymous. Where the kernel supplies
+traffic IDs, each observed TCP host is bound to one connection lifetime.
+Ambiguous simultaneous lifetimes cannot claim that observation.
 A site may come from a visible per-flow host hint or a client-specific
 DNS association. A shared IP can support an application label while the
 site stays blank. Protocol buckets do not imply an application. Router

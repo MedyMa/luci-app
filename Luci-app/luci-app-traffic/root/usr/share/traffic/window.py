@@ -13,14 +13,15 @@ LIMIT = 48
 
 def owners():
     result = {}
-    with open('devices.tsv') as stream:
+    path = 'window-devices.tsv' if os.path.isfile('window-devices.tsv') else 'devices.tsv'
+    with open(path) as stream:
         for i, line in enumerate(stream):
             if i >= 8192:
                 break
             ip, hw, name, wifi = line.rstrip('\n').split('\t')
             key = address(ip)
             result[key] = [mac(hw), name[:64], {'1': True, '0': False}.get(wifi)] if key not in result else None
-    if os.path.isfile('affiliations.tsv'):
+    if path == 'devices.tsv' and os.path.isfile('affiliations.tsv'):
         with open('affiliations.tsv') as stream:
             for i, line in enumerate(stream):
                 if i >= 8192:

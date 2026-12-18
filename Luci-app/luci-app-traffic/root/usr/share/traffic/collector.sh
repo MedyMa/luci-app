@@ -483,7 +483,7 @@ identify() {
         IDENTITY='{"sources":[],"cx0":0,"unavailable":true}'
         : > "$STATE_DIR/dnsmap.tsv"
         : > "$STATE_DIR/devices.tsv"
-        : > "$STATE_DIR/affiliations.tsv"
+        rm -f "$STATE_DIR/window-devices.tsv" "$STATE_DIR/affiliations.tsv"
         : > "$STATE_DIR/cx0.tsv"
         rm -f "$STATE_DIR/observer.json" "$STATE_DIR/epoch" "$STATE_DIR/pins.tsv" "$STATE_DIR/identity.json"
     fi
@@ -1305,13 +1305,17 @@ classify() {
         }
         close(epoch)
         while ((getline l < dns) > 0) {
-            if (split(l,f,"\t")!=5 || f[2]=="") continue
+            fields=split(l,f,"\t")
+            if ((fields!=5 && fields!=6) || f[2]=="") continue
             client=f[1]; dest=f[3]
             if (length(client)!=39 && index(client,":")) client=dnskey(client)
             if (length(dest)!=39 && index(dest,":")) dest=dnskey(dest)
             if (client=="" || dest=="") continue
             pair=client "|" dest
-            if (f[4]+0) pair=pair "|tcp|" f[4] "|" f[5]
+            if (f[4]+0) {
+                pair=pair "|tcp|" f[4] "|" f[5]
+                pair=pair "|" (fields==6 ? f[6] : "legacy")
+            }
             remember(pair,f[2])
         }
         close(dns)
@@ -1363,6 +1367,7 @@ classify() {
         if (outbound && k[7]=="z:0") {
             pair=dnskey(src) "|" dnskey(dst)
             flow=pair "|" proto "|" k[4] "|" port
+            flow=flow "|" (k[8]!="" ? k[8] : "legacy")
             if (flow in hints) {
                 dom=ambiguous[flow] ? "-" : hints[flow]
                 if (strong[$1] && ($1 in pinned) && pinned[$1]!=dom) dom="-"
