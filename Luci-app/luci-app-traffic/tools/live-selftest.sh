@@ -36,8 +36,7 @@ ck() { # ck <name> <expected> <actual>
 }
 
 export STATE_DIR="$T/state"
-# Explicit compatibility mode only. The procd sampler never scans nft or CT;
-# its default WAN-only contract is exercised by realtime-selftest.py.
+# Explicit compatibility mode only. The procd sampler reads WAN counters.
 export TRAFFIC_LIVE_WAN_ONLY=0
 export TRAFFIC_PROC_UPTIME="$T/uptime"
 sample_second=100
