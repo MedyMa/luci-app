@@ -159,6 +159,9 @@ var SERVICE_ALIASES = {
 var SERVICE_TARGETS = {};
 Object.keys(SERVICE_ALIASES).forEach(function(k) { SERVICE_TARGETS[SERVICE_ALIASES[k]] = 1; });
 var ICON_ALIASES = {
+	/* Artwork only. Keep the original site labels and accounting separate. */
+	'googlevideo.com': 'youtube', 'gvt1.com': 'google',
+	'xn--ngstr-lra8j.com': 'google', 'oaistatic.com': 'openai',
 	'小米': 'xiaomi', '红米': 'xiaomi', '联想': 'lenovo', '华为': 'huawei',
 	'苹果': 'apple', '荣耀': 'honor', '三星': 'samsung', '一加': 'oneplus',
 	'华硕': 'asus', '戴尔': 'dell', '惠普': 'hp', '群晖': 'synology',
@@ -285,7 +288,7 @@ var shippedIcons = null, cachedIcons = null, shippedIndexFailed = false,
 function fetchIconIndex(url, limit, fresh) {
 	var controller = typeof AbortController === 'function' ? new AbortController() : null;
 	var timer = controller ? setTimeout(function() { controller.abort(); }, 4000) : null;
-	var options = { credentials: 'omit', redirect: 'error', cache: fresh ? 'no-cache' : 'default' };
+	var options = { credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: fresh ? 'no-cache' : 'default' };
 	if (controller) options.signal = controller.signal;
 	return fetch(url, options).then(function(r) {
 		var length = r.headers && Number(r.headers.get('content-length'));

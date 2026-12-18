@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-traffic
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=37
+PKG_RELEASE:=38
 PKG_LICENSE:=Apache-2.0
 LUCI_PKGARCH:=all
 
@@ -12,6 +12,9 @@ LUCI_DEPENDS:=+luci-base +lua +luci-lib-nixio +luci-lib-jsonc +curl +ca-bundle +
 
 define Build/Prepare/$(PKG_NAME)
 	$(call Build/Prepare/Default)
+	# LuCI preserves source modes. Serve public assets even after a private checkout.
+	find $(PKG_BUILD_DIR)/htdocs $(PKG_BUILD_DIR)/root/www -type d -exec chmod 0755 {} +
+	find $(PKG_BUILD_DIR)/htdocs $(PKG_BUILD_DIR)/root/www -type f -exec chmod 0644 {} +
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/uci-defaults/40_luci-traffic
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/traffic
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/libexec/rpcd/luci.traffic
