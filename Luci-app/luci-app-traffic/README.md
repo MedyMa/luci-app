@@ -128,6 +128,18 @@ available sources. Counters remain available when observations fail.
    already counted. This can undercount new bytes in an inseparable interval.
    Application totals still use the full conntrack delta.
 
+   During a conntrack gap, the collector keeps a temporary copy of the
+   previous direction mask until the client ledger rename commits. A failed
+   rename or an interrupted collector restores that mask and requests a new
+   nft baseline. Recovery runs before the next scan, including after a
+   process restart. This protects the live ledger in RAM. It does not
+   reconstruct lost history or provide storage across power loss.
+
+   In the summary, `client_coverage` is `unavailable` when neither source
+   supplied a bill and `limited` for conservative overlap exclusions. An
+   absent field makes no completeness claim. CT window coverage is separate.
+   When WAN and CT samples are both missing the rate series skips the point.
+
 ### Identity and coverage
 
 The observer listens on the LAN device without promiscuous mode. A kernel filter

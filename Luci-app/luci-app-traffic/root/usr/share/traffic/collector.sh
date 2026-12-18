@@ -409,7 +409,7 @@ init_state() {
         # flow from zero once.
         rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" \
               "$STATE_DIR/stat.tsv" "$STATE_DIR/ac.tsv" \
-              "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" "$STATE_DIR/acct.ct-overlap" \
+              "$STATE_DIR/acct.undo" "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" "$STATE_DIR/acct.ct-overlap" \
               "$STATE_DIR/wan.abs" "$STATE_DIR/wan.tsv" "$STATE_DIR/wan.delta"
         # the counters these snapshots were taken from are gone, so they would
         # only produce a clamped-to-zero delta for the hour they are lost in
@@ -418,6 +418,7 @@ init_state() {
         printf '%s\n' "$STATE_VERSION" > "$STATE_DIR/version"
         [ -n "$v" ] && log "state schema $v -> $STATE_VERSION: live counters reset"
     fi
+    recover_client_commit || exit 1
     if [ ! -f "$STATE_DIR/identity.json" ]; then
         rm -f "$STATE_DIR/pins.tsv" "$STATE_DIR/observer.json" "$STATE_DIR/observed.json"
         : > "$STATE_DIR/dnsmap.tsv"
@@ -926,15 +927,37 @@ hnat_accounting() {
     ' "$file" 2>/dev/null
 }
 
+# During a CT gap the old direction mask is also our undo record. The
+# same-directory rename of clients.new is the commit point. Resolve any
+# interrupted attempt before reusing clients.new or advancing CT again.
+recover_client_commit() {
+    local undo="$STATE_DIR/acct.undo"
+    [ -f "$undo" ] || return 0
+    if [ -f "$STATE_DIR/clients.new" ]; then
+        # acct.abs may already have advanced. Never replay it over CT.
+        : > "$STATE_DIR/acct.rebase" || return 1
+        if [ ! -s "$undo" ]; then
+            rm -f "$STATE_DIR/acct.ct-overlap" || return 1
+        elif [ ! -f "$STATE_DIR/acct.ct-overlap.new" ]; then
+            mv -f "$undo" "$STATE_DIR/acct.ct-overlap" || return 1
+            return 0
+        fi
+    fi
+    rm -f "$undo"
+}
+
 # Turn the absolute counters into this round deltas and accumulate them per
 # client.  A counter that went backwards means the rules were rebuilt (a
 # firewall reload wipes our table), so the new value is used as the delta.
 account_clients() {
     local was_fallback=0
     [ ! -e "$STATE_DIR/acct.rebase" ] || was_fallback=1
-    read_client_counters
+    if ! read_client_counters; then
+        acct_off "could not commit client counters"
+        recover_client_commit || exit 1
+    fi
     if [ "$ACCT_ON" = 0 ] && [ "$was_fallback" = 0 ]; then
-        : > "$STATE_DIR/acct.rebase"
+        : > "$STATE_DIR/acct.rebase" || exit 1
     fi
 }
 
@@ -963,7 +986,7 @@ read_client_counters() {
     [ "$CFG_ACCT" = "1" ] || { rm -f "$STATE_DIR/acct.off"; return 0; }
     acct_available || { acct_off "nft is not installed"; return 0; }
     acct_sync || { acct_off "the counter table could not be set up"; return 0; }
-    : > "$STATE_DIR/acct.new" || return 0
+    printf '' > "$STATE_DIR/acct.new" || return 1
     for m in pre post; do
         if ! counters=$(acct_read "$m"); then
             # Both directions form one snapshot. Keep the previous absolute
@@ -972,18 +995,18 @@ read_client_counters() {
             acct_off "the counter snapshot could not be read"
             return 0
         fi
-        printf '%s\n' "$counters" | awk -v m="$m" -F'\t' 'NF == 2 { print m "\t" $1 "\t" $2 }' >> "$STATE_DIR/acct.new" || return 0
+        printf '%s\n' "$counters" | awk -v m="$m" -F'\t' 'NF == 2 { print m "\t" $1 "\t" $2 }' >> "$STATE_DIR/acct.new" || return 1
     done
     # Rebase on return to nft. Let classify() account the transition round
     # from conntrack too, as nft spans the entire previous outage.
     rm -f "$STATE_DIR/acct.off"
     if [ -f "$STATE_DIR/acct.rebase" ]; then
-        mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 0
+        mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 1
         rm -f "$STATE_DIR/acct.rebase"
         return 0
     fi
-    : > "$STATE_DIR/acct_delta.tsv" || return 0
-    : > "$STATE_DIR/acct.total.new" || return 0
+    printf '' > "$STATE_DIR/acct_delta.tsv" || return 1
+    printf '' > "$STATE_DIR/acct.total.new" || return 1
 
     awk -F'\t' -v abs="$STATE_DIR/acct.abs" -v cum="$STATE_DIR/acct.tsv" \
         -v nextcum="$STATE_DIR/acct.total.new" -v dl="$STATE_DIR/acct_delta.tsv" '
@@ -1009,7 +1032,7 @@ read_client_counters() {
                 if (down[ip] + up[ip] > 0) printf "%s\t%.0f\t%.0f\n", ip, down[ip], up[ip] > dl
             }
             for (ip in td) printf "%s\t%.0f\t%.0f\n", ip, td[ip], tu[ip] > nextcum
-        }' "$STATE_DIR/acct.new" 2>/dev/null || return 0
+        }' "$STATE_DIR/acct.new" 2>/dev/null || return 1
     # One monotonically increasing client ledger across nft/conntrack
     # changes. Merge only this round, never replace history with nft totals.
     awk -F'\t' -v old="$STATE_DIR/clients.tsv" '
@@ -1023,22 +1046,29 @@ read_client_counters() {
         { total[$1]+=$2+$3; down[$1]+=$2; up[$1]+=$3 }
         END { for (ip in total) if (total[ip]>0)
             printf "%s\t%.0f\t%.0f\t%.0f\n", ip, total[ip], down[ip], up[ip] }
-    ' "$STATE_DIR/acct_delta.tsv" > "$STATE_DIR/clients.new" || return 0
+    ' "$STATE_DIR/acct_delta.tsv" > "$STATE_DIR/clients.new" || return 1
     # A later CT snapshot can span several nft rounds. Remember the
     # directions already billed, even if the collector restarts in the gap.
     if [ "${CT_CONTIGUOUS:-0}" != 1 ] && [ -s "$STATE_DIR/acct_delta.tsv" ]; then
         local guard="$STATE_DIR/acct.ct-overlap"
-        [ -e "$guard" ] || : > "$guard" || return 0
+        [ -e "$guard" ] || : > "$guard" || return 1
         awk -F'\t' '
             $2 > 0 { down[$1]=1 }
             $3 > 0 { up[$1]=1 }
             { seen[$1]=1 }
             END { for (ip in seen) print ip "\t" down[ip]+0 "\t" up[ip]+0 }
-        ' "$guard" "$STATE_DIR/acct_delta.tsv" > "$guard.new" || return 0
-        mv -f "$guard.new" "$guard" || return 0
+        ' "$guard" "$STATE_DIR/acct_delta.tsv" > "$guard.new" || return 1
+        # Keep earlier clients and directions if any later rename fails.
+        cp "$guard" "$STATE_DIR/acct.undo.new" &&
+            mv -f "$STATE_DIR/acct.undo.new" "$STATE_DIR/acct.undo" || return 1
+        mv -f "$guard.new" "$guard" || return 1
     fi
-    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 0
-    mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv" || return 0
+    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 1
+    mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv" || return 1
+    # Once billed, never fall back to CT on a cleanup error.
+    if [ -f "$STATE_DIR/acct.undo" ]; then
+        rm -f "$STATE_DIR/acct.undo" || exit 1
+    fi
     ACCT_ON=1
     # A failed diagnostic update must never switch billing back to CT.
     mv -f "$STATE_DIR/acct.total.new" "$STATE_DIR/acct.tsv" ||
@@ -1224,7 +1254,13 @@ EOF
 # ---------------------------------------------------------------- attribution
 classify() {
     local guard=
-    if [ "${CT_CONTIGUOUS:-0}" = 1 ] && [ -f "$STATE_DIR/acct.ct-overlap" ]; then
+    CLIENT_LIMITED=0
+    if [ "${CT_CONTIGUOUS:-0}" != 1 ]; then
+        # A failed scan cannot establish an idle interval.
+        rm -f "$STATE_DIR/sample.tsv"
+        return 0
+    fi
+    if [ -s "$STATE_DIR/acct.ct-overlap" ]; then
         guard="$STATE_DIR/acct.ct-overlap"
         if [ "$ACCT_ON" = 1 ] || [ ! -s "$STATE_DIR/flow.delta" ]; then
             rm -f "$guard"
@@ -1489,6 +1525,7 @@ classify() {
     }' "$STATE_DIR/flow.delta" || return 1
     if [ -n "$guard" ]; then
         rm -f "$guard"
+        CLIENT_LIMITED=1
         log "client accounting: excluded directions already billed during conntrack gap"
     fi
     [ -f "$STATE_DIR/pins.new" ] && mv -f "$STATE_DIR/pins.new" "$STATE_DIR/pins.tsv"
@@ -1599,6 +1636,7 @@ record_sample() {
     case "$d" in ''|*[!0-9]*) d= ;; esac
     case "$u" in ''|*[!0-9]*) u= ;; esac
     if [ -z "$d" ] || [ -z "$u" ]; then
+        [ "${CT_CONTIGUOUS:-0}" = 1 ] || return 0
         d=0; u=0
         if [ -s "$STATE_DIR/sample.tsv" ]; then
             { read -r d; read -r u; } < "$STATE_DIR/sample.tsv"
@@ -1976,6 +2014,11 @@ write_summary() {
         printf '"version":"%s"' "$COLLECTOR_VERSION"
         printf ',"identification":"%s","evidence":%s' "$CFG_MODE" "$IDENTITY"
         printf ',"acct":%s' "$ACCT_ON"
+        if [ "$ACCT_ON" != 1 ] && [ "${CT_CONTIGUOUS:-0}" != 1 ]; then
+            printf ',"client_coverage":"unavailable"'
+        elif [ "${CLIENT_LIMITED:-0}" = 1 ]; then
+            printf ',"client_coverage":"limited"'
+        fi
         # Forcing the nft counters on a router that offloads is the one
         # combination that undercounts silently, so the page is told to say so
         # rather than leaving the reader to notice that the client traffic is

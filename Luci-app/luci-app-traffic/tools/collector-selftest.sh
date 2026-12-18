@@ -1108,6 +1108,57 @@ with patch.object(identity.fcntl, "ioctl", side_effect=reply) as call:
 PYTHON
 chk "30 CX0 批量校验、过期、旧驱动和错误回执" "0" "$?"
 
+# A CT outage must only suppress directions whose nft bill actually committed.
+# Preserve a previously billed B upload, even if the collector is restarted.
+for target in acct.ct-overlap acct.abs clients.tsv; do
+    (
+        . "$T/collector-functions.sh"
+        STATE_DIR="$T/gap-$target"
+        CFG_DATADIR="$STATE_DIR/history"
+        UCI=/bin/true
+        CFG_LAN4=10.0.0.
+        uci_get() { echo 1; }
+        hnat_accounting() { return 1; }
+        acct_available() { return 0; }
+        acct_sync() { return 0; }
+        log() { :; }
+        acct_read() {
+            if [ "$1" = pre ]; then
+                printf '10.0.0.1\t100\n10.0.0.2\t10\n'
+            else
+                printf '10.0.0.1\t0\n10.0.0.2\t0\n'
+            fi
+        }
+        mv() {
+            if [ "$3" = "$STATE_DIR/$target" ] && [ ! -f "$STATE_DIR/failed" ]; then
+                touch "$STATE_DIR/failed"
+                return 1
+            fi
+            command mv "$@"
+        }
+        init_state
+        printf '10.0.0.2\t10\t0\t10\n' > "$STATE_DIR/clients.tsv"
+        printf '10.0.0.2\t0\t1\n' > "$STATE_DIR/acct.ct-overlap"
+        printf 'pre\t10.0.0.2\t10\n' > "$STATE_DIR/acct.abs"
+        CT_CONTIGUOUS=0
+        account_clients
+        classify
+        [ -f "$STATE_DIR/failed" ] && [ -s "$STATE_DIR/acct.off" ] &&
+            [ ! -f "$STATE_DIR/sample.tsv" ] && [ "$ACCT_ON" = 0 ] || exit 1
+        init_state
+        CT_CONTIGUOUS=1
+        printf 'ipv4|tcp|10.0.0.1|42000|192.0.2.1|443|z:0|id:1\t160\t300\nipv4|tcp|10.0.0.2|42000|192.0.2.2|443|z:0|id:2\t40\t50\n' > "$STATE_DIR/flow.delta"
+        account_clients
+        classify || exit 1
+        [ "$CLIENT_LIMITED" = 1 ] && [ ! -e "$STATE_DIR/acct.ct-overlap" ] &&
+            awk '$1=="10.0.0.1" && $2==460 && $3==300 && $4==160 {a++}
+                 $1=="10.0.0.2" && $2==60 && $3==50 && $4==10 {b++}
+                 END {exit !(a==1 && b==1)}' "$STATE_DIR/clients.tsv" &&
+            awk '{u+=$2;d+=$3} END {exit !(u==200 && d==350)}' "$STATE_DIR/totals.tsv"
+    )
+    chk "31 $target 替换失败时只排除已入账方向" "0" "$?"
+done
+
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"
