@@ -20,7 +20,11 @@ original=source.read_text();rows=[]
 valid={'schema':1,'available':True,'unit':'mean_core_busy_percent','percent_milli':12400,'core_count':5,'coverage':'complete'}
 with tempfile.TemporaryDirectory(prefix='npu-rpc-usage-')as temp:
     root=Path(temp);helper=root/'helper';response=root/'response.json';rpc=root/'router.status'
-    binary=root/'bin';binary.mkdir();(binary/'jshn').symlink_to(a.jshn_bin.resolve())
+    binary=root/'bin';binary.mkdir()
+    # SDK launchers resolve the loader and shared libraries relative to $0.
+    launcher=binary/'jshn'
+    launcher.write_text('#!/bin/sh\nexec '+shlex.quote(str(a.jshn_bin.resolve()))+' "$@"\n')
+    launcher.chmod(0o755)
     env=os.environ.copy();env['PATH']=str(binary)+':'+env.get('PATH','')
     rpc.write_text(original.replace('/usr/share/libubox/jshn.sh',str(a.jshn_shell.resolve())).replace('/usr/bin/mtk-npu-usage',str(helper)))
     def check(name,data=valid,coverage='complete',missing=False,body=None):
