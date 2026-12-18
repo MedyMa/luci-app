@@ -644,7 +644,12 @@ bytes from the client perspective. Rows and totals describe the same
 conntrack interval, including a possible remainder row. Keep them separate
 from WAN counters, Wi-Fi station totals, hardware samples and history.
 
-The first scan establishes the baseline. A client requires a stable MAC on
+The first scan establishes the baseline. Replaying a scan preserves the
+published window and its ID. A new scan after a clock discontinuity may
+only establish a baseline. For a connection with a lifetime ID and byte
+totals, each direction keeps its highest observed total across regressions.
+The affected interval reports limited coverage.
+A client requires a stable MAC on
 two consecutive observations. Unknown owners retain anonymous totals.
 A site may come from a visible per-flow host hint or a client-specific
 DNS association. A shared IP can support an application label while the

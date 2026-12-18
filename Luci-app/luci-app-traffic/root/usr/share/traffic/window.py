@@ -47,10 +47,21 @@ def publish(mode, interval):
         epoch = stream.readline().strip()
     if not epoch:
         raise ValueError('missing identity epoch')
+    # Check the scan before changing either snapshot. Owners may change
+    # during a retry, so the identity epoch alone cannot identify a scan.
+    tick = status.get('sample_mono_ms', 0)
+    last_tick = previous.get('tick', 0)
+    last_end = previous.get('end', 0)
+    if tick and last_tick:
+        if tick <= last_tick:
+            return
+    elif end <= last_end:
+        return
     current = owners()
-    save('window.state', dict(end=end, epoch=epoch, owners=current, paths=1))
-    if (duration <= 0 or duration > (2 * interval + 5) * 1000 or
-            abs(end - previous.get('end', 0) - duration / 1000) > 2):
+    save('window.state', dict(end=end, tick=tick, epoch=epoch, owners=current, paths=1))
+    if (end <= last_end or duration <= 0 or duration > (2 * interval + 5) * 1000 or
+            (tick and last_tick and tick - last_tick != duration) or
+            abs(end - last_end - duration / 1000) > 2):
         save('window.json', dict(coverage='unavailable', rows=[]))
         return
     old = previous.get('owners', {}) if previous.get('epoch') == epoch else {}

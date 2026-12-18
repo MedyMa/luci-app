@@ -107,8 +107,15 @@ BEGIN {
         else {
             d1=diff(b1,prev1[key]); d2=diff(b2,prev2[key])
             if(d1<0||d2<0) {
-                # A unique lifetime ID must never move backwards.
-                if(nt==2&&id!="") { d1=0; d2=0 } else { if(d1<0)d1=b1+0; if(d2<0)d2=b2+0 }
+                # Keep each lifetime counter at its high-water mark. A stale
+                # direction must not suppress progress in the other one.
+                if(nt==2&&id!="") {
+                    if(d1<0) { b1=prev1[key]; d1=0 }
+                    if(d2<0) { b2=prev2[key]; d2=0 }
+                } else {
+                    if(d1<0)d1=b1+0
+                    if(d2<0)d2=b2+0
+                }
                 rate_ok=0; resets++
             }
             dp1=uint(pp1[key])?diff(p1,pp1[key]):-1
@@ -173,5 +180,5 @@ END {
     for(k in changes)if(changes[k]+replies[k]>0)
         printf "%s\t%.0f\t%.0f\n",k,changes[k],replies[k] > delta
     coverage=ring?(lost>0?"overflow":(gap_events>0?"gap":"complete")):"unavailable"
-    printf "{\"available\":true,\"sampled_at\":%.0f,\"interval_ms\":%.0f,\"source\":\"conntrack\",\"counter_coverage\":\"%s\",\"closed_coverage\":\"%s\",\"closed_gap_events\":%.0f,\"closed_lost\":%.0f,\"closed_merged\":%.0f,\"invalid_rows\":%.0f,\"counter_resets\":%.0f,\"unknown_baselines\":%.0f,\"active_connections\":%.0f,\"transferring_connections\":%.0f,\"packet_lifetime_rows\":%.0f,\"new_connections_per_second\":%s}\n",at,(sample_dt>0?sample_dt:0),(resettable?(lifetime?"mixed":"resettable"):(lifetime?"lifetime":"empty")),coverage,gap_events,lost,closed_seen,invalid,resets,baseline_lost,live_count,active_count,packet_lifetime,rate > status
+    printf "{\"available\":true,\"sampled_at\":%.0f,\"sample_mono_ms\":%.0f,\"interval_ms\":%.0f,\"source\":\"conntrack\",\"counter_coverage\":\"%s\",\"closed_coverage\":\"%s\",\"closed_gap_events\":%.0f,\"closed_lost\":%.0f,\"closed_merged\":%.0f,\"invalid_rows\":%.0f,\"counter_resets\":%.0f,\"unknown_baselines\":%.0f,\"active_connections\":%.0f,\"transferring_connections\":%.0f,\"packet_lifetime_rows\":%.0f,\"new_connections_per_second\":%s}\n",at,mono,(sample_dt>0?sample_dt:0),(resettable?(lifetime?"mixed":"resettable"):(lifetime?"lifetime":"empty")),coverage,gap_events,lost,closed_seen,invalid,resets,baseline_lost,live_count,active_count,packet_lifetime,rate > status
 }
