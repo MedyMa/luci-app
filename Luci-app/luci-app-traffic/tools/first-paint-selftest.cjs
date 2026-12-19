@@ -48,7 +48,7 @@ async function test(browser,width) {
   window.good=()=>({
    getSummary:summary(),getHourlyChunk:part([bucket()]),
    getSeries:range=>({range,interval:60,points:[[tm()-60,0,0],[tm(),0,0]]}),
-   getLive:{at:tm(),source:'iface',device:'wan',ready:1,dt:1,monotonic_ms:9000,bps_down:0,bps_up:0,pps_down:0,pps_up:0},
+   getLive:{at:tm(),source:'iface',device:'wan',ready:1,dt:1,monotonic_ms:9000+Math.floor(performance.now()),age_ms:0,bps_down:0,bps_up:0,pps_down:0,pps_up:0},
    getNpuStatus:{schema:3,sampled_at:tm(),npu:{status_node_present:true,firmware_ready:true,mcu_alive:true,registered_tunnel_types:3,coverage:'complete'},
      tunnels:{coverage:'complete',capacity:32,count:0,entries:[]},accounting:{}},
    snapshot:{ok:true,monitoring:true,name:'br-lan',source:'lan',age_ms:0,
