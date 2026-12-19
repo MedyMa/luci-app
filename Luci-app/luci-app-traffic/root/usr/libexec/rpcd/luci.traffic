@@ -377,13 +377,15 @@ get_hourly_chunk() {
 get_live() {
 	local now sample at
 	now=$(date +%s 2>/dev/null || echo 0)
-	printf '%s\n' "$now" > "$STATE_DIR/live.watch.new" 2>/dev/null &&
-		mv -f "$STATE_DIR/live.watch.new" "$STATE_DIR/live.watch"
+	printf '%s\n' "$now" > "$STATE_DIR/live.watch.$$" 2>/dev/null &&
+		mv -f "$STATE_DIR/live.watch.$$" "$STATE_DIR/live.watch"
 	# live.sh writes one compact JSON line with the timestamp first. Read it
 	# once, so its age check and returned rates belong to the same snapshot.
 	# An unwatched sampler leaves its old file behind; waking it does not make
 	# that old rate a current observation.
 	if [ -r "$STATE_DIR/live.json" ] && IFS= read -r sample < "$STATE_DIR/live.json"; then
+		# The sampler can publish across a second boundary while we wake it.
+		now=$(date +%s 2>/dev/null || echo 0)
 		case "$sample" in
 			\{\"at\":*) at=${sample#\{\"at\":}; at=${at%%,*} ;;
 			*) at= ;;
@@ -399,7 +401,7 @@ get_live() {
 				;;
 		esac
 	fi
-	# No current sample: the page uses its interval rate until the next tick.
+	# No current sample. Do not present this baseline as a measured zero.
 	printf '{"ready":0,"bps_down":0,"bps_up":0,"source":""}\n'
 }
 

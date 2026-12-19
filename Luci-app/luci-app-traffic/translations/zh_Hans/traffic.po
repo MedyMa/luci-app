@@ -847,3 +847,18 @@ msgstr "同客户端或连接"
 
 msgid "Legacy matches"
 msgstr "历史匹配"
+
+msgid "Last sample"
+msgstr "上次采样"
+
+msgid "Loading…"
+msgstr "加载中…"
+
+msgid "History unavailable"
+msgstr "历史数据暂不可用"
+
+msgid "Client coverage limited"
+msgstr "客户端统计不完整"
+
+msgid "Client data unavailable"
+msgstr "客户端数据暂不可用"

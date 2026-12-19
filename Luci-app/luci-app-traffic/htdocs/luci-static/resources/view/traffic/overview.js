@@ -5,12 +5,33 @@
 'require poll';
 
 var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
-var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus' });
-var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary' });
-var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', params: [ 'hours', 'cursor', 'offset' ] });
-var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', params: [ 'range' ] });
+var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus', reject: true, nobatch: true });
+var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary', reject: true, nobatch: true });
+var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', reject: true, nobatch: true, params: [ 'hours', 'cursor', 'offset' ] });
+var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', reject: true, nobatch: true, params: [ 'range' ] });
 var callResolveNow = rpc.declare({ object: 'luci.traffic', method: 'resolveNow' });
-var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive' });
+var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive', reject: true, nobatch: true });
+
+// Keep a stalled RPC out of the other pollers. Late settlements have no
+// side effects. A chunked transfer gets a separate deadline per chunk.
+function timed(read, ms) {
+	return new Promise(function(resolve, reject) {
+		var timer = setTimeout(function() { reject(new Error('timeout')); }, ms || 4500);
+		try {
+			read().then(function(value) { clearTimeout(timer); resolve(value); },
+				function(err) { clearTimeout(timer); reject(err); });
+		}
+		catch (err) { clearTimeout(timer); reject(err); }
+	});
+}
+
+function lastSeen(at) {
+	return at ? _('Last sample') + ' ' + new Date(at).toLocaleTimeString() : _('Status unavailable');
+}
+
+function counter(n) { return Number.isSafeInteger(n) && n >= 0; }
+function bytePair(obj) { return obj && counter(obj.down) && counter(obj.up); }
+function appCounter(obj) { return bytePair(obj) && typeof obj.name === 'string' && obj.name !== ''; }
 
 function npuPercent(milli) {
 	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
@@ -23,10 +44,11 @@ function npuPercent(milli) {
 }
 
 /* Reassemble the complete snapshot before exposing any totals to the view. */
-function callHourly(hours) {
+function callHourly(hours, current) {
 	var chunks = [], cursor = '', offset = 0, total = null;
 	function next() {
-		return callHourlyChunk(hours, cursor, offset).then(function(p) {
+		return timed(function() { return callHourlyChunk(hours, cursor, offset); }).then(function(p) {
+			if (current && !current()) throw new Error('Range changed');
 			if (p && p.error) throw new Error(p.error);
 			if (!p || typeof p.cursor !== 'string' || !p.cursor ||
 				(cursor && p.cursor !== cursor) || p.offset !== offset ||
@@ -43,7 +65,12 @@ function callHourly(hours) {
 			var all = new Uint8Array(total), at = 0;
 			chunks.forEach(function(b) { all.set(b, at); at += b.length; });
 			var result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(all));
-			if (!result || !Array.isArray(result.hours)) throw new Error('Invalid history snapshot');
+			if (!result || !Array.isArray(result.hours) || !result.hours.every(function(b) {
+				return b && typeof b.hour === 'string' && (b.iface == null || bytePair(b.iface)) &&
+					(b.apps == null || Array.isArray(b.apps) && b.apps.every(appCounter)) &&
+					(b.clients == null || Array.isArray(b.clients)) &&
+					(b.iface || b.apps || b.clients);
+			})) throw new Error('Invalid history snapshot');
 			return result;
 		});
 	}
@@ -229,10 +256,9 @@ function groupServices(items) {
 function headlineTotals(s) {
 	var t = (s && s.totals) || {};
 	var ifc = s && s.iface;
-	if (ifc) {
-		var d = Number(ifc.down), u = Number(ifc.up);
-		if (isFinite(d) && isFinite(u) && d >= 0 && u >= 0)
-			return { down: d, up: u, total: d + u, source: 'iface' };
+	if (bytePair(ifc)) {
+		var d = ifc.down, u = ifc.up;
+		return { down: d, up: u, total: d + u, source: 'iface' };
 	}
 	d = Number(t.down) || 0;
 	u = Number(t.up) || 0;
@@ -589,10 +615,18 @@ function makeDonut(items, total) {
 }
 
 // Apply the responsive default once. Polls update the contents, never the user's choice.
-function hardwareCard() {
+function hardwareNote(card, title, state) {
+	dom.content(card, [ el('summary', { 'class':'tf-tops-head' }, [
+		el('span', { 'class':'tf-tops-title' }, [title]),
+		el('span', { 'class':'tf-tops-subtitle' }, [state])
+	]) ]);
+	card.style.display = '';
+}
+
+function hardwareCard(title) {
 	var card = el('details', { 'class': 'tf-card tf-tops-card' });
 	card.open = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 52rem)').matches);
-	card.style.display = 'none';
+	hardwareNote(card, title, _('Loading…'));
 	return card;
 }
 
@@ -958,7 +992,7 @@ function updateRow(row, a, total, topScope) {
 		 * printed - 2458.0% in a 总量 column beside "30 MiB" is what it looked
 		 * like on a real page. */
 		topText = clientName(a.top) + (topScope === 'range' ? '' :
-			' ' + fmtBytes(tb) + (a.bytes && tb <= a.bytes
+			' ' + fmtBytes(tb) + (!a.limited && a.bytes && tb <= a.bytes
 				? ' (' + (100 * tb / a.bytes).toFixed(1) + '%)' : ''));
 	}
 	setText(row.cells.top, topText);
@@ -1021,7 +1055,7 @@ function makeChart(series, interval) {
 	}
 	var top = niceTop(peak);
 
-	var start = series[0].t, span = series[n - 1].t - start;
+	var start = n && series[0].t, span = n && series[n - 1].t - start;
 	var x = function(k) { return pad.l + (span > 0 ? (series[k].t - start) * iw / span : iw / 2); };
 	var y = function(v) { return pad.t + ih - (Math.max(0, Math.min(1, v / top)) * ih); };
 	var chunks = [], chunk = [];
@@ -1130,6 +1164,7 @@ function makeChart(series, interval) {
 		}));
 	}
 
+	if (!n) return svg;
 	path('down');
 	path('up');
 	/* A one-second burst can dwarf the interval average. Keep the measured
@@ -1188,10 +1223,12 @@ return view.extend({
 	 * stays available for watching the current session move. */
 	range: '24',
 
-	load: function() { return callSummary(); },
+	load: function() { return Promise.resolve(); },
 
-	render: function(summary) {
-		this.summary = summary || {};
+	render: function() {
+		this.summary = null;
+		this.historyState = _('Loading…');
+		this.summaryState = _('Loading…');
 		var self = this;
 
 		this.rateDown = el('b', {}, [ '—' ]);
@@ -1223,7 +1260,7 @@ return view.extend({
 		this.rowsEl   = el('tbody');
 		this.diagEl   = el('div', { 'class': 'tf-diag' });
 		this.chartEl  = el('div', { 'class': 'tf-chart' });
-		this.chartNote = el('span', { 'class': 'tf-chart-note' });
+		this.chartNote = el('span', { 'class': 'tf-chart-note' }, [ _('Loading…') ]);
 		/* The key for the two curves.  They are drawn in the same colours the
 		 * chart uses, so a small upload curve is identifiable rather than
 		 * looking like a stray line at the floor. */
@@ -1237,12 +1274,12 @@ return view.extend({
 		 * comment on.  Hidden until there is something to say. */
 		this.diagCardEl = el('div', { 'class': 'tf-card tf-diag-card' }, [ this.diagEl ]);
 		this.diagCardEl.style.display = 'none';
-		this.topsCardEl = hardwareCard();
+		this.topsCardEl = hardwareCard(_('NPU / TOPS'));
 		this.topsHeader = null;
 		// The 2s mirror poll owns this value; keep the node across 5s TOPS redraws.
 		this.topsReturnsEl = el('span', {}, [ '—' ]);
 		if (this.mirrorFields) this.mirrorFields.closeHint();
-		this.mirrorCard = hardwareCard();
+		this.mirrorCard = hardwareCard(_('DPDK passive sample'));
 		/* One day by default: it is the window that answers "what has been
 		 * happening", where the hour view is mostly the last few minutes. */
 		/* the chart tier is derived from the range, never chosen separately */
@@ -1279,7 +1316,11 @@ return view.extend({
 					el('div', { 'class': 'tf-rate tf-packets' }, [ this.packetsDown ]),
 					el('div', { 'class': 'tf-rate tf-packets' }, [ this.packetsUp ])
 				]),
-				el('div', { 'class': 'tf-hero-ctl' }, [ this.rangePicker.node ])
+				el('div', { 'class': 'tf-hero-ctl' }, [
+					this.rangePicker.node,
+					this.windowNote = el('small', {}, [ _('Loading…') ]),
+					this.liveNote = el('small', {}, [ 'WAN · ' + _('Loading…') ])
+				])
 			]),
 
 
@@ -1305,7 +1346,7 @@ return view.extend({
 			 * a band of empty page beside the donut.  Above the table it is one
 			 * readable block at every width, and the legend can spread sideways
 			 * instead of being squeezed into one column. */
-			el('div', { 'class': 'tf-card tf-donut-card' }, [
+			this.donutCardEl = el('div', { 'class': 'tf-card tf-donut-card' }, [
 				el('div', { 'class': 'tf-donut-wrap' }, [
 					this.donutEl,
 					/* The legend is its own labelled block: as a bare list of names
@@ -1362,34 +1403,36 @@ return view.extend({
 
 		this.listCardEl.hidden = true;
 		injectCss();
-		/* which icons exist, shipped and fetched: one small request each, so the
-		 * page never asks for an icon that is not there */
-		ensureIconIndexes();
-		/* the page works out its own dark mode; see watchTheme() */
 		watchTheme(node);
-		this.refresh(false);
+		// LuCI may run its first tick immediately after render. Start reads
+		// now, coalescing that tick without delaying the first paint.
+		function watch(fn, seconds) {
+			var start = performance.now(), first = fn.call(self);
+			poll.add(function() {
+				if (performance.now() - start < 300) return first;
+				return fn.call(self);
+			}, seconds);
+		}
+		this.refresh();
 		this.loadSeries();
-		this.pollMirror();
-		poll.add(L.bind(this.pollMirror, this), 2);
-		this.pollTops();
-		poll.add(L.bind(this.pollTops, this), 5);
+		watch(this.pollLive, 1);
+		watch(this.pollMirror, 2);
+		watch(this.pollTops, 5);
+		ensureIconIndexes();
+		var started = performance.now();
 		poll.add(L.bind(function() {
+			if (performance.now() - started < 300) return;
 			this.ticks = (this.ticks || 0) + 1;
-			if (this.ticks % 12 === 0 && !document.hidden) refreshWebsiteIcons();
+			if (document.hidden) { this.seriesStale = true; return; }
+			if (this.ticks % 12 === 0) refreshWebsiteIcons();
 			/* the chart moves on a slower clock than the counters: a redraw
 			 * every 5 s of 360 points is work nobody can see.  A tab that was
 			 * hidden is refreshed at once, though, so it never shows stale
 			 * numbers after being brought back. */
 			if (this.seriesStale || this.ticks % 6 === 0) this.loadSeries();
-			return this.refresh(false);
+			// A long archive transfer does not hold up the collector.
+			this.refresh();
 		}, this), 5);
-		/* The realtime meter has its own one-second clock.  LuCI's poll scheduler
-		 * ticks on a 1000 ms setInterval and treats the interval as a number of
-		 * ticks, so 1 is valid and fires on every tick.
-		 *
-		 * pollLive skips hidden tabs. The shared worker also sleeps after all
-		 * watchers stop asking for samples. */
-		poll.add(L.bind(this.pollLive, this), 1);
 		return node;
 	},
 
@@ -1402,9 +1445,10 @@ return view.extend({
 		// An expired sample loses its numbers, not its place in the page.
 		// Only an explicit stop or sustained unavailability collapses it.
 		var stale = L.bind(function() {
-			if (this.mirrorCard !== card || !this.mirrorFields) return;
+			if (this.mirrorCard !== card) return;
+			if (!this.mirrorFields) return hardwareNote(card, _('DPDK passive sample'), _('Status unavailable'));
 			setText(this.topsReturnsEl, '—');
-			this.mirrorFields.caption.textContent = _('Snapshot out of date');
+			this.mirrorFields.caption.textContent = _('Snapshot out of date') + ' · ' + lastSeen(this.mirrorAt);
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
 		}, this);
 		var stop = L.bind(function() {
@@ -1415,7 +1459,7 @@ return view.extend({
 			if (this.mirrorFields) this.mirrorFields.closeHint();
 			card.style.display = 'none';
 		}, this);
-		return callDpdkSnapshot().then(L.bind(function(r) {
+		return timed(callDpdkSnapshot, 1800).then(L.bind(function(r) {
 			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
 			if (r && r.ok === true && r.monitoring === false) return stop();
 			var s = r && r.stats;
@@ -1426,9 +1470,10 @@ return view.extend({
 			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {
 				    return Number.isSafeInteger(s[k]) && s[k] >= 0;
 			    }) || s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
-			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) return;
+			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) throw new Error('Invalid sample');
 
 			if (age >= 8000) return stale();
+			this.mirrorAt = Date.now() - age;
 			var caption = r.name + ' · ' + s.duration_ms + ' ms' +
 				(s.limited ? ' · ' + _('Sample limit reached') : '');
 			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
@@ -1535,25 +1580,36 @@ return view.extend({
 			clearTimeout(this.mirrorRemoval);
 			this.mirrorExpiry = setTimeout(stale, 8000 - age);
 			this.mirrorRemoval = setTimeout(stop, 30000 - age);
-		}, this)).catch(function() { /* Existing freshness timers stay armed. */ });
+		}, this)).catch(L.bind(function() {
+			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
+			// The expiry timer still clears every metric eight seconds after sampling.
+			if (card.style.display === 'none') return;
+			if (!this.mirrorAt || Date.now() - this.mirrorAt >= 8000) return stale();
+			this.mirrorFields.caption.textContent = lastSeen(this.mirrorAt);
+		}, this));
 	},
 
 	/* Optional provider, metadata only. Never contributes to totals/rates. */
 	pollTops: function() {
 		if (document.hidden) return Promise.resolve();
-		return callNpuStatus().then(L.bind(function(r) {
-			var model = topsStatusModel(r);
-			if (!model) {
-				if (this.lastTops) this.renderTops(this.lastTops, true);
-				else this.topsCardEl.style.display = 'none';
+		return timed(callNpuStatus).then(L.bind(function(r) {
+			if (r && r.available === false && r.coverage === 'provider_missing') {
+				this.lastTops = null;
+				this.topsCardEl.style.display = 'none';
 				return;
 			}
+			var model = topsStatusModel(r);
+			if (!model || !counter(r.sampled_at) || !r.sampled_at) throw new Error('Invalid TOPS sample');
 			this.lastTops = model;
-			var age = Date.now() / 1000 - r.sampled_at;
-			this.renderTops(model, !Number.isSafeInteger(r.sampled_at) || age < -2 || age > 30);
+			this.topsAt = r.sampled_at * 1000;
+			var age = Date.now() - this.topsAt;
+			this.renderTops(model, age < -2000 || age > 30000);
 		}, this)).catch(L.bind(function() {
 			if (this.lastTops) this.renderTops(this.lastTops, true);
-			else this.topsCardEl.style.display = 'none';
+			else {
+				this.topsHeader = null;
+				hardwareNote(this.topsCardEl, _('NPU / TOPS'), _('Status unavailable'));
+			}
 		}, this));
 	},
 
@@ -1583,7 +1639,7 @@ return view.extend({
 		}
 		var badge = this.topsHeader.badge;
 		badge.setAttribute('class', 'tf-tops-badge ' + (stale ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : ''));
-		dom.content(badge, [ stale ? _('Snapshot out of date') : firmware ]);
+		dom.content(badge, [ stale ? _('Snapshot out of date') + ' · ' + lastSeen(this.topsAt) : firmware ]);
 		var versions = [], role = '';
 		m.firmwareInfo.split(/\r?\n/).forEach(function(line) {
 			if (/^npu-(mgmt|offload) FW information:$/.test(line)) role = line.indexOf('mgmt') >= 0 ? 'MGMT' : 'Offload';
@@ -1653,14 +1709,29 @@ return view.extend({
 	 * two things a range change does - which window the table aggregates and
 	 * which tier the curve reads - can be driven and checked as one step. */
 	setRange: function(v) {
+		if (this.range === v) return;
 		this.range = v;
+		this.historyRequest = null;
+		this.historyAt = null;
+		this.historyState = _('Loading…');
+		this.archiveEmpty = false;
+		this.lastSig = null;
+		this.lastDrawStats = this.lastDrawItems = null;
+		this.sumBits = this.lastItems = [];
+		this.drawDiag([]);
+		this.listCardEl.hidden = this.donutCardEl.hidden = true;
+		setText(this.totalEl, '—');
 		this.setSeriesRange(tierOfRange(v));
-		this.refresh(true);
+		this.updateWindow();
+		this.refresh();
 	},
 
 	setSeriesRange: function(range) {
 		if (!SERIES_RANGES[range] || this.seriesRange === range) return;
 		this.seriesRange = range;
+		this.series = this.seriesAt = null;
+		dom.content(this.chartEl, []);
+		this.chartNote.textContent = _('Loading…');
 		this.loadSeries();
 	},
 
@@ -1675,14 +1746,20 @@ return view.extend({
 			return Promise.resolve();
 		}
 		this.seriesStale = false;
-		return callSeries(range).then(function(s) {
+		return timed(function() { return callSeries(range); }).then(function(s) {
 			if (generation !== self.seriesGeneration || range !== self.seriesRange) return;
-			self.series = s || null;
+			if (!s || s.range !== range || !counter(s.interval) || !s.interval ||
+				!Array.isArray(s.points) || !s.points.every(function(p) {
+					return Array.isArray(p) && (p.length === 3 || p.length === 6) && p.every(counter);
+				})) throw new Error('Invalid series');
+			self.series = s;
+			self.seriesAt = s.points.length ? Date.now() : null;
 			self.drawSeries();
 		}).catch(function() {
 			if (generation !== self.seriesGeneration || range !== self.seriesRange) return;
-			self.series = null;
-			self.drawSeries();
+			self.seriesStale = true;
+			self.chartNote.textContent = lastSeen(self.seriesAt);
+			if (!self.seriesAt) dom.content(self.chartEl, []);
 		});
 	},
 
@@ -1693,20 +1770,11 @@ return view.extend({
 
 		while (this.chartEl.firstChild) this.chartEl.removeChild(this.chartEl.firstChild);
 
-		/* An empty chart still gets its frame: a card with nothing in it reads
-		 * as broken, a flat line at the floor reads as "no traffic yet". */
 		var series = pts.map(function(p) {
 			return { t: Number(p[0]) || 0, down: (Number(p[1]) || 0) / iv, up: (Number(p[2]) || 0) / iv,
 				pk: Number(p[3]) || 0, pu: Number(p[4]) || 0, pn: Number(p[5]) || 0 };
 		});
-		var now = Math.floor(Date.now() / 1000);
-		if (!series.length) {
-			var spans = { '1h': 3600, '12h': 43200, '24h': 86400, '7d': 604800 };
-			var span = spans[(s && s.range) || this.seriesRange] || 3600;
-			series = [ { t: now - span, down: 0, up: 0 }, { t: now, down: 0, up: 0 } ];
-		}
 		this.chartEl.appendChild(makeChart(series, iv));
-
 		if (!pts.length) {
 			var empty = el('div', { 'class': 'tf-chart-empty' }, [ _('No samples yet') ]);
 			this.chartEl.appendChild(empty);
@@ -1738,43 +1806,76 @@ return view.extend({
 			' · ' + hhmm(first) + '–' + hhmm(last);
 	},
 
+	// Only the current range may replace the table. The collector, WAN
+	// meter, chart and hardware panels have independent freshness clocks.
+	updateWindow: function() {
+		var s = this.summary, ranged = this.range !== 'session', notes = [];
+		var session = !ranged || !this.historyAt;
+		if (ranged && this.historyState) notes.push(this.historyState);
+		if (session && !s) {
+			this.listCardEl.hidden = this.donutCardEl.hidden = true;
+			this.sumBits = [];
+			this.drawDiag([]);
+			setText(this.totalEl, '—');
+		}
+		if (session && s) {
+			if (ranged) notes.push(_('Since start'));
+			this.donutCardEl.hidden = false;
+			this.renderLive(s);
+			if (s.client_coverage === 'limited') notes.push(_('Client coverage limited'));
+			else if (s.client_coverage === 'unavailable') notes.push(_('Client data unavailable'));
+		}
+		else if (s) this.drawStatus(s, this.lastItems || []);
+		else this.renderStrip();
+		if (this.summaryState && notes.indexOf(this.summaryState) < 0)
+			notes.push(this.historyAt ? _('State') + ' · ' + this.summaryState : this.summaryState);
+		setText(this.windowNote, notes.join(' · '));
+	},
+
 	refresh: function() {
 		var self = this, range = this.range;
-		var generation = this.refreshGeneration = (this.refreshGeneration || 0) + 1;
-		/* The collector state is fetched in every mode, not only in the session
-		 * view: the strip describes the running collector rather than a window,
-		 * so it is drawn whichever window the data cards are showing.  This is
-		 * also what makes choosing a range a whole-page refresh, instead of a
-		 * curve that moves while the readings around it stay as they were. */
-		return callSummary().then(function(s) {
-			if (generation !== self.refreshGeneration || range !== self.range) return;
-			self.summary = s || {};
-			rememberNames(self.summary);
-			if (range === 'session') { self.renderLive(self.summary); return; }
-			return callHourly(Number(range)).then(function(h) {
-				if (generation !== self.refreshGeneration || range !== self.range) return;
-				/* remembered so the strip can still answer "how many hours does
-				 * the archive hold" after the reader switches to the session
-				 * view, which does not fetch the history at all */
-				self.archHours = ((h && h.hours) || []).length;
-				/* Nothing archived yet for this range.  That is the normal state
-				 * for the first hour after an install or a reflash, because the
-				 * history only gets its first row when the clock crosses the
-				 * hour - and waiting for it left the default view blank while the
-				 * collector was measuring perfectly well.  There is data to show,
-				 * so show it: the session counters are what "since start" draws.
-				 * The bucket reading stays 0, which is what says the archive is
-				 * still empty rather than pretending a day of history exists. */
-				if (!h || !h.hours || !h.hours.length) {
-					self.archiveEmpty = true;
-					self.renderLive(self.summary);
-					return;
-				}
-				self.archiveEmpty = false;
-				self.renderHourly(h);
-				self.drawStatus(self.summary, self.lastItems || []);
+		if (!this.summaryRequest) {
+			this.summaryRequest = timed(callSummary).then(function(s) {
+				if (!s || !counter(s.collected_at) || !s.collected_at ||
+				    (!bytePair(s.iface) && (!bytePair(s.totals) ||
+				      (s.rounds === 0 && !s.totals.down && !s.totals.up))) ||
+				    (s.apps != null && (!Array.isArray(s.apps) || !s.apps.every(appCounter))) ||
+				    (s.clients != null && !Array.isArray(s.clients))) throw new Error('No snapshot');
+				self.summary = s;
+				rememberNames(s);
+				self.summaryState = s.interval && Date.now()/1000 - s.collected_at > 3*s.interval + 15
+					? lastSeen(s.collected_at * 1000) : '';
+			}).catch(function() {
+				self.summaryState = self.summary ? lastSeen(self.summary.collected_at * 1000) : _('Status unavailable');
+			}).then(function() {
+				self.summaryRequest = null;
+				self.updateWindow();
 			});
-		});
+		}
+		if (range === 'session') return this.summaryRequest;
+		if (!this.historyRequest) {
+			var current = function() { return self.historyRequest === request && self.range === range; };
+			var request = this.historyRequest = callHourly(Number(range), current).then(function(h) {
+				if (!current()) return;
+				if (h.hours.length) {
+					self.renderHourly(h);
+					self.donutCardEl.hidden = false;
+					self.lastSig = null;
+				}
+				self.archHours = h.hours.length;
+				self.archiveEmpty = !self.archHours;
+				self.historyState = self.archiveEmpty ? _('No samples yet') : '';
+				self.historyAt = self.archiveEmpty ? null : Date.now();
+			}).catch(function() {
+				if (current()) self.historyState = _('History unavailable') +
+					(self.historyAt ? ' · ' + lastSeen(self.historyAt) : '');
+			}).then(function() {
+				if (!current()) return;
+				self.historyRequest = null;
+				self.updateWindow();
+			});
+		}
+		return Promise.all([this.summaryRequest, this.historyRequest]);
 	},
 
 	/* The strip: one row of identical boxes holding the collector's own state and
@@ -1923,7 +2024,11 @@ return view.extend({
 		var iv = Number(s.interval) || 0;
 
 		var state, warn = false;
-		if (!at) {
+		if (this.summaryState) {
+			state = this.summaryState;
+			warn = true;
+		}
+		else if (!at) {
 			state = _('Collector has not produced a snapshot yet');
 			warn = true;
 		}
@@ -1942,14 +2047,14 @@ return view.extend({
 		 * reshuffle itself as the collector's state changes. */
 		var bits = [
 			{ k: _('State'), v: state, warn: warn },
-			{ k: _('Flows'), v: String(Number(s.flows) || 0) },
-			{ k: _('Name hints'), v: String(Number(s.dnsmap_lines) || 0) },
+			{ k: _('Flows'), v: counter(s.flows) ? String(s.flows) : '—' },
+			{ k: _('Name hints'), v: counter(s.dnsmap_lines) ? String(s.dnsmap_lines) : '—' },
 			/* which layer is producing the client totals: the nft counters see
 			   every packet, the conntrack fallback only what the connection table
 			   knows.  A fallback is not an error, but it must not look like one
 			   and the same page, or a silent degradation reads as "the network
 			   got quiet". */
-			{ k: _('Counting method'), v: s.acct ? _('nft counters') : _('conntrack'),
+			{ k: _('Counting method'), v: s.acct === 1 ? _('nft counters') : s.acct === 0 ? _('conntrack') : '—',
 			  warn: !s.acct && !!s.acct_error },
 			/* which collector build is running: the first thing to check when a
 			   fix does not seem to be in effect after installing the package */
@@ -2018,13 +2123,27 @@ return view.extend({
 	},
 
 	pollLive: function() {
-		if (document.hidden) {
-			this.renderRealtime(null);
-			return Promise.resolve();
+		var self = this;
+		function clear() {
+			clearTimeout(self.liveExpiry);
+			self.liveAt = null;
+			self.renderRealtime(null);
+			setText(self.liveNote, 'WAN · ' + _('Status unavailable'));
 		}
-		return callLive().then(L.bind(this.renderRealtime, this)).catch(L.bind(function() {
-			this.renderRealtime(null);
-		}, this));
+		if (document.hidden) { clear(); return Promise.resolve(); }
+		return timed(callLive, 1500).then(function(r) {
+			var m = realtimeModel(r);
+			if ((r && r.ready === 0) || (m && !m.fresh)) return clear();
+			if (!m) throw new Error('Invalid WAN sample');
+			self.liveAt = r.at * 1000;
+			self.renderRealtime(r);
+			setText(self.liveNote, '');
+			clearTimeout(self.liveExpiry);
+			self.liveExpiry = setTimeout(clear, Math.max(0, self.liveAt + 5000 - Date.now()));
+		}).catch(function() {
+			if (!self.liveAt || Date.now() >= self.liveAt + 5000) return clear();
+			setText(self.liveNote, 'WAN · ' + lastSeen(self.liveAt));
+		});
 	},
 
 	renderLive: function(s) {
@@ -2043,13 +2162,21 @@ return view.extend({
 		var accDown = Number(t.down) || 0, accUp = Number(t.up) || 0;
 		var accTotal = accDown + accUp;
 
+		var coverage = s.client_coverage;
+		// Older collectors omit coverage on normal rounds. Keep recorded
+		// positives, but a zero needs evidence of a working counter source.
+		function clientValue(v) {
+			if (!counter(v) || coverage === 'unavailable') return undefined;
+			if (v || coverage === 'observed' || (coverage == null && s.acct === 1)) return v;
+		}
+		var clientCount = clientValue(t.client_count), clientTotal = clientValue(t.client_bytes);
 		var items = (s.apps || []).map(function(a) {
 			var d = Number(a.down) || 0, u = Number(a.up) || 0;
 			return {
 				name: a.name, down: d, up: u, bytes: d + u,
-				clients: (a.clients === undefined) ? undefined : Number(a.clients),
-				top: a.top || '',
-				top_bytes: Number(a.top_bytes) || 0
+				clients: clientValue(a.clients),
+				top: clientValue(a.top_bytes) !== undefined ? a.top || '' : '',
+				top_bytes: clientValue(a.top_bytes), limited: coverage === 'limited'
 			};
 		}).filter(hasTraffic);
 
@@ -2065,7 +2192,8 @@ return view.extend({
 		/* The collector writes a snapshot every interval while the page polls
 		 * twice as often, so half the refreshes have nothing new in them: skip
 		 * the table and the chart without touching the DOM. */
-		var sig = [ Number(s.collected_at) || 0, down, up, items.length ].join('|');
+		var sig = [ Number(s.collected_at) || 0, head.source, down, up, accDown, accUp, items.length,
+			coverage, clientTotal, clientCount, s.acct, this.archiveEmpty, this.archHours ].join('|');
 		if (sig === this.lastSig) return;
 		this.lastSig = sig;
 
@@ -2074,13 +2202,12 @@ return view.extend({
 		 * describe.  A figure above 100% is not a share at all: the client bytes
 		 * and the application bytes come from different counters, so the ratio is
 		 * left off rather than printed (it was the source of the 114.7%). */
-		var clientTotal = Number(t.client_bytes) || 0;
 		var topClient = (s.clients && s.clients.length) ? s.clients[0] : null;
 		var topText = '—';
-		if (topClient) {
-			var tb = Number(topClient.bytes) || 0;
+		if (topClient && (topClient.name || topClient.ip) && clientValue(topClient.bytes) !== undefined) {
+			var tb = topClient.bytes;
 			topText = (topClient.name || topClient.ip) + ' ' + fmtBytes(tb) +
-				(clientTotal > 0 && tb <= clientTotal
+				(coverage !== 'limited' && clientTotal > 0 && tb <= clientTotal
 					? ' (' + (100 * tb / clientTotal).toFixed(1) + '%)' : '');
 		}
 
@@ -2096,7 +2223,7 @@ return view.extend({
 			topText: topText,
 			/* the grand row's client is the current run's, like the app cells */
 			topScope: 'session',
-			clientCount: (t.client_count === undefined) ? undefined : Number(t.client_count)
+			clientCount: clientCount
 		});
 
 		/* The three kinds partition the client traffic, so the shares add up to
@@ -2118,7 +2245,7 @@ return view.extend({
 		 * the conntrack accounting can miss.  The application breakdown is then
 		 * a share *of that total*, and the gap between the two is what the page
 		 * should be honest about rather than hide. */
-		var acct = s.accounted || null;
+		var acct = coverage === 'unavailable' || coverage === 'limited' ? null : s.accounted;
 		var acctAll = acct ? (Number(acct.down) || 0) + (Number(acct.up) || 0) : 0;
 		/* The window's boxed readings.  They are the same five in both views so
 		 * the strip keeps its shape when the range changes; in the session view
@@ -2130,9 +2257,9 @@ return view.extend({
 		this.drawSummary([
 			{ cap: _('Bucket'), val: this.archiveEmpty ? '0'
 				: (this.archHours === undefined ? '—' : String(this.archHours)) },
-			{ cap: _('Browser clients'), val: fmtBytes(clientTotal) },
-			{ cap: _('Router and tunnel'), val: fmtBytes(t.router) },
-			{ cap: _('Devices'), val: String(Number(t.client_count) || 0) },
+			{ cap: _('Browser clients'), val: clientTotal === undefined ? '—' : fmtBytes(clientTotal) },
+			{ cap: _('Router and tunnel'), val: counter(t.router) ? fmtBytes(t.router) : '—' },
+			{ cap: _('Devices'), val: clientCount === undefined ? '—' : String(clientCount) },
 			/* Count product and site rows; protocol buckets are visible in the
 			 * ranked table but are not applications or sites. */
 			{ cap: _('Apps and sites'), val: String(groupServices(items).filter(function(a) { return !isBucket(a.name); }).length) }
@@ -2185,7 +2312,7 @@ return view.extend({
 
 	renderHourly: function(h) {
 		var hours = (h && h.hours) || [];
-		var agg = {}, clAgg = {};
+		var agg = Object.create(null), clAgg = Object.create(null);
 		hours.forEach(function(b) {
 			(b.apps || []).forEach(function(a) {
 				var k = a.name;
@@ -2197,19 +2324,19 @@ return view.extend({
 				 * bytes wins.  The client count is the largest single hour rather
 				 * than a sum: the archive has no way to tell whether the same device
 				 * was counted in two hours, and a sum would overstate it. */
-				var tb = Number(a.top_bytes) || 0;
-				if (a.top && tb >= (agg[k].top_bytes || 0)) {
+				var tb = a.top_bytes;
+				if (a.top && counter(tb) && tb >= (agg[k].top_bytes || 0)) {
 					agg[k].top = a.top;
 					agg[k].top_bytes = tb;
 				}
-				if (a.clients !== undefined) {
-					var n = Number(a.clients) || 0;
+				if (counter(a.clients)) {
+					var n = a.clients;
 					if (agg[k].clients === undefined || n > agg[k].clients) agg[k].clients = n;
 				}
 			});
 			(b.clients || []).forEach(function(c) {
-				var ip = c.ip || '?';
-				clAgg[ip] = (clAgg[ip] || 0) + (Number(c.bytes) || 0);
+				if (!c || typeof c.ip !== 'string' || !c.ip || !counter(c.bytes)) return;
+				clAgg[c.ip] = (clAgg[c.ip] || 0) + c.bytes;
 			});
 		});
 		var items = Object.keys(agg).map(function(k) {
@@ -2287,7 +2414,7 @@ return view.extend({
 			 * archive carries no device counters the two are the same number, the
 			 * difference is zero, and the ring is exactly what it was before. */
 			shareTotal: total, shareDown: gd, shareUp: gu,
-			topText: topText, clientCount: cl.length,
+			topText: topText, clientCount: cl.length || undefined,
 			/* this row's client comes from the range's own client rows, so the
 			 * cell must not claim to be the current run's */
 			topScope: 'range'
@@ -2305,12 +2432,16 @@ return view.extend({
 		 * session, and inventing a range figure out of a session one is exactly
 		 * the kind of number this page should not show. */
 		var rt = 0;
-		hours.forEach(function(b) { rt += Number(b.router) || 0; });
+		var routerValid = hours.length && hours.every(function(b) {
+			if (!counter(b.router)) return false;
+			rt += b.router;
+			return true;
+		});
 		this.drawSummary([
 			{ cap: _('Bucket'), val: String(hours.length) },
-			{ cap: _('Browser clients'), val: fmtBytes(clTotal) },
-			{ cap: _('Router and tunnel'), val: fmtBytes(rt) },
-			{ cap: _('Devices'), val: String(cl.length) },
+			{ cap: _('Browser clients'), val: cl.length ? fmtBytes(clTotal) : '—' },
+			{ cap: _('Router and tunnel'), val: routerValid ? fmtBytes(rt) : '—' },
+			{ cap: _('Devices'), val: cl.length ? String(cl.length) : '—' },
 			{ cap: _('Apps and sites'), val: String(groupServices(items).filter(function(a) { return !isBucket(a.name); }).length) }
 		]);
 		/* nothing to add here: every note this view has is already in the strip */
@@ -2907,7 +3038,8 @@ function injectCss() {
 		'.tf-page .tf-rate-arrow{font-size:1rem;}',
 		'.tf-page .tf-rate-down .tf-rate-arrow,.tf-page .tf-rate-down b{color:var(--tf-down);}',
 		'.tf-page .tf-rate-up .tf-rate-arrow,.tf-page .tf-rate-up b{color:var(--tf-up);}',
-		'.tf-page .tf-hero-ctl{margin-left:auto;display:flex;flex-direction:column;gap:.4rem;align-items:flex-end;}',
+		'.tf-page .tf-hero-ctl small:empty{display:none;}',
+		'.tf-page .tf-hero-ctl{flex-wrap:wrap;margin-left:auto;display:flex;flex-direction:column;gap:.4rem;align-items:flex-end;}',
 		'.tf-page .tf-packets b{font-size:.95rem;}',
 
 		/* throughput chart.  Title and range on one line, the reading and the
@@ -2989,7 +3121,7 @@ function injectCss() {
 
 		/* layout: the donut card is a full-width block above the table, so these
 		 * are ordinary cards rather than the two flexible columns they used to be */
-		'.tf-page .tf-list-card[hidden]{display:none!important;}',
+		'.tf-page .tf-donut-card[hidden],.tf-page .tf-list-card[hidden]{display:none!important;}',
 		'.tf-page .tf-list-card{min-width:0;padding-bottom:.4rem;overflow-x:auto;}',
 		'.tf-page .tf-donut-wrap{display:flex;align-items:center;gap:1.1rem 1.6rem;flex-wrap:wrap;}',
 		/* the ring is a fixed 168px figure, so it is the positioned box and the

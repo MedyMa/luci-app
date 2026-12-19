@@ -1994,13 +1994,36 @@ prune_hourly() {
 json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
 write_summary() {
-    local hour flows dnsmap wd wu
+    local hour flows dnsmap wd wu devices
     hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
     # wc -l, not "grep -c . || echo 0": an empty file makes grep print 0 *and*
     # exit non-zero, so the fallback would append a second 0 and the "field":
     # value would end up spanning two lines, which is not valid JSON.
     flows=$(wc -l < "$STATE_DIR/flow.state" 2>/dev/null || echo 0)
     dnsmap=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
+
+    # Omit both client readings if the ledger cannot be aggregated.
+    devices=
+    # Keep the billing ledger address-keyed. Present a confirmed dual-stack
+    # station once, using its busiest address as a stable display key.
+    awk -F'\t' -v devices="$STATE_DIR/devices.tsv" '
+        BEGIN {
+            while ((getline l < devices)>0) {
+                split(l,f,"\t"); mac[f[1]]=f[2]
+            }
+            close(devices)
+        }
+        {
+            if (!$1 || $2 !~ /^[0-9]+$/) { invalid = 1; next }
+            id=($1 in mac)?mac[$1]:$1
+            total[id]+=$2
+            if ($2>peak[id]) { primary[id]=$1; peak[id]=$2 }
+        }
+        END {
+            if (invalid) exit 1
+            for (id in total) if (total[id]>0) printf "%s\t%.0f\n",primary[id],total[id]
+        }' "$STATE_DIR/clients.tsv" > "$STATE_DIR/device-totals.tsv" 2>/dev/null &&
+        devices=$(wc -l < "$STATE_DIR/device-totals.tsv" 2>/dev/null)
 
     {
         printf '{"collected_at":%s,"interval":%s,"hour":"%s","flows":%s,"dnsmap_lines":%s,' \
@@ -2014,10 +2037,12 @@ write_summary() {
         printf '"version":"%s"' "$COLLECTOR_VERSION"
         printf ',"identification":"%s","evidence":%s' "$CFG_MODE" "$IDENTITY"
         printf ',"acct":%s' "$ACCT_ON"
-        if [ "$ACCT_ON" != 1 ] && [ "${CT_CONTIGUOUS:-0}" != 1 ]; then
+        if [ -z "$devices" ] || { [ "$ACCT_ON" != 1 ] && [ "${CLIENT_CT_OK:-0}" != 1 ]; }; then
             printf ',"client_coverage":"unavailable"'
         elif [ "${CLIENT_LIMITED:-0}" = 1 ]; then
             printf ',"client_coverage":"limited"'
+        else
+            printf ',"client_coverage":"observed"'
         fi
         # Forcing the nft counters on a router that offloads is the one
         # combination that undercounts silently, so the page is told to say so
@@ -2059,23 +2084,6 @@ write_summary() {
         # first thing to look at when a client list seems to have the box in it
         printf ',"self":"%s"' "$(printf '%s' "$CFG_SELF" | tr ' ' '\n' | grep -v '^$' | head -4 | tr '\n' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
         app_clients /dev/null > "$STATE_DIR/ac.agg"
-        # Keep the billing ledger address-keyed. Present a confirmed dual-stack
-        # station once, using its busiest address as a stable display key.
-        awk -F'\t' -v devices="$STATE_DIR/devices.tsv" '
-            BEGIN {
-                while ((getline l < devices)>0) {
-                    split(l,f,"\t"); mac[f[1]]=f[2]
-                }
-                close(devices)
-            }
-            {
-                id=($1 in mac)?mac[$1]:$1
-                total[id]+=$2
-                if ($2>peak[id]) { primary[id]=$1; peak[id]=$2 }
-            }
-            END {
-                for (id in total) if (total[id]>0) printf "%s\t%.0f\n",primary[id],total[id]
-            }' "$STATE_DIR/clients.tsv" > "$STATE_DIR/device-totals.tsv"
         printf ',"querylog":"%s","apps":[' "$(json_escape "$CFG_QUERYLOG")"
         # The heaviest N applications are picked inside awk instead of by a
         # "sort | head | awk" pipeline: the table is small but the pipeline cost
@@ -2158,8 +2166,10 @@ write_summary() {
         printf '],"totals":{'
         awk -F'\t' -v clients="$STATE_DIR/clients.tsv" '
             BEGIN {
-                while ((getline l < clients) > 0) {
-                    split(l, f, "\t"); client_bytes += f[2] + 0
+                while ((rc = getline l < clients) > 0) {
+                    split(l, f, "\t")
+                    if (!f[1] || f[2] !~ /^[0-9]+$/) invalid = 1
+                    client_bytes += f[2] + 0
                 }
                 close(clients)
             }
@@ -2167,10 +2177,11 @@ write_summary() {
             up += $2; down += $3
             if ($1 == "Other") ou += $2 + $3
         } END {
-            printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f,\"client_bytes\":%.0f", down, up, ou, client_bytes
+            printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f", down, up, ou
+            if (rc == 0 && !invalid) printf ",\"client_bytes\":%.0f", client_bytes
         }' "$STATE_DIR/totals.tsv" 2>/dev/null
         printf ',"router":%s' "$(cat "$STATE_DIR/router.tsv" 2>/dev/null || echo 0)"
-        printf ',"client_count":%s' "$(wc -l < "$STATE_DIR/device-totals.tsv" 2>/dev/null || echo 0)"
+        [ -z "$devices" ] || printf ',"client_count":%s' "$devices"
         # The second field preserves legacy counters. New cross-client matches are forbidden.
         # Older empty sessions stored four separate lines of zeroes.
         awk -F'\t' 'NR == 1 { printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4 }' \
@@ -2225,7 +2236,9 @@ run() {
         if [ "$WINDOW_OK" = 1 ] && (umask 077; : > "$STATE_DIR/window.tsv"); then
             WINDOW_FILE="$STATE_DIR/window.tsv"
         fi
-        if ! classify || [ -z "$WINDOW_FILE" ] ||
+        CLIENT_CT_OK=0
+        if classify; then CLIENT_CT_OK=$CT_CONTIGUOUS; fi
+        if [ "$CLIENT_CT_OK" != 1 ] || [ -z "$WINDOW_FILE" ] ||
            ! timeout 2 python3 -B "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; then
             rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
         fi

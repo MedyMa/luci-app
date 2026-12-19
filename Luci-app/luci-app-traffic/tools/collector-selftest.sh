@@ -1159,6 +1159,41 @@ for target in acct.ct-overlap acct.abs clients.tsv; do
     chk "31 $target 替换失败时只排除已入账方向" "0" "$?"
 done
 
+# Validate the actual snapshot, including a zero from a working CT source.
+(
+    . "$T/collector-functions.sh"
+    STATE_DIR="$T/client-coverage"
+    CFG_DATADIR="$STATE_DIR/history"
+    UCI=/bin/true
+    init_state
+    WAN_IF=eth1
+    printf '222\n333\n' > "$STATE_DIR/wan.tsv"
+    write_summary && cp "$STATE_DIR/summary.json" "$T/missing.json" || exit 1
+    CLIENT_CT_OK=1
+    write_summary && cp "$STATE_DIR/summary.json" "$T/zero.json" || exit 1
+    CLIENT_LIMITED=1
+    printf '192.0.2.1\t33\t13\t20\n' > "$STATE_DIR/clients.tsv"
+    write_summary && cp "$STATE_DIR/summary.json" "$T/limited.json" || exit 1
+    for mode in absent malformed; do
+        rm -f "$STATE_DIR/clients.tsv"
+        if [ "$mode" = malformed ]; then printf '192.0.2.1\tbad\n' > "$STATE_DIR/clients.tsv"; fi
+        write_summary && cp "$STATE_DIR/summary.json" "$T/$mode.json" || exit 1
+    done
+    python3 - "$T" <<'PYTHON'
+import json,sys
+from pathlib import Path
+for case, coverage, value in [('missing','unavailable',0),('zero','observed',0),
+                              ('limited','limited',33),('absent','unavailable',None),
+                              ('malformed','unavailable',None)]:
+    d=json.loads((Path(sys.argv[1])/(case+'.json')).read_text())
+    assert d['client_coverage']==coverage, case
+    assert d['iface']==dict(dev='eth1',down=222,up=333)
+    assert d['totals'].get('client_bytes')==value,case
+    assert d['totals'].get('client_count')==(1 if value else value),case
+PYTHON
+)
+chk "32 客户端缺测、实测零、受限、账本异常均保留 WAN" "0" "$?"
+
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"

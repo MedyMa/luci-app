@@ -136,8 +136,12 @@ available sources. Counters remain available when observations fail.
    reconstruct lost history or provide storage across power loss.
 
    In the summary, `client_coverage` is `unavailable` when neither source
-   supplied a bill and `limited` for conservative overlap exclusions. An
-   absent field makes no completeness claim. CT window coverage is separate.
+   supplied a bill and `limited` for conservative overlap exclusions.
+   `observed` records that a counter source supplied this round. An
+   absent field makes no completeness claim. The view keeps positive legacy
+   readings and accepts explicit zero with a confirmed counter source.
+   Session coverage never masks WAN counters or archived client rows.
+   CT window coverage is separate.
    When WAN and CT samples are both missing the rate series skips the point.
 
 ### Identity and coverage
@@ -358,6 +362,18 @@ round trip was only ever validating a file this package wrote itself.
 ## The page
 
 Found under **Services → 流量统计** (`admin/services/traffic`).
+
+The initial render starts six reads independently. The session is labeled
+when used while a selected archive is unavailable or empty. Each history
+chunk has a 4.5 s deadline. Late replies cannot replace a newer selection.
+On a refresh error, a previous reading shows its time. The WAN meter and
+passive mirror expire after 5 and 8 seconds respectively. An empty chart
+keeps its axes without drawing a zero line. Hardware panels use the existing
+52 rem breakpoint once, then preserve the reader's own choices.
+
+For offline verification run `node tools/history-transfer-selftest.js` and
+`node tools/first-paint-selftest.cjs <luci-feed> <argon-css-dir> [unpacked-root]`
+with Playwright and Chromium. The browser uses synthetic RPC replies.
 
 The layout follows the Argon theme's card style: translucent blurred panels,
 rounded corners, a soft shadow, and the theme's own primary colour as the
