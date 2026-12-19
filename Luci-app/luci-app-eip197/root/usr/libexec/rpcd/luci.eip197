@@ -72,9 +72,36 @@ def sampler_epoch():
     return hashlib.sha256(boot + b'/' + str(inode).encode()).hexdigest()[:32]
 
 
+# debugfs.c emits four lines per Inline XFRM state. An empty read is a
+# valid empty list. A partial record or unknown ABI invalidates the pair.
+_XFRM = re.compile(
+    rb'XFRM STATE: spi 0x[0-9a-f]{1,8}, cdrt_idx {1,3}[0-9]{1,10}: (?:INBOUND|OUTBOUND)\n'
+    rb'\tState: (configured|rekey-required)\n'
+    rb'\tHost bytes: ([0-9]{1,20})\n'
+    rb'\tHost packets \(TX submitted / RX delivered\): ([0-9]{1,20})\n')
+
+
+def inline_counts():
+    with open('/sys/kernel/debug/mtk_crypto/xfrm_params', 'rb') as f:
+        data = f.read(65537)
+    if len(data) > 65536:
+        return None
+    pos = configured = rekey = 0
+    while pos < len(data):
+        m = _XFRM.match(data, pos)
+        if not m or max(int(m[2]), int(m[3])) >= 1 << 64:
+            return None
+        pos = m.end()
+        if m[1] == b'configured':
+            configured += 1
+        else:
+            rekey += 1
+    return configured, rekey
+
+
 def status():
     loaded = os.path.isdir(BASE)
-    out = dict(ok=True, loaded=loaded, af=os.path.isdir('/sys/module/algif_aead'),
+    out = dict(ok=True, loaded=loaded, sa_valid=False, af=os.path.isdir('/sys/module/algif_aead'),
                state='unknown' if loaded else 'idle', sampled=time.monotonic_ns() // 1000000)
     policy = read(POLICY, 16)
     out['tx_mode'] = next((m for m in TX_MODES if policy == (m + '\n').encode()), 'native')
@@ -101,10 +128,9 @@ def status():
                    **dict(zip(('tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors'),
                               data.decode().split()[1:])))
     try:
-        with open('/sys/kernel/debug/mtk_crypto/xfrm_params', 'rb') as f:
-            xfrm = f.read(65537)
-        if len(xfrm) <= 65536:
-            out.update(sa=xfrm.count(b'State: configured'), stale=xfrm.count(b'State: rekey-required'))
+        pair = inline_counts()
+        if pair is not None:
+            out.update(sa=pair[0], stale=pair[1], sa_valid=True)
     except OSError:
         pass
     return out

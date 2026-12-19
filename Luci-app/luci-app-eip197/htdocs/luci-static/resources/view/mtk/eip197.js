@@ -291,7 +291,7 @@ return view.extend({
 				current=null;
 				cells.actual.textContent='读取失败';
 				cells.actual.className='ei-pill ei-warn';
-				cells.encrypt.textContent=cells.decrypt.textContent='—';
+				cells.sa.textContent=cells.encrypt.textContent=cells.decrypt.textContent='—';
 				note.textContent='状态读取失败，稍后自动重试。';
 				controls();
 				return;
@@ -313,7 +313,8 @@ return view.extend({
 			cells.applied.textContent=s.mode?'当前：'+modeLabels[s.mode]:'';
 			cells.health.textContent=states[s.state]||'—';
 			cells.af.textContent=typeof s.af==='boolean'?(s.af?'已加载':'未检测到'):'—';
-			cells.sa.textContent=[s.sa,s.stale].every(v=>Number.isSafeInteger(v) && v>=0)?s.sa+' / '+s.stale:'—';
+			cells.sa.textContent=s.loaded && s.sa_valid===true &&
+				[s.sa,s.stale].every(v=>Number.isSafeInteger(v) && v>=0)?s.sa+' / '+s.stale:'—';
 			for (const k of ['tls_hw','tls_bytes','tls_cpu','tls_busy','bytes','enc','dec','pending','bad','faults','rejected','software','fallback','cpu_bad','cpu_errors'])
 				cells[k].textContent=count(s[k]);
 			controls();
