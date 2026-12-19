@@ -785,7 +785,10 @@ def probe_read(session):
         return None
     try:
         with open(PROBE) as f:
-            job = json.loads(f.read(1537))
+            raw = f.read(4097)
+            if len(raw) > 4096:
+                return None
+            job = json.loads(raw)
         if (isinstance(job, dict) and job.get('session') == session and
                 type(job.get('stamp')) is int and isinstance(job.get('state'), str)):
             age = int(time.monotonic() * 1000) - job['stamp']
@@ -833,7 +836,7 @@ def probe_status(record, hw):
     if job:
         job.pop('selection', None)
         job.pop('window', None)
-        for key in ('request_id', 'arm_id', 'rx_witness'):
+        for key in ('request_id', 'arm_id', 'rx_witness', 'rx_train', 'ring_read_ms'):
             job.pop(key, None)
     return dict(gate=gate, last=job)
 
@@ -898,6 +901,7 @@ def train_request(unicast=False, *, asm_source=None):
                 return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed', 'token')}
             if not announced and row['state'] in ('seen','absent','invalid','unobserved','limited'):
                 raise ValueError('接收窗口已结束，未确认发包时机')
+            export_train_rings(row)
             witness = row.pop('rx_witness', None)
             if request and witness:
                 print(json.dumps(witness), flush=True)
@@ -1122,6 +1126,32 @@ def probe_result(ledger):
                                         wireless=wireless, miss=reason)
 
 
+def read_train_rings(job, rx):
+    # Optional r52 receipt on the original sealed fd. Never reopen or re-arm.
+    import struct
+    window = job['window']
+    masks = window['rings']
+    start = int(time.monotonic() * 1000)
+    values = list(struct.unpack('=56I', fcntl.ioctl(rx.fileno(), 0x80e0527b, bytes(224))))
+    if (values[:4] != [1, job['generation'], job['token'], job.get('asm_source', 0)] or
+            values[4] >= 5000 or values[5:8] != [window['cx0_batches'], masks['crx'], masks['drx']]):
+        return
+    # Keep token and source out of probe-result and the regular monitor.
+    job.update(rx_train=values, ring_read_ms=start)
+
+
+def export_train_rings(row):
+    values = row.pop('rx_train', None)
+    start = row.pop('ring_read_ms', None)
+    if (not isinstance(values, list) or len(values) != 56 or type(start) is not int or
+            any(type(v) is not int or not 0 <= v < 2**32 for v in values)):
+        return
+    elapsed = int(time.monotonic() * 1000) - start
+    if elapsed >= 0 and isinstance(row.get('window'), dict):
+        values[4] += elapsed
+        row['window']['train_rings'] = values
+
+
 def finish_probe(job, ledger, hardware, rx=None):
     import struct
     if job['state'] == 'armed' and 'token' in job:
@@ -1188,6 +1218,8 @@ def finish_probe(job, ledger, hardware, rx=None):
                                 and bool(frames) == bool(t.get('frames')) and bool(wdma) == bool(t.get('wdma'))):
                             job['window']['rings'] = dict(crx=crx, drx=drx, frames=frames,
                                                           wdma=wdma, copies=copies, marked=marked)
+                            if job.get('rx_witness') and not job.get('unicast'):
+                                read_train_rings(job, rx)
             except (OSError, AttributeError, ValueError, struct.error):
                 pass  # Older RX drivers only return cursor masks.
     try:
@@ -1976,7 +2008,7 @@ if __name__ == '__main__':
             sys.exit('No recent result for this monitor')
         print(json.dumps({k: v for k, v in row.items()
                           if k not in ('session', 'token', 'stamp', 'armed',
-                                       'request_id', 'arm_id', 'rx_witness', 'asm_source')}))
+                                       'request_id', 'arm_id', 'rx_witness', 'asm_source', 'rx_train', 'ring_read_ms')}))
     elif sys.argv[1:] == ['ppe-clients']:
         mode, pid = service()
         record = current_sample(pid, local=True) if mode == 'monitor' else None

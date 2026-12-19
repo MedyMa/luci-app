@@ -59,6 +59,73 @@ def window_status(ack, progress, row, request):
     return 'matched' if gen == row['generation'] else 'generation-mismatch'
 
 
+def ring_status(row):
+    """Check a train receipt at router export time, independent of the endpoints."""
+    window = row.get('window')
+    if not isinstance(window, dict) or 'train_rings' not in window:
+        return 'unavailable'
+    data = window['train_rings']
+    if (not isinstance(data, list) or len(data) != 56 or
+            any(type(v) is not int or not 0 <= v < 2**32 for v in data)):
+        return 'mismatch'
+    version, generation, token, source, age, batches, crx, drx = data[:8]
+    if age >= 5000:
+        return 'expired'
+    masks = window.get('rings')
+    copies = window.get('asm_copy' if source else 'unicast_copy')
+    if (version != 1 or not 0 < generation < 0xffffffff or not token or
+            type(row.get('generation')) is not int or type(row.get('token')) is not int or
+            ('asm_source' in row and (type(row['asm_source']) is not int or not source)) or
+            generation != row.get('generation') or token != row.get('token') or
+            source != row.get('asm_source', 0) or (crx | drx) >= 16 or
+            not isinstance(masks, dict) or not isinstance(copies, dict)):
+        return 'mismatch'
+    # Fields 7..9 are per-direction sequence bitmaps, not counts.
+    totals = [0]*12
+    expected = dict(crx=crx, drx=drx, frames=0, wdma=0, copies=0, marked=0)
+    incomplete = False
+    for i in range(4):
+        values = data[8+12*i:20+12*i]
+        attempts, frames, wdma, n, size, marked, corrupt, up, down, peer, rejected, partial = values
+        bits = up | down | peer
+        unique = bin(bits).count('1')
+        if (not 0 <= corrupt <= marked <= wdma <= frames <= attempts <= 512 or
+                frames + rejected > attempts or not rejected <= partial <= attempts or
+                not marked-corrupt <= n <= wdma-corrupt or not 16*n <= size <= 1600*n or
+                sum(bin(m).count('1') for m in (up, down, peer)) > marked-corrupt or
+                bool(bits) != bool(marked-corrupt) or
+                (source and (down or peer or n != marked-corrupt))):
+            return 'mismatch'
+        minimum = sum(42 + len(packet(token, j)) for j in range(32) if bits & (1 << j))
+        if size < minimum + 16*(n-unique):
+            return 'mismatch'
+        incomplete |= not 0 < attempts < 512 or bool(partial or corrupt or rejected)
+        for j, v in enumerate(values):
+            if 7 <= j <= 9:
+                totals[j] |= v
+            else:
+                totals[j] += v
+        for k, v in (('frames', frames), ('wdma', wdma), ('copies', n), ('marked', bits)):
+            if v:
+                expected[k] |= 1 << i
+
+    def matches(obj, pairs):
+        return all(type(obj.get(k)) is int and obj[k] == v for k, v in pairs)
+    if (not matches(masks, expected.items()) or not matches(copies, zip(('frames','bytes'), totals[3:5])) or
+            not matches(row, zip(('attempts','tdma','wdma'), totals[:3])) or
+            not matches(row, zip(('marked','corrupt','up','down','peer'), totals[5:10])) or
+            not matches(window, (('attempts', totals[0]), ('rejected', totals[10]),
+                                 ('partial', totals[11]), ('cx0_batches', batches),
+                                 ('moved_rings', bin(crx | drx).count('1'))))):
+        return 'mismatch'
+    if (row.get('state') != 'seen' or row.get('duplicates') != 0 or
+            totals[5] != bin(totals[7] | totals[8] | totals[9]).count('1')):
+        return 'incomplete'
+    if incomplete or not matches(window, (('limit_rings', 0), ('unchecked_moved', 0))):
+        return 'incomplete'
+    return 'correlated'
+
+
 def compare(sent, received, report, direction, *, request=None, progress=None):
     if len(report) != 2 or report[0].get('state') != 'armed':
         raise ValueError('missing acknowledgement or seal')
@@ -75,7 +142,7 @@ def compare(sent, received, report, direction, *, request=None, progress=None):
         result = []
         for data in rows:
             if (type(data.get('seq')) is not int or data['seq'] not in range(32) or
-                    data['token'] != token):
+                    type(data.get('token')) is not int or data['token'] != token):
                 raise ValueError('bad sequence or unrelated train')
             result.append(data['seq'])
         return result
@@ -136,7 +203,10 @@ def compare(sent, received, report, direction, *, request=None, progress=None):
             raise ValueError('inconsistent unicast ring masks')
         if any(window.get(k) for k in ('partial','rejected','limit_rings','unchecked_moved')):
             raise ValueError('incomplete unicast observation')
+    status = ring_status(row) if complete else 'unavailable'
+    sequence_match = bool(original and complete and copy)
     return dict(unicast_copy=total, rings=rings, original_matches=original, receiver_ordered=r==s,
+                ring_status=status, sequence_matches=sequence_match, hardware_fork_verified=False,
                 receiver_payloads_verified=bool(r) and payload_ok,
                 window_status=binding, tdma_matches=copy if complete else None,
                 state=row['state'], generation=row['generation'], direction=direction,
@@ -145,4 +215,4 @@ def compare(sent, received, report, direction, *, request=None, progress=None):
                               if complete else None),
                 tdma_duplicates=row['duplicates'] if complete else None, tdma_corrupt=(
                     row['corrupt'] if binding == 'matched' and row['attempts'] else None),
-                train_matches=bool(original and complete and copy))
+                train_matches=sequence_match and status == 'correlated')

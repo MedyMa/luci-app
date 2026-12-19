@@ -92,8 +92,8 @@ def stock_binding(state,src):
 def router(src, passive=False):
     check(os.geteuid()==0, 'root required')
     rpc=runpy.run_path(RPC)['train_request'].__globals__
-    if 'asm_source' not in rpc['train_request'].__code__.co_varnames:
-        raise ValueError('requires DPDK r49 and NPU r45')
+    if 'read_train_rings' not in rpc or 'asm_source' not in rpc['train_request'].__code__.co_varnames:
+        raise ValueError('requires DPDK r55 and NPU r52')
     os.environ['S07_REQUEST_ID'] = os.urandom(16).hex()
     with open('/var/lock/wdma-tdma-mcast.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -269,23 +269,18 @@ def compare(sent,sfp,lan,report):
           'unicast_copy' not in window and copies.get('frames')==32 and
           type(copies.get('bytes')) is int and extent<=copies['bytes']<=1600*32,
           'missing or inconsistent multicast copy totals')
+    check(train.ring_status(row)=='correlated', 'missing, expired or inconsistent ASM ring receipt')
     def ordered(rows,side):
         return len(rows)==32 and all(type(r.get('seq')) is int and
             {k:r.get(k) for k in ('token','seq','side','size','sha256')}==
             train.receipt(token,i,train.packet(token,i),side) for i,r in enumerate(rows))
     check(ordered(sent,'tx'),'incorrect sender sequence')
     rings=window.get('rings')
-    if rings is not None:
-        check(all(type(rings[k]) is int and 0<=rings[k]<16
-                  for k in ('frames','wdma','copies','marked','crx','drx')) and
-              rings['marked'] and rings['copies']==rings['marked'] and
-              not (rings['copies'] & ~rings['wdma'] or rings['wdma'] & ~rings['frames']),
-              'inconsistent ASM receipt masks')
+    check(rings['marked'] and rings['copies']==rings['marked'], 'inconsistent ASM receipt masks')
     if sfp is None:
         check(row.get('mode')=='stock' and 'released' not in row, 'split result in stock test')
         stock_binding(row['before'],src)
         check(row['before']==row['after'], 'stock binding changed')
-        check(rings is not None, 'missing per-ring WDMA and TDMA evidence')
         targets=[('wired',lan)]
     else:
         plan(row['before'],src)
