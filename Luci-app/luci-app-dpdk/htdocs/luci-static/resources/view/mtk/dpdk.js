@@ -338,12 +338,13 @@ return view.extend({
 			const states={off:'已关闭',testing:'自检中',ready:'就绪',failed:'故障停用',
 				reset:'复位后停用',quarantine:'队列已隔离，需重启'};
 			const loaded=info?.loaded===true;
+			const hasSA=loaded && info.sa_valid===true && valid(info.sa) && valid(info.stale);
 			const state=loaded && typeof info.state==='string' && Object.hasOwn(states,info.state) && states[info.state];
 			const count=n=>valid(n)?num(n):'—';
 			setText(eipState,info?.loaded===false?'驱动未加载':loaded?'AES-GCM · '+(state||'—'):'—');
 			showModules([info?.af_alg===true?'已加载':info?.af_alg===false?'未检测到':'—',
 				loaded?'已加载':info?.loaded===false?'未加载':'—',
-				loaded?count(info.sa):'—',loaded?count(info.stale):'—']);
+				hasSA?count(info.sa):'—',hasSA?count(info.stale):'—']);
 			showCounters(state ? [state,bytes(info.bytes),count(info.enc),count(info.dec),
 				count(info.pending),count(info.rejected),count(info.bad_tag),count(info.faults)] : null);
 		}
