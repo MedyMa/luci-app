@@ -4,6 +4,7 @@
 'require poll';
 'require ui';
 
+const getRate = rpc.declare({ object:'luci.eip197.rates', method:'read', reject:true, nobatch:true });
 const getStatus = rpc.declare({ object:'luci.eip197', method:'status', params:['history'], reject:true, nobatch:true });
 const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['mode','load'], reject:true, nobatch:true });
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
@@ -267,6 +268,24 @@ return view.extend({
 				(mode.value==='auto' && current.loaded && current.state!=='ready');
 			apply.textContent=busy?'处理中…':!writable?'只读':current && !current.loaded && mode.value==='auto'?'加载并启用':'应用模式';
 		}
+		function showRates(s) {
+			const [label,tone,detail]=runtime(s,draw(s));
+			if (cells.actual.textContent!==label) cells.actual.textContent=label;
+			cells.actual.className='ei-pill'+(tone?' ei-'+tone:'');
+			if (note.textContent!==detail) note.textContent=detail;
+		}
+		async function live() {
+			const s=current, id=generation;
+			if (document.hidden || !root.isConnected || busy || !s?.loaded || !s.epoch || !s.mode || s.state!=='ready') return;
+			const d=await getRate().catch(()=>null);
+			if (busy || id!==generation || !root.isConnected || document.hidden || s!==current ||
+			    d?.epoch!==s.epoch || d.mode!==s.mode || !isTime(d.sampled) || d.sampled<=s.sampled ||
+			    !isCounter(d.tx) || !isCounter(d.rx) || !isCounter(d.pending)) return;
+			s.sampled=d.sampled;
+			s.tx=d.tx; s.rx=d.rx; s.pending=d.pending;
+			cells.pending.textContent=count(s.pending);
+			showRates(s);
+		}
 		function update(s) {
 			if (s?.ok!==true || typeof s.loaded!=='boolean') {
 				current=null;
@@ -278,18 +297,20 @@ return view.extend({
 				return;
 			}
 			if (!s.loaded || !['cpu','auto'].includes(s.mode)) s={...s,mode:null};
+			if (current?.epoch && s.epoch===current.epoch && s.mode===current.mode &&
+			    current.state==='ready' && s.state==='ready' && s.sampled<current.sampled) {
+				for (const key of ['sampled','tx','rx','pending']) s[key]=current[key];
+				delete s.history;
+			}
 			current=s;
 			if (!txSelected) txMode.value=s.tx_mode||'';
 			cells.policy.textContent=txLabels[s.tx_mode]?'已选：'+txLabels[s.tx_mode]:'—';
 			cells.sessions.textContent=count(s.tx_sw)+' / '+count(s.rx_sw);
 			if (!selected) mode.value=s.loaded?(s.mode||''):'cpu';
-			const [label,tone,detail]=runtime(s,draw(s));
-			delete s.history;
 			cells.actual.setAttribute('role','status');
-			if (cells.actual.textContent!==label) cells.actual.textContent=label;
-			cells.actual.className='ei-pill'+(tone?' ei-'+tone:'');
+			showRates(s);
+			delete s.history;
 			cells.applied.textContent=s.mode?'当前：'+modeLabels[s.mode]:'';
-			note.textContent=detail;
 			cells.health.textContent=states[s.state]||'—';
 			cells.af.textContent=typeof s.af==='boolean'?(s.af?'已加载':'未检测到'):'—';
 			cells.sa.textContent=[s.sa,s.stale].every(v=>Number.isSafeInteger(v) && v>=0)?s.sa+' / '+s.stale:'—';
@@ -341,7 +362,12 @@ return view.extend({
 			]);
 		};
 		controls();
-		poll.add(refresh,3);
+		poll.add(live,1);
+		poll.add(()=>document.hidden ? undefined : refresh(),3);
+		document.addEventListener('visibilitychange',function resume() {
+			if (!root.isConnected) document.removeEventListener('visibilitychange',resume);
+			else if (!document.hidden && poll.active()) refresh();
+		});
 		return refresh().then(()=>{
 			// With no previous baseline, get a real second reading without
 			// waiting for the first full poll or reporting an invented zero.

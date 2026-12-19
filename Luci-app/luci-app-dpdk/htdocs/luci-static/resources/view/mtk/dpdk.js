@@ -4,6 +4,7 @@
 'require poll';
 
 const getUsage = rpc.declare({ object:'router.status', method:'getNpuUsage', reject:true, nobatch:true });
+const getRate = rpc.declare({ object:'luci.dpdk.rates', method:'read', params:['source'], reject:true, nobatch:true });
 const api = {};
 function npuPercent(milli) {
 	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
@@ -265,7 +266,7 @@ return view.extend({
 		const writable = L.hasViewPermission(), buttons = {}, commands = {};
 		const notice = div('dp-feedback'), saved = div('dp-feedback');
 		for (const node of [notice,saved]) node.setAttribute('role','status');
-		let state = {}, allowed = {}, busy = false, serial = 0, history = [], range = 60;
+		let state = {}, allowed = {}, busy = false, serial = 0, history = [], range = 60, baseline;
 		const mac = E('input',{placeholder:'02:00:00:00:00:01',maxlength:17,'aria-label':'MAC 地址',autocomplete:'off',spellcheck:false});
 		const port = E('select',{'aria-label':'逻辑端口'},Array.from({length:11},(_,i)=>
 			E('option',{value:String(i)},i ? 'LAN '+(i-1)+' · 位 '+i : 'WAN · 位 0')));
@@ -432,7 +433,7 @@ return view.extend({
 			div('dp-config',[div('dp-field',[label('模式'),modeHelp.host]),select,apply])
 		]);
 		const source=E('select',{'aria-label':'统计接口',change:()=>{
-			history=[];
+			history=[]; baseline=null;
 			update(state);
 			refresh(true);
 		}});
@@ -532,6 +533,32 @@ return view.extend({
 			}
 			if (!chart.contains(scale)) chart.replaceChildren(scale,clock);
 		}
+		// One clock for both replies. A slower full status must never replace
+		// a more recent counter or overwrite the new interface after a switch.
+		function accept(key,p,at,seed) {
+			if (!p?.up || !valid(at) || !valid(p.rx) || !valid(p.tx)) {
+				history=[]; baseline=null;
+				return;
+			}
+			const old=baseline;
+			const same=old && old.key===key && old.name===p.name && old.index===p.index;
+			if (same && at<old.t) return;
+			const reset=!same || p.rx<old.rx || p.tx<old.tx;
+			if (reset) history=[];
+			if (seed?.length) history=seed;
+			else if (!reset) {
+				const dt=at-old.t;
+				if (dt<500) return;
+				history.push({t:at,v:[difference(old,p,dt,'rx'),difference(old,p,dt,'tx')]});
+				while (history.length>310 || history[0]?.t<at-300000) history.shift();
+			}
+			baseline={key,name:p.name,index:p.index,up:true,t:at,rx:p.rx,tx:p.tx};
+		}
+		function showRates() {
+			const last=state.ok && state.ports?.[source.value]?.up ? history[history.length-1] : null;
+			for (let i=0;i<2;i++) setText(totals[i],rate(last?.v[i]));
+			draw();
+		}
 		let expiry;
 		function update(s) {
 			clearTimeout(expiry);
@@ -577,16 +604,12 @@ return view.extend({
 			}
 			const nextSource=keys.includes(selected)?selected:monitoring?'':keys.find(k=>all[k].sample)||keys[0]||'';
 			if (c.ports && source.value!==nextSource) source.value=nextSource;
-			const key=source.value, p=all[key], old=state.ports?.[key];
+			const key=source.value, p=all[key];
 			if (c.ok && c.ports) {
-				const changed=last!==key || !p?.up || p.name!==old?.name || p.index!==old?.index ||
-					c.sampled<state.sampled || p.rx<old?.rx || p.tx<old?.tx;
-				if (changed) history=[];
-				const seed=rateHistory(c.history?.[key],p,c.sampled);
-				if (seed.length) history=seed;
-				else if (p?.up && !changed && valid(c.sampled) && c.sampled-state.sampled>=500) {
-					history.push({t:c.sampled,v:['rx','tx'].map(k=>difference(old,p,c.sampled-state.sampled,k))});
-					while (history.length>64 || history.length && history[0].t<c.sampled-300000) history.shift();
+				accept(key,p,c.sampled,rateHistory(c.history?.[key],p,c.sampled));
+				if (p && baseline && baseline.t>c.sampled) {
+					p.rx=baseline.rx;
+					p.tx=baseline.tx;
 				}
 			}
 			delete c.history;
@@ -659,7 +682,6 @@ return view.extend({
 				if (stats.hidden) quality.close();
 			}
 			updated.textContent=c.ok?'更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}):'刷新失败';
-			for (let i=0;i<2;i++) totals[i].textContent=rate(p?.up?history[history.length-1]?.v[i]:null);
 			const desc = p=>!p?'—':p.up?'已连接':'未连接';
 			statusText.textContent=desc(p);
 			route.replaceChildren(...[['接收',p?.rx],['发送',p?.tx]].map(([k,v],i)=>
@@ -707,13 +729,40 @@ return view.extend({
 			renderMode();
 			mac.disabled=busy||!filter;
 			port.disabled=busy||!filter||!writable;
-			draw();
+			showRates();
 		}
-		let lastReply=performance.now();
+		async function live() {
+			const key=source.value, port=state.ports?.[key];
+			if (busy || document.hidden || !page.isConnected || !state.ok || !port?.up) return;
+			// Only the existing backend can read dpdklab in its own namespace.
+			if (key!=='lan' && key!=='wan') return pending ? undefined : refresh();
+			const result=await getRate(key).catch(()=>null);
+			if (busy || document.hidden || !page.isConnected || key!==source.value || !state.ok ||
+			    state.ports?.[key]!==port || !port.up || result?.name!==port.name || result.index!==port.index ||
+			    !valid(result.sampled) || !valid(result.rx) || !valid(result.tx) ||
+			    (baseline && result.sampled<=baseline.t)) return;
+			accept(key,{...result,up:true},result.sampled);
+			port.rx=result.rx;
+			port.tx=result.tx;
+			const cells=route.querySelectorAll('strong');
+			if (cells.length===2) {
+				setText(cells[0],bytes(port.rx));
+				setText(cells[1],bytes(port.tx));
+			}
+			const row=rows.children[Object.keys(state.ports).indexOf(key)];
+			if (row) {
+				setText(row.children[3],bytes(port.rx));
+				setText(row.children[4],bytes(port.tx));
+			}
+			showRates();
+		}
+		let lastReply=performance.now(), pending=0;
 		async function refresh(force=false) {
-			if (!page.isConnected) return;
+			if (!page.isConnected || document.hidden) return;
 			const id=++serial;
-			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>15000);
+			pending++;
+			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>15000)
+				.finally(()=>{ pending--; });
 			if (serial!==id || !page.isConnected) return;
 			if (next?.ok) lastReply=performance.now();
 			// Read the position after the async request so scrolling during it wins.
@@ -786,7 +835,12 @@ return view.extend({
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
 		restoreOnReload(page);
-		poll.add(refresh,5);
+		poll.add(live,1);
+		poll.add(()=>pending || busy ? undefined : refresh(),5);
+		document.addEventListener('visibilitychange',function resume() {
+			if (!page.isConnected) document.removeEventListener('visibilitychange',resume);
+			else if (!document.hidden && !busy && poll.active()) refresh(true);
+		});
 		if (!history.length && state.ports?.[source.value]?.up)
 			setTimeout(()=>{ if (!history.length && !busy) refresh(); },800);
 		return page;

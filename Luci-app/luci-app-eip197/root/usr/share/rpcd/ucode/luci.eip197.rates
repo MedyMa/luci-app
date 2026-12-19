@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+'use strict';
+
+import { readfile, stat } from 'fs';
+import { sha256 } from 'digest';
+
+function sample() {
+	let base = '/sys/module/crypto_eip_inline';
+	let inode = stat(base)?.inode;
+	if (!inode)
+		return {};
+	let dir = base + '/parameters/';
+	let pref = readfile(dir + 'prefer_hw', 8);
+	let state = match(readfile(dir + 'gcm_stats', 256) || '', /^ready (\d+ ){6}(\d+)\n$/);
+	let stats = match(readfile(dir + 'managed_stats', 256) || '', /^1 (\d+) (\d+)( \d+){4}\n$/);
+	let t = clock(true);
+	if (!state || !stats || (pref != 'Y\n' && pref != 'N\n') ||
+	    stat(base)?.inode != inode || readfile(dir + 'prefer_hw', 8) != pref)
+		return {};
+	let boot = trim(readfile('/proc/sys/kernel/random/boot_id', 64) || '');
+	if (!match(boot, /^[a-f0-9-]{36}$/))
+		return {};
+	return {
+		sampled: t[0]*1000 + int(t[1]/1000000),
+		mode: pref == 'Y\n' ? 'auto' : 'cpu',
+		epoch: substr(sha256(boot + '/' + inode), 0, 32),
+		tx: stats[1], rx: stats[2], pending: state[2]
+	};
+}
+
+return { 'luci.eip197.rates': { read: { call: sample } } };
