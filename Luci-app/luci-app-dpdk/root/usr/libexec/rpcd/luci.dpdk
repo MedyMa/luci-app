@@ -167,9 +167,10 @@ def sample(pid, *, local=False):
     return None
 
 
-def usage(value):
+def usage(value, *, all_cores=False):
     # Keep the five-core mean for display. The classifier runs on Core0,
     # which can be saturated even when the other four cores are idle.
+    # Joint RX can execute on any receive core. Gate it on the maximum.
     if (not isinstance(value, dict) or value.get('available') is not True or
             type(value.get('schema')) is not int or value['schema'] != 1 or
             value.get('coverage') != 'complete' or value.get('unit') != 'mean_core_busy_percent' or
@@ -188,16 +189,16 @@ def usage(value):
     total = sum(cores.values())
     if mean != (max(1, total // 5) if total else 0):
         return None, None
-    return mean, max(mean, cores['Core0'])
+    return mean, max(cores.values()) if all_cores else max(mean, cores['Core0'])
 
 
-def load_sample():
+def load_sample(*, all_cores=False):
     # A cached display sample cannot establish freshness for a new RX window.
     try:
         result = subprocess.run(['/usr/bin/mtk-npu-usage'], timeout=2,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True)
-        return usage(json.loads(result.stdout))
+        return usage(json.loads(result.stdout), all_cores=all_cores)
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         return None, None
 
@@ -910,7 +911,155 @@ def train_request(unicast=False, *, asm_source=None):
     raise ValueError('核验窗口超时')
 
 
-def unicast_result(job, rx, hardware):
+# Linux abstract sockets expire with the foreground command. One private
+# connection per window, never a persisted enable bit or a second RX owner.
+def joint_address(session):
+    if not isinstance(session, str) or not re.fullmatch('[0-9a-f]{32}', session):
+        raise ValueError('无有效旁路会话')
+    return '\0dpdk-joint-' + session
+
+
+def joint_peer(sock):
+    import socket
+    import struct
+    return struct.unpack('=iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[:2]
+
+
+def cooperate():
+    import socket
+    if os.geteuid() != 0:
+        raise ValueError('需要本机管理员权限')
+    mode, pid = service()
+    row = current_sample(pid) if mode == 'monitor' else None
+    if not row or row['source'] not in ('lan', 'wan') or pair_active() or dma_reserved():
+        raise ValueError('需要已经运行的 LAN 或 WAN 旁路')
+    address = joint_address(row['stats'].get('ps_session'))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(address)
+        listener.listen(1)
+        listener.settimeout(18)
+        while True:
+            conn, _ = listener.accept()
+            with conn:
+                if joint_peer(conn) != (pid, 0):
+                    continue
+                conn.settimeout(8)
+                data = conn.recv(4097)
+                if not data or len(data) > 4096:
+                    raise ValueError('联合窗口已中止')
+                report = json.loads(data)
+                print(json.dumps(report, separators=(',', ':')), flush=True)
+                if report['state'] in ('unsupported', 'unknown', 'refused', 'invalid_rules'):
+                    raise ValueError('联合处理不可用，已停止请求')
+
+
+def joint_volumes(values):
+    # Validate anonymous packed records again before reporting coverage.
+    def unpack(value):
+        return value >> 20, value & 0xfffff
+
+    def valid(frames, size):
+        return 0 <= frames <= 512 and 16 * frames <= size <= 1600 * frames
+
+    frames = size = egress = out = attributed = assigned = 0
+    rings = []
+    for offset in range(28, 40, 3):
+        n, b = unpack(values[offset])
+        e, eb = unpack(values[offset+1])
+        a, ab = unpack(values[offset+2])
+        if not (valid(n, b) and valid(n-e, b-eb) and valid(e-a, eb-ab) and valid(a, ab)):
+            raise ValueError
+        frames += n
+        size += b
+        egress += e
+        out += eb
+        attributed += ab
+        assigned += a
+        rings.append(dict(copies=n, bytes=b, egress_bytes=eb, attributed=ab))
+    clients = sorted((x for x in values[40:] if x), reverse=True)
+    if (frames != sum(values[2:5]) or size != values[1] or egress != sum(values[3:5]) or
+            sum(clients) != attributed or len(clients) > assigned or
+            any(x < 16 for x in clients) or (assigned and not clients)):
+        raise ValueError
+    return dict(rings=rings, destinations=len(clients), leaders=clients[:3],
+                egress_bytes=out, attributed=attributed, unattributed=out-attributed)
+
+
+class JointRX:
+    """Only service a live root listener. Never queue, reload or reconfigure."""
+    def __init__(self):
+        self.paused = False
+
+    def start(self, stack, session, rx, load, load_at, permitted, stopping):
+        try:
+            import socket
+            import struct
+            # No daemon or filesystem endpoint. Release even the failed
+            # connect immediately on the default, inactive path.
+            with ExitStack() as pending:
+                conn = pending.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+                conn.setblocking(False)
+                conn.connect(joint_address(session))
+                if joint_peer(conn)[1] != 0:
+                    return
+                stack.callback(pending.pop_all().close)
+        except (ImportError, AttributeError, OSError, ValueError):
+            return
+        job = dict(state='paused')
+        try:
+            if not permitted or not sample_deadline(load, load_at) or stopping():
+                self.paused = True
+            elif rx is None:
+                job['state'] = 'unavailable'
+            else:
+                rules, bank = ppe_rules()
+                peak = load_sample(all_cores=True)[1]
+                limit = 90000 if self.paused else 95000
+                self.paused = type(peak) is not int or not 0 <= peak < limit
+                if rules is None:
+                    job['state'] = 'invalid_rules'
+                elif not self.paused and not (pair_active() or dma_reserved()):
+                    # One-shot probes run first. Recheck the queue under its
+                    # lock in case a request arrived during the load reading.
+                    with open(LOCK, 'a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        pending = probe_read(session)
+                        if pending and pending['state'] in ('queued', 'running'):
+                            job['state'] = 'busy'
+                        elif sample_deadline(peak, load_at) and not stopping():
+                            # A closed foreground peer must not arm another
+                            # window. The reader never writes to the socket.
+                            import select
+                            poll = select.poll()
+                            poll.register(conn, select.POLLIN)
+                            if poll.poll(0):
+                                return
+                            header = struct.pack('=II', 1, peak)
+                            fcntl.ioctl(rx.fileno(), 0x40c8527e, header + bank)
+                            job.update(state='armed', rule_count=len(rules))
+        except OSError as exc:
+            import errno
+            job['state'] = ('unsupported' if exc.errno == errno.ENOTTY else
+                            'busy' if exc.errno == errno.EAGAIN else 'refused')
+        except (ValueError, ImportError, AttributeError):
+            job['state'] = 'refused'
+        return conn, job
+
+    def finish(self, pending, rx, hardware):
+        conn, job = pending
+        if job['state'] == 'armed':
+            unicast_result(job, rx, hardware, joint=True)
+            if job['state'] == 'unknown':
+                job = dict(state='unknown')
+            if job['state'] == 'limited':
+                self.paused = True
+        try:
+            conn.send(json.dumps(job, separators=(',', ':')).encode('ascii'))
+        except OSError:
+            pass  # Reader left or stalled. Never block the sampling loop.
+
+
+def unicast_result(job, rx, hardware, *, joint=False):
     # Same sealed window only. Do not add a subset of the TDMA sample
     # to WAN, connection tracking or client totals.
     import struct
@@ -919,7 +1068,9 @@ def unicast_result(job, rx, hardware):
     if rx is None or not t or t.get('stride', 1) != 1:
         return
     try:
-        if job.get('rule_count'):
+        if joint:
+            values = struct.unpack('=52I', fcntl.ioctl(rx.fileno(), 0x80d0527f, bytes(208)))
+        elif job.get('rule_count'):
             values = struct.unpack('=27I', fcntl.ioctl(rx.fileno(), 0x806c527d, bytes(108)))
         else:
             values = struct.unpack('=9I', fcntl.ioctl(rx.fileno(), 0x8024527d, bytes(36)))
@@ -933,16 +1084,22 @@ def unicast_result(job, rx, hardware):
                 tcp + udp > min(n, t['wifi_ipv4'] + t['wifi_ipv6']) or
                 partial != t['partial'] or rejected != t['rejected']):
             return
-        if job.get('rule_count') and n:
+        if joint or (job.get('rule_count') and n):
             count = job['rule_count']
-            hits, sizes = values[9:18], values[18:]
-            if (not 1 <= count <= 8 or any(hits[count+1:]) or sum(hits) != tcp + udp or
+            hits, sizes = values[9:18], values[18:27]
+            if (not 0 <= count <= 8 or any(hits[count+1:]) or sum(hits) != tcp + udp or
                     any(not 16*f <= b <= 1600*f for f, b in zip(hits, sizes)) or
                     not 16*(n-tcp-udp) <= size-sum(sizes) <= 1600*(n-tcp-udp)):
                 return
             # The first bin contains unmatched TCP/UDP. Non-IP traffic,
             # short headers and fragments have no application assignment.
-            job['rx_rules'] = dict(frames=hits[:count+1], bytes=sizes[:count+1])
+            if n and count:
+                job['rx_rules'] = dict(frames=hits[:count+1], bytes=sizes[:count+1])
+        if joint:
+            volumes = joint_volumes(values)
+            job['cx0_batches'] = values[27]
+            if n:
+                job.update(volumes)
         limited = partial or rejected or t['limit_rings'] or t.get('unchecked_moved') or (
             not t['attempts'] and t.get('moved_rings'))
         job.update(state=('limited' if limited else 'unobserved' if not t['attempts']
@@ -1301,6 +1458,7 @@ def monitor_loop(key):
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     session = os.urandom(16).hex() if key in ('lan', 'wan') else None
+    joint = JointRX()
     load = load_at = None
     tmp = SAMPLE + '.' + str(os.getpid())
     row = get_source(key)
@@ -1317,7 +1475,7 @@ def monitor_loop(key):
             cmd = [*prefix, BIN, 'mirror', row['name']]
             policy_before = passwall_status(private=True) if key != MIRROR else None
             with ExitStack() as stack:
-                job = None
+                job = pending = None
                 copies = rx = paths = ledger = raw = None
                 rx_state = 'local'
                 permitted = True
@@ -1351,6 +1509,7 @@ def monitor_loop(key):
                                 load, load_at, lambda: stopping)
                         else:
                             permitted = arm_probe(ledger, rx, load, load_at, lambda: stopping)
+                            pending = joint.start(stack, session, rx, load, load_at, permitted, lambda: stopping)
                 if stopping:
                     break
                 # Use the same boot clock in the child. An expired reading
@@ -1389,6 +1548,8 @@ def monitor_loop(key):
                 hardware = hardware_counts(copies, rx, paths)
                 if job:
                     finish_probe(job, ledger, hardware, rx)
+                elif pending:
+                    joint.finish(pending, rx, hardware)
                 if ledger is not None:
                     try:
                         raw = ledger.read(PPE_LIMIT + 1)
@@ -2019,6 +2180,13 @@ if __name__ == '__main__':
                               columns=['up', 'down'], total=d['total'], skipped=d['skipped'],
                               unknown=d['unknown'], clients=record['client_bytes'],
                               policy_review=record['policy_review'])))
+    elif sys.argv[1:] == ['cooperate']:
+        try:
+            cooperate()
+        except KeyboardInterrupt:
+            pass
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(str(exc))
     elif sys.argv[1:] == ['unicast-status']:
         report = unicast_status()
         if report is None:
