@@ -29,38 +29,43 @@ get_system_metrics() {
 # Serve the collector's RAM snapshot only. A browser request must not scan the
 # PPE table, read read-clear counters, or issue firmware mailbox requests.
 get_acceleration_status() {
-	local file="$STATE_DIR/acceleration.json" raw sampled now rest schema
+	local file="$STATE_DIR/acceleration.json" watch="$STATE_DIR/acceleration.watch"
+	local raw sampled now rest schema sample_type schema_type reason=no_sample
+	umask 077
+	[ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" || return
+
+	# Snapshot first. The worker may rename a new generation at a second boundary.
+	if [ -r "$file" ]; then
+		reason=invalid
+		raw=$(head -c 4097 "$file" 2>/dev/null) || raw=''
+	fi
 	read -r now rest < "${PROC_UPTIME_PATH:-/proc/uptime}" || now=''
 	now=${now%%.*}
 	case "$now" in
-		''|*[!0-9]*) printf '{"schema":1,"available":false,"coverage":"invalid_uptime"}\n'; return ;;
+		''|*[!0-9]*|???????????*) printf '{"schema":1,"available":false,"coverage":"invalid_uptime"}\n'; return ;;
 	esac
-	# The read request renews interest in this cache, not driver state. Without
-	# a viewer the worker does not scan PPEs or query NPU firmware mailboxes.
-	umask 077
-	[ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" || return
-	printf '%s\n' "$now" > "$STATE_DIR/acceleration.watch.new" &&
-		mv -f "$STATE_DIR/acceleration.watch.new" "$STATE_DIR/acceleration.watch"
-	[ -r "$file" ] || {
-		printf '{"schema":1,"available":false,"coverage":"no_sample"}\n'
-		return
-	}
-	raw=$(head -c 4097 "$file" 2>/dev/null)
-	if [ "${#raw}" -gt 4096 ] || ! json_load "$raw" 2>/dev/null; then
-		printf '{"schema":1,"available":false,"coverage":"invalid"}\n'
-		return
+	# Concurrent rpcd children must not rename one another's temporary file.
+	printf '%s\n' "$now" > "$watch.$$" && mv -f "$watch.$$" "$watch" || rm -f "$watch.$$"
+
+	if [ -n "$raw" ] && [ "${#raw}" -le 4096 ] && json_load "$raw" 2>/dev/null; then
+		json_get_var sampled sampled_uptime
+		json_get_type sample_type sampled_uptime
+		json_get_var schema schema
+		json_get_type schema_type schema
+		case "$sampled" in ''|*[!0-9]*|???????????*) sampled='' ;; esac
+		if [ "$schema_type:$schema:$sample_type" = int:1:int ] && [ -n "$sampled" ]; then
+			if [ "$sampled" -gt "$now" ]; then
+				reason=clock_reset
+			elif [ "$((now - sampled))" -gt 20 ]; then
+				reason=stale
+			else
+				json_add_int checked_uptime "$now"
+				json_dump
+				return
+			fi
+		fi
 	fi
-	json_get_var sampled sampled_uptime
-	json_get_var schema schema
-	case "$sampled" in ''|*[!0-9]*) sampled='' ;; esac
-	case "$now" in ''|*[!0-9]*) sampled='' ;; esac
-	if [ "$schema" = 1 ] && [ -n "$sampled" ] && [ "${#sampled}" -le 10 ] &&
-	   [ "${#now}" -le 10 ] && [ "$sampled" -le "$now" ] 2>/dev/null &&
-	   [ "$((now - sampled))" -le 20 ]; then
-		printf '%s\n' "$raw"
-	else
-		printf '{"schema":1,"available":false,"coverage":"stale"}\n'
-	fi
+	printf '{"schema":1,"available":false,"coverage":"%s","checked_uptime":%s}\n' "$reason" "$now"
 }
 
 # Return only operational radio fields. The raw netifd response also contains

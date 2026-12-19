@@ -1,8 +1,18 @@
 # rpcd-mod-router-status
 
+Version 0.1.4-r3 publishes the PPE snapshot atomically before the optional NPU
+query. A successful second publication fills in NPU usage without changing the
+PPE counters or their timestamps. NPU availability is independent of PPE.
+Each reader renews a shared watch marker with a private temporary file. The
+RPC reads the snapshot before checking uptime and returns `checked_uptime` in
+the same response. An age of 0 through 20 whole seconds is valid. A future
+timestamp returns `clock_reset`. A missing or expired snapshot returns
+`no_sample` or `stale` without counters. Callers should use the RPC's
+freshness result directly and must not compare with a separate system RPC.
+
 Version 0.1.4 adds `getAccelerationStatus`, a read-only RAM snapshot for the
 25.12 LuCI overview. One procd collector samples the passive `hnat_stats`
-version 2 summary and optional bounded NPU utilization every five seconds.
+version 2 summary and optional bounded NPU utilization with a five-second pause between cycles.
 The RPC only reads this cache; it never scans flows or reads hardware MIBs.
 Its requests renew a monotonic interest marker. Collection stops after 60
 seconds without a viewer; an idle router does not repeatedly query NPU firmware.
