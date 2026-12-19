@@ -9,6 +9,10 @@ At viewport widths up to 52rem, the NPU / TOPS and DPDK sampling cards
 start collapsed. Larger screens start with both open. Live updates preserve
 each card’s state until the page is reloaded.
 
+The WAN RPC reports sample age in milliseconds from the router's uptime.
+The browser deducts request time from the five-second lifetime. The rate
+expires even when a follow-up request stalls. Older RPCs still use wall time.
+
 ## Accounting and identification
 
 WAN interface counters, connection deltas and optional host counters run in all

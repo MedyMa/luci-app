@@ -372,10 +372,9 @@ get_hourly_chunk() {
 # only while someone is watching - and rpcd is what tells it that someone is:
 # the timestamp written here is read by live.sh, which exits after two stat()
 # calls when it is stale.  That is the whole reason a router with no page open
-# pays nothing for a one-second meter.  The file is a few dozen bytes, so this
-# stays a cat rather than a re-derivation.
+# pays nothing for a one-second meter. The age accompanies this exact reading.
 get_live() {
-	local now sample at
+	local now sample at mono uptime age
 	now=$(date +%s 2>/dev/null || echo 0)
 	printf '%s\n' "$now" > "$STATE_DIR/live.watch.$$" 2>/dev/null &&
 		mv -f "$STATE_DIR/live.watch.$$" "$STATE_DIR/live.watch"
@@ -384,19 +383,26 @@ get_live() {
 	# An unwatched sampler leaves its old file behind; waking it does not make
 	# that old rate a current observation.
 	if [ -r "$STATE_DIR/live.json" ] && IFS= read -r sample < "$STATE_DIR/live.json"; then
-		# The sampler can publish across a second boundary while we wake it.
-		now=$(date +%s 2>/dev/null || echo 0)
+		# Use the same boot clock as live.sh. Never renew an old sample
+		# when a browser polls again or the router adjusts its wall clock.
 		case "$sample" in
-			\{\"at\":*) at=${sample#\{\"at\":}; at=${at%%,*} ;;
-			*) at= ;;
+			\{\"at\":*,\"monotonic_ms\":*,*\})
+				at=${sample#\{\"at\":}; at=${at%%,*}
+				mono=${sample#*,\"monotonic_ms\":}; mono=${mono%%,*}
+				;;
+			*) at=; mono= ;;
 		esac
-		case "$at" in
-			''|*[!0-9]*|0[0-9]*) ;;
+		case "$at:$mono" in
+			:*|*:|*:*:*|*[!0-9:]*|0*|*:0[0-9]*) ;;
 			*)
-				if [ "${#at}" -le 12 ] && [ "$at" -gt 0 ] &&
-				   [ "$now" -ge "$at" ] 2>/dev/null && [ "$((now - at))" -le 5 ]; then
-					printf '%s\n' "$sample"
-					return
+				uptime=$(awk 'NR==1 && $1 ~ /^[0-9]+[.][0-9]+$/ { printf "%.0f", $1 * 1000; exit }' /proc/uptime 2>/dev/null)
+				if [ -n "$uptime" ] && [ "${#mono}" -le 15 ] && [ "${#at}" -le 12 ] &&
+				   [ "$uptime" -ge "$mono" ] 2>/dev/null; then
+					age=$((uptime - mono))
+					if [ "$age" -lt 5000 ]; then
+						printf '%s,"age_ms":%s}\n' "${sample%\}}" "$age"
+						return
+					fi
 				fi
 				;;
 		esac

@@ -1212,8 +1212,11 @@ function realtimeModel(r) {
 		typeof r.device !== 'string' || !/^[a-zA-Z0-9_.:@-]{1,64}$/.test(r.device) ||
 		!finite(r.bps_down) || !finite(r.bps_up) || !packet(r.pps_down) || !packet(r.pps_up) ||
 		(r.ready === 1 && (!finite(r.dt) || r.dt <= 0 || r.dt > 2.5))) return null;
-	var age = Date.now() / 1000 - r.at;
-	return { raw: r, fresh: age >= -2 && age <= 5 };
+	// New RPCs supply the age at read time. Older ones only have wall time.
+	if (r.age_ms !== undefined)
+		return { raw: r, fresh: counter(r.age_ms) && r.age_ms < 5000, age: r.age_ms };
+	var age = Date.now() - r.at * 1000;
+	return { raw: r, fresh: age >= -2000 && age < 5000, age: Math.max(0, age) };
 }
 
 return view.extend({
@@ -2123,25 +2126,36 @@ return view.extend({
 	},
 
 	pollLive: function() {
-		var self = this;
+		var self = this, started = performance.now();
+		var seq = this.liveSeq = (this.liveSeq || 0) + 1;
 		function clear() {
 			clearTimeout(self.liveExpiry);
-			self.liveAt = null;
+			self.liveAt = self.liveUntil = null;
 			self.renderRealtime(null);
 			setText(self.liveNote, 'WAN · ' + _('Status unavailable'));
 		}
 		if (document.hidden) { clear(); return Promise.resolve(); }
 		return timed(callLive, 1500).then(function(r) {
+			if (seq !== self.liveSeq) return;
 			var m = realtimeModel(r);
 			if ((r && r.ready === 0) || (m && !m.fresh)) return clear();
 			if (!m) throw new Error('Invalid WAN sample');
+			// Charge the entire round trip against the router's remaining TTL.
+			// A duplicate reply cannot extend this observation's lifetime.
+			var until = (r.age_ms === undefined ? performance.now() : started) + 5000 - m.age;
+			if (self.liveMono === r.monotonic_ms && self.liveUntil != null)
+				until = Math.min(until, self.liveUntil);
+			if (performance.now() >= until) return clear();
+			self.liveUntil = until;
+			self.liveMono = r.monotonic_ms;
 			self.liveAt = r.at * 1000;
 			self.renderRealtime(r);
 			setText(self.liveNote, '');
 			clearTimeout(self.liveExpiry);
-			self.liveExpiry = setTimeout(clear, Math.max(0, self.liveAt + 5000 - Date.now()));
+			self.liveExpiry = setTimeout(clear, Math.max(0, until - performance.now()));
 		}).catch(function() {
-			if (!self.liveAt || Date.now() >= self.liveAt + 5000) return clear();
+			if (seq !== self.liveSeq) return;
+			if (!self.liveAt || performance.now() >= self.liveUntil) return clear();
 			setText(self.liveNote, 'WAN · ' + lastSeen(self.liveAt));
 		});
 	},
