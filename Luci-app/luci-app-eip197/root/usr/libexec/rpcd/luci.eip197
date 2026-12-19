@@ -60,6 +60,19 @@ def preflight():
     return ''
 
 
+def sampler_epoch():
+    # Monotonic timestamps repeat after reboot. Include the sysfs object
+    # lifetime and never disclose the system boot ID through RPC.
+    boot = read('/proc/sys/kernel/random/boot_id', 64).strip()
+    if not re.fullmatch(rb'[a-f0-9-]{36}', boot):
+        return None
+    try:
+        inode = os.stat(BASE).st_ino
+    except OSError:
+        return None
+    return hashlib.sha256(boot + b'/' + str(inode).encode()).hexdigest()[:32]
+
+
 def status():
     loaded = os.path.isdir(BASE)
     out = dict(ok=True, loaded=loaded, af=os.path.isdir('/sys/module/algif_aead'),
@@ -73,6 +86,7 @@ def status():
             out[field] = match[1].decode()
     if not loaded:
         return dict(out, block=preflight(), interrupted=os.path.lexists(GUARD))
+    out['epoch'] = sampler_epoch()
     data = read(PARAM + 'tls_tx_stats')
     if re.fullmatch(rb'[01]( [0-9]{1,19}){4}\n', data):
         out.update(zip(('tls_registered', 'tls_hw', 'tls_bytes', 'tls_cpu', 'tls_busy'), data.decode().split()))

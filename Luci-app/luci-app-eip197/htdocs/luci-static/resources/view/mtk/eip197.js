@@ -25,7 +25,6 @@ const isTime = v=>Number.isSafeInteger(v) && v>=0;
 
 function runtime(s, activity) {
 	// Driver health, applied policy and observed work are independent.
-	if (!s.ok) return ['读取失败','warn','状态读取失败，稍后自动重试'];
 	if (!s.loaded) return ['未加载','',messages[s.block]||(s.interrupted?'上次加载中断，已暂停自动加载。请重新选择模式并应用。':'')];
 	const unmanaged=!s.mode?'无法读取受管模式，请检查驱动接口。':'';
 	switch (s.state) {
@@ -52,16 +51,65 @@ function rate(v) {
 	return (v/1000**i).toFixed(i ? 2 : 0)+' '+['bps','kbps','Mbps','Gbps'][i];
 }
 
+// Save only aggregate counters. A new page must confirm the driver lifetime
+// and policy from a live reply before reusing any measurements.
+function throughput() {
+	const key='luci.eip197.history.v1';
+	let scope, samples=[];
+	const valid=p=>Array.isArray(p) && p.length===3 && isTime(p[0]) && isCounter(p[1]) && isCounter(p[2]);
+	const follows=(a,b)=>a[0]<b[0] && BigInt(a[1])<=BigInt(b[1]) && BigInt(a[2])<=BigInt(b[2]);
+	return s=>{
+		const ready=s.ok && s.loaded && s.mode && s.state==='ready';
+		const now=[s.sampled,s.tx,s.rx];
+		const id=ready && /^[a-f0-9]{32}$/.test(s.epoch||'') ? s.epoch+'/'+s.mode : null;
+		if (!ready || !valid(now)) {
+			samples=[]; scope=undefined;
+			try { sessionStorage.removeItem(key); } catch (_) {}
+			return [];
+		}
+		const next=id || s.mode;
+		if (scope===undefined && id) {
+			try {
+				const saved=JSON.parse(sessionStorage.getItem(key));
+				if (saved?.scope===id && Array.isArray(saved.samples) && saved.samples.length<=64 &&
+				    saved.samples.every((p,i,a)=>valid(p) && (!i || follows(a[i-1],p))))
+					samples=saved.samples;
+			} catch (_) {}
+		} else if (scope!==next) {
+			samples=[];
+		}
+		scope=next;
+		const prev=samples[samples.length-1];
+		if (prev && !follows(prev,now) && !prev.every((v,i)=>v===now[i]))
+			samples=[];
+		// LuCI may poll immediately after render. Avoid treating a second
+		// near-simultaneous reply as a new zero-throughput interval.
+		if (!samples.length || now[0]-prev[0]>=500) samples.push(now);
+		while (samples.length>64 || samples.length>1 && samples[1][0]<now[0]-60000) samples.shift();
+		try {
+			if (id) sessionStorage.setItem(key,JSON.stringify({scope,samples}));
+			else sessionStorage.removeItem(key);
+		} catch (_) {}
+		const points=[];
+		for (let i=1;i<samples.length;i++) {
+			const a=samples[i-1], b=samples[i], dt=b[0]-a[0];
+			points.push(dt>10000 ? null : [b[0], ...[1,2].map(j=>Number(BigInt(b[j])-BigInt(a[j]))*8000/dt)]);
+		}
+		return points;
+	};
+}
+
 return view.extend({
 	handleSave:null, handleSaveApply:null, handleReset:null,
 	render() {
 		const writable = L.hasViewPermission();
-		let last, current, busy=false, reading=false, selected=false, generation=0;
-		const cells = {}, lines = [[],[]];
+		let current, busy=false, reading=false, selected=false, generation=0;
+		const cells = {}, measure = throughput();
 		const field = (key,tag='b')=>cells[key]=E(tag,{},'—');
 		const mode = E('select',{'aria-label':'受管模式'},[
 			E('option',{value:'cpu'},'软件模式'), E('option',{value:'auto'},'硬件优先 · 自动回退')
 		]);
+		mode.selectedIndex=-1;
 		const apply = E('button',{type:'button',disabled:true},'应用模式');
 		const note = E('p',{'role':'status'});
 		const metrics = (name,pairs)=>div('ei-diagnostic',[
@@ -69,6 +117,7 @@ return view.extend({
 		]);
 		let txSelected=false;
 		const txMode=E('select',{'aria-label':'Trojan 发送策略'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
+		txMode.selectedIndex=-1;
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
 		const graph = div('ei-graph');
 		const info = (id, label, text)=>{
@@ -141,7 +190,7 @@ return view.extend({
 				]),
 				div('ei-setting ei-tx',[
 					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 仅用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM 发送，接收仍由 Go 处理。不修改或重启 PassWall。')])]),
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 适用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM。EIP 优先时，配套核心和驱动也可接管接收，条件不足时由 Go 接收。不修改或重启 PassWall。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
 				])
 			]),
@@ -155,43 +204,42 @@ return view.extend({
 			])
 		]);
 		function draw(s) {
-			const dt=s.sampled-last?.sampled;
-			const sample=s.ok && s.loaded && s.mode && s.state==='ready' && isTime(s.sampled) && isCounter(s.tx) && isCounter(s.rx);
-			const valid=sample && last && dt>0 && dt<=10000 && s.state===last.state && s.mode===last.mode &&
-				['tx','rx'].every(k=>BigInt(s[k])>=BigInt(last[k]));
-			if (!valid) lines.forEach(a=>a.length=0);
-			['tx','rx'].forEach((k,i)=>{
-				const n=valid ? Number(BigInt(s[k])-BigInt(last[k]))*8000/dt : null;
-				cells[i?'decrypt':'encrypt'].textContent=rate(n);
-				if (valid) lines[i].push([s.sampled,n]);
-				while (lines[i].length && lines[i][0][0]<s.sampled-60000) lines[i].shift();
-			});
-			last=sample?s:null;
-			const peak=Math.max(0,...lines.flat().map(p=>p[1]));
-			cells.peak.textContent=valid?'峰值 '+rate(peak):'—';
-			if (!valid) {
-				graph.textContent=sample?'等待采样':'暂无硬件数据';
+			const points=measure(s);
+			const latest=points[points.length-1];
+			cells.encrypt.textContent=rate(latest?.[1]);
+			cells.decrypt.textContent=rate(latest?.[2]);
+			const peak=Math.max(0,...points.flatMap(p=>p ? p.slice(1) : []));
+			if (!points.some(Boolean)) {
+				graph.textContent=s.loaded && s.mode && s.state==='ready'?'等待采样':'暂无硬件数据';
 				graph.classList.add('ei-empty');
+				cells.peak.textContent='—';
 				return null;
 			}
+			cells.peak.textContent='峰值 '+rate(peak);
 			const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
 			svg.setAttribute('viewBox','0 0 600 110');
 			svg.setAttribute('preserveAspectRatio','none');
-			lines.forEach((line,i)=>{
-				const path=document.createElementNS(ns,'polyline');
-				const points=line.map(([t,n])=>[598-(s.sampled-t)*.00994,106-n*102/(peak||1)]);
-				path.setAttribute('points',points.concat([points[points.length-1]]).join(' '));
-				path.setAttribute('class',i?'ei-dec':'ei-enc');
+			for (const i of [1,2]) {
+				const path=document.createElementNS(ns,'path');
+				let d='', start=true;
+				for (const point of points) {
+					if (!point) { start=true; continue; }
+					const x=598-(s.sampled-point[0])*.00994, y=106-point[i]*102/(peak||1);
+					d+=(start?'M':'L')+x+' '+y+(start?'h0':'');
+					start=false;
+				}
+				path.setAttribute('d',d);
+				path.setAttribute('class',i===2?'ei-dec':'ei-enc');
 				svg.append(path);
-			});
+			}
 			graph.classList.remove('ei-empty');
 			graph.replaceChildren(svg);
-			return lines.some(line=>line[line.length-1][1]>0);
+			return latest ? latest[1]>0 || latest[2]>0 : null;
 		}
 		function controls() {
 			const kernel=['ktls','eip'].includes(txMode.value);
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
-			const why=kernel && current?.tx_sw==null?'未检测到 kTLS，请检查 kmod-tls。':
+			const why=!current?'':kernel && current.tx_sw==null?'未检测到 kTLS，请检查 kmod-tls。':
 				txMode.value==='eip' && !hw?
 				'先启用硬件优先并通过自检。':'';
 			cells.hint.textContent=writable ? why : '';
@@ -205,13 +253,21 @@ return view.extend({
 			apply.textContent=busy?'处理中…':!writable?'只读':current && !current.loaded && mode.value==='auto'?'加载并启用':'应用模式';
 		}
 		function update(s) {
-			if (s?.ok!==true || typeof s.loaded!=='boolean') s={};
+			if (s?.ok!==true || typeof s.loaded!=='boolean') {
+				current=null;
+				cells.actual.textContent='读取失败';
+				cells.actual.className='ei-pill ei-warn';
+				cells.encrypt.textContent=cells.decrypt.textContent='—';
+				note.textContent='状态读取失败，稍后自动重试。';
+				controls();
+				return;
+			}
 			if (!s.loaded || !['cpu','auto'].includes(s.mode)) s={...s,mode:null};
-			current=s.ok?s:null;
-			if (!txSelected) txMode.value=s.tx_mode||'native';
+			current=s;
+			if (!txSelected) txMode.value=s.tx_mode||'';
 			cells.policy.textContent=txLabels[s.tx_mode]?'已选：'+txLabels[s.tx_mode]:'—';
 			cells.sessions.textContent=count(s.tx_sw)+' / '+count(s.rx_sw);
-			if (!selected) mode.value=s.mode||'cpu';
+			if (!selected) mode.value=s.loaded?(s.mode||''):'cpu';
 			const [label,tone,detail]=runtime(s,draw(s));
 			cells.actual.setAttribute('role','status');
 			if (cells.actual.textContent!==label) cells.actual.textContent=label;
@@ -265,6 +321,12 @@ return view.extend({
 		};
 		controls();
 		poll.add(refresh,3);
-		return refresh().then(()=>root);
+		return refresh().then(()=>{
+			// With no previous baseline, get a real second reading without
+			// waiting for the first full poll or reporting an invented zero.
+			if (current?.loaded && current.state==='ready' && current.mode && graph.classList.contains('ei-empty'))
+				setTimeout(()=>{ if (root.isConnected) refresh(); },800);
+			return root;
+		});
 	}
 });
