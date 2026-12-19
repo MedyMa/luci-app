@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -B
+#!/usr/bin/python3 -BS
 # SPDX-License-Identifier: GPL-2.0-only
 """Restore explicitly saved preferences at boot. Polling is read-only. Never unload an inline driver."""
 import fcntl
@@ -8,7 +8,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 
@@ -21,7 +20,7 @@ MODULE = '/lib/modules/' + os.uname().release + '/crypto-eip-inline.ko'
 POLICY = '/var/run/mtk-trojan-tx'
 TLS_STAT = '/proc/net/tls_stat'
 TX_MODES = ('native', 'batch', 'ktls', 'eip')
-METHODS = {'tx': {'mode': ''}, 'status': {}, 'apply': {'mode': '', 'load': False}}
+METHODS = {'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
 FIRMWARE = {
     'firmware_eip207_ifpp.bin': 'b7eb80a457997fb0a99772a97515f2d79e41898deaed1a2467544ec620794fa0',
     'firmware_eip207_ipue.bin': '4ee08782f2f5c92eb40ed5d4b7ad3f2a5bae8b1ee913de52d12e9d1465d66e52',
@@ -112,6 +111,7 @@ def status():
 
 
 def load():
+    import subprocess
     error = preflight()
     if error:
         return error
@@ -135,6 +135,7 @@ def load():
 
 
 def uci(*args):
+    import subprocess
     return subprocess.check_output(['/sbin/uci', '-q', *args], timeout=3).decode().strip()
 
 
@@ -341,7 +342,17 @@ def main():
     if sys.argv[1:] == ['list']:
         return METHODS
     if sys.argv[1:] == ['call', 'status']:
-        return status()
+        result = status()
+        try:
+            args = {} if sys.stdin.isatty() else json.loads(sys.stdin.buffer.readline(1024) or b'{}')
+            if isinstance(args, dict) and args.get('history') is True:
+                sys.path.insert(0, '/usr/libexec')
+                from mtk_history import history
+                result['history'] = history(result, crypto=True).get('eip', [])
+        except (ImportError, ValueError):
+            pass
+        return result
+    import subprocess
     if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx']):
         return dict(ok=False, error='invalid')
     try:
@@ -361,6 +372,7 @@ def main():
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['restore']:
+        import subprocess
         try:
             error = run_locked('restore', {})
         except (OSError, ValueError, subprocess.SubprocessError):

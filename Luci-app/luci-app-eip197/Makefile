@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-eip197
 PKG_VERSION:=1.0
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root
 include $(INCLUDE_DIR)/package.mk
@@ -12,7 +12,7 @@ define Package/luci-app-eip197
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI MTK EIP-197
-  DEPENDS:=@TARGET_mediatek @aarch64 +luci-base +rpcd +uci +python3-light +python3-openssl +ubox +kmod-tls
+  DEPENDS:=@TARGET_mediatek @aarch64 +mtk-rate-history +luci-base +rpcd +uci +python3-light +python3-openssl +ubox +kmod-tls
   PKGARCH:=all
 endef
 

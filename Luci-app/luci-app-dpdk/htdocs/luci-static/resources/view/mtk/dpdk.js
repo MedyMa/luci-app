@@ -15,9 +15,9 @@ function npuPercent(milli) {
 	return (below ? '<' : '') + (hundredths / 100).toFixed(2) + '%';
 }
 
-async function readStatus() {
+async function readStatus(withHistory=false) {
 	const started=performance.now();
-	const s=await api.status().catch(()=>null);
+	const s=await api.status(withHistory).catch(()=>null);
 	if (s?.monitor) s.sampleStarted=started;
 	if (s?.ok && s.mode==='normal') {
 		s.npu_milli=null;
@@ -31,7 +31,7 @@ async function readStatus() {
 for (const method of ['status','monitor','start','stop','lookup','add','del'])
 	api[method] = rpc.declare({
 		object: 'luci.dpdk', method, reject: true, nobatch: method !== 'status',
-		params: method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
+		params: method === 'status' ? ['history'] : method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
 	});
 
 const modes = {
@@ -199,6 +199,31 @@ function difference(a,b,dt,key) {
 	return (b[key]-a[key])*8/(dt*1000);
 }
 
+// History is validated against the live interface by the RPC. Never turn
+// a reset, a missing direction or a long gap into negative/zero traffic.
+function rateHistory(rows, port, now) {
+	if (!port?.up || !valid(port.rx) || !valid(port.tx) || !valid(now) || !Array.isArray(rows) || rows.length>62) return [];
+	const points=[];
+	let prev;
+	for (const row of rows) {
+		if (!Array.isArray(row) || row.length!==3 || !row.every(valid)) return [];
+		const [t,rx,tx]=row;
+		if (t>now || now-t>305000 ||
+		    prev && (t<=prev[0] || rx<prev[1] || tx<prev[2])) return [];
+		// Prefer the live counter when both readings describe the same instant.
+		if (now-t<500) continue;
+		if (rx>port.rx || tx>port.tx) return [];
+		if (prev && now-t<=300000) {
+			const dt=t-prev[0];
+			points.push({t,v:dt<=15000 ? [(rx-prev[1])*8/(dt*1000),(tx-prev[2])*8/(dt*1000)] : [null,null]});
+		}
+		prev=row;
+	}
+	if (prev && now-prev[0]<=15000)
+		points.push({t:now,v:[(port.rx-prev[1])*8/((now-prev[0])*1000),(port.tx-prev[2])*8/((now-prev[0])*1000)]});
+	return points;
+}
+
 // Argon scrolls the content pane. Other themes scroll the document.
 function scrollContainer(page) {
 	for (let p=page.parentElement; p && p!==document.body; p=p.parentElement)
@@ -234,7 +259,7 @@ return view.extend({
 		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r35'});
 		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
 		document.head.appendChild(link);
-		return Promise.all([readStatus(), ready]).then(r=>r[0]);
+		return Promise.all([readStatus(true), ready]).then(r=>r[0]);
 	},
 	render: function(data) {
 		const writable = L.hasViewPermission(), buttons = {}, commands = {};
@@ -409,6 +434,7 @@ return view.extend({
 		const source=E('select',{'aria-label':'统计接口',change:()=>{
 			history=[];
 			update(state);
+			refresh(true);
 		}});
 		function renderMode() {
 			const target=select.value;
@@ -444,43 +470,67 @@ return view.extend({
 				cancel?'取消自动恢复':stop?'恢复普通模式':running?'请先停止':target==='normal'?'已应用':reason?'未就绪':
 				key==='monitor'?'启动监测':'启动转发');
 		}
+		// Update a fixed SVG tree in place. Disconnected intervals use
+		// separate subpaths instead of generating more DOM nodes.
+		const labels=['RX','TX'].map((name,i)=>{
+			const value=E('b',{},'—');
+			legend.append(div('dp-c'+i,[label(name,'dp-dot'),value]));
+			return value;
+		});
+		const marks=[label(''),label(''),label('')], axis=div('dp-axis',marks);
+		const from=label(''), clock=div('dp-time',[from,label('现在')]);
+		const graph=svg('svg',{viewBox:'0 0 500 128',preserveAspectRatio:'none','aria-hidden':true});
+		const scale=div('dp-scale',[axis,div('dp-plot',[graph])]);
+		const series=[0,1].map(i=>{
+			const group=svg('g',{class:'dp-c'+i},graph);
+			return {
+				area:svg('path',{fill:'currentColor',opacity:'.09'},group),
+				line:svg('path',{stroke:'currentColor','stroke-width':2,fill:'none','vector-effect':'non-scaling-stroke'},group),
+				dot:svg('circle',{r:3.6,fill:'currentColor'},group)
+			};
+		});
 		function draw() {
-			const end = state.sampled;
-			const points = history.filter(p=>p.t>=end-range*1000);
-			const last = points[points.length-1];
-			legend.replaceChildren(...["RX","TX"].map((name,i)=>div('dp-c'+i,[label(name,'dp-dot'),E('b',{},rate(last?.v[i]))])));
-			chart.replaceChildren();
-			if (!points.some(p=>p.v.some(n=>n!=null))) {
-				chart.append(icon('scope'),label(!state.ok?'无法读取统计':!state.ports?.[source.value]?.up?
-					'接口未连接': '等待下一次采样'));
+			const end=history[history.length-1]?.t;
+			const latest=state.ok && state.ports?.[source.value]?.up ? history[history.length-1] : null;
+			for (let i=0;i<2;i++) labels[i].textContent=rate(latest?.v[i]);
+			let max=-1;
+			for (const p of history) if (end-p.t<=range*1000)
+				max=Math.max(max,p.v[0]??-1,p.v[1]??-1);
+			if (max<0) {
+				chart.replaceChildren(icon('scope'),label(!state.ok?'无法读取统计':!state.ports?.[source.value]?.up?
+					'接口未连接':'等待下一次采样'));
 				return;
 			}
-			const max = Math.max(0.2,...points.flatMap(p=>p.v));
-			const ceiling = Math.ceil(max/Math.pow(10,Math.floor(Math.log10(max))))*Math.pow(10,Math.floor(Math.log10(max)));
-			const plot = div('dp-plot'), axis = div('dp-axis');
-			const graph = svg('svg',{viewBox:'0 0 500 128',preserveAspectRatio:'none','aria-hidden':true});
-			for (let k=0;k<=2;k++) axis.append(label(num(ceiling*(2-k)/2)));
+			max=Math.max(.2,max);
+			const unit=10**Math.floor(Math.log10(max)), ceiling=Math.ceil(max/unit)*unit;
+			for (let k=0;k<3;k++) marks[k].textContent=num(ceiling*(2-k)/2);
+			from.textContent=range/60+' 分钟前';
 			for (let i=0;i<2;i++) {
-				let line='', start=null, x=0;
-				const group = svg('g',{class:'dp-c'+i},graph);
-				const finish = ()=>{
-					if (!line) return;
-					svg('path',{d:line+' L'+x+' 128 H'+start+'Z',fill:'currentColor',opacity:'.09'},group);
-					svg('path',{d:line,stroke:'currentColor','stroke-width':2,fill:'none','vector-effect':'non-scaling-stroke'},group);
-					line='';
-				};
-				for (const p of points) {
-					if (p.v[i]==null) {finish();continue;}
-					x=500*(1-(end-p.t)/(range*1000));
-					if (!line) start=x;
-					const y=126-124*p.v[i]/ceiling;
-					line+=(line?' L':'M')+x+' '+y;
-					if (p===last) svg('circle',{cx:x,cy:y,r:3.6,fill:'currentColor'},group);
+				const {area,line,dot}=series[i];
+				let d='', fill='', start=null, x=0;
+				dot.setAttribute('visibility','hidden');
+				for (const p of history) {
+					if (end-p.t>range*1000) continue;
+					if (p.v[i]==null) {
+						if (start!=null) fill+='L'+x+' 128H'+start+'Z';
+						start=null;
+						continue;
+					}
+					x=(500*(1-(end-p.t)/(range*1000))).toFixed(2);
+					const y=(126-124*p.v[i]/ceiling).toFixed(2);
+					const step=(start==null?'M':'L')+x+' '+y;
+					if (start==null) start=x;
+					d+=step; fill+=step;
+					if (p===latest) {
+						dot.setAttribute('cx',x); dot.setAttribute('cy',y);
+						dot.setAttribute('visibility','visible');
+					}
 				}
-				finish();
+				if (start!=null) fill+='L'+x+' 128H'+start+'Z';
+				area.setAttribute('d',fill);
+				line.setAttribute('d',d);
 			}
-			plot.append(graph);
-			chart.append(div('dp-scale',[axis,plot]),div('dp-time',[label(range/60+' 分钟前'),label('现在')]));
+			if (!chart.contains(scale)) chart.replaceChildren(scale,clock);
 		}
 		let expiry;
 		function update(s) {
@@ -519,7 +569,7 @@ return view.extend({
 			// Do not reset a known interface or its rate graph during a sample gap.
 			const samePort=state.mode==='monitor' && all[last] && all[last].index===state.ports?.[last]?.index &&
 				all[last].name===state.ports?.[last]?.name;
-			const selected=monitoring?(c.monitor?.source || (samePort?last:'')):(last||c.saved_source);
+			const selected=monitoring?(c.monitor?.source || (samePort?last:c.saved_source)):(last||c.saved_source);
 			const signature=JSON.stringify(keys.map(k=>[k,all[k].name]));
 			if (c.ports && source.dataset.signature!==signature) {
 				source.replaceChildren(...keys.map(k=>E('option',{value:k},k===all[k].name?k:k.toUpperCase()+' · '+all[k].name)));
@@ -528,11 +578,18 @@ return view.extend({
 			const nextSource=keys.includes(selected)?selected:monitoring?'':keys.find(k=>all[k].sample)||keys[0]||'';
 			if (c.ports && source.value!==nextSource) source.value=nextSource;
 			const key=source.value, p=all[key], old=state.ports?.[key];
-			if (last!==key || !p || p.name!==old?.name || p.index!==old?.index) history=[];
-			if (p && valid(c.sampled) && c.sampled!==state.sampled) {
-				history.push({t:c.sampled,v:['rx','tx'].map(k=>difference(old,p,c.sampled-state.sampled,k))});
-				history=history.filter(h=>h.t>=c.sampled-300000).slice(-301);
+			if (c.ok && c.ports) {
+				const changed=last!==key || !p?.up || p.name!==old?.name || p.index!==old?.index ||
+					c.sampled<state.sampled || p.rx<old?.rx || p.tx<old?.tx;
+				if (changed) history=[];
+				const seed=rateHistory(c.history?.[key],p,c.sampled);
+				if (seed.length) history=seed;
+				else if (p?.up && !changed && valid(c.sampled) && c.sampled-state.sampled>=500) {
+					history.push({t:c.sampled,v:['rx','tx'].map(k=>difference(old,p,c.sampled-state.sampled,k))});
+					while (history.length>64 || history.length && history[0].t<c.sampled-300000) history.shift();
+				}
 			}
+			delete c.history;
 			state=c;
 			if (monitoring && c.monitor && notice.dataset.pending==='sample') {
 				notice.textContent=''; delete notice.dataset.pending;
@@ -602,7 +659,7 @@ return view.extend({
 				if (stats.hidden) quality.close();
 			}
 			updated.textContent=c.ok?'更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}):'刷新失败';
-			for (let i=0;i<2;i++) totals[i].textContent=rate(history[history.length-1]?.v[i]);
+			for (let i=0;i<2;i++) totals[i].textContent=rate(p?.up?history[history.length-1]?.v[i]:null);
 			const desc = p=>!p?'—':p.up?'已连接':'未连接';
 			statusText.textContent=desc(p);
 			route.replaceChildren(...[['接收',p?.rx],['发送',p?.tx]].map(([k,v],i)=>
@@ -652,10 +709,13 @@ return view.extend({
 			port.disabled=busy||!filter||!writable;
 			draw();
 		}
-		async function refresh() {
+		let lastReply=performance.now();
+		async function refresh(force=false) {
+			if (!page.isConnected) return;
 			const id=++serial;
-			const next=await readStatus();
+			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>15000);
 			if (serial!==id || !page.isConnected) return;
+			if (next?.ok) lastReply=performance.now();
 			// Read the position after the async request so scrolling during it wins.
 			const pane=scrollContainer(page), top=pane.scrollTop;
 			// A missing sample or a shorter set of counters must not collapse
@@ -727,6 +787,8 @@ return view.extend({
 		update(data);
 		restoreOnReload(page);
 		poll.add(refresh,5);
+		if (!history.length && state.ports?.[source.value]?.up)
+			setTimeout(()=>{ if (!history.length && !busy) refresh(); },800);
 		return page;
 	}
 });

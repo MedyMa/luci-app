@@ -4,7 +4,7 @@
 'require poll';
 'require ui';
 
-const getStatus = rpc.declare({ object:'luci.eip197', method:'status', reject:true, nobatch:true });
+const getStatus = rpc.declare({ object:'luci.eip197', method:'status', params:['history'], reject:true, nobatch:true });
 const applyMode = rpc.declare({ object:'luci.eip197', method:'apply', params:['mode','load'], reject:true, nobatch:true });
 const setTx = rpc.declare({ object:'luci.eip197', method:'tx', params:['mode'], reject:true, nobatch:true });
 const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'kTLS TX · EIP-197 优先'};
@@ -79,6 +79,16 @@ function throughput() {
 			samples=[];
 		}
 		scope=next;
+		// The router spans closed tabs and sleep. Keep the tab baseline
+		// as a fallback for an older backend or a temporarily busy writer.
+		const rows=s.history;
+		if (Array.isArray(rows) && rows.length && rows.length<=22 &&
+		    rows.every((p,i)=>valid(p) && now[0]-p[0]<=63000 && p[0]<=now[0] &&
+		        BigInt(p[1])<=BigInt(now[1]) && BigInt(p[2])<=BigInt(now[2]) &&
+		        (!i || follows(rows[i-1],p)))) {
+			const usable=rows.filter(p=>now[0]-p[0]>=500);
+			if (usable.length) samples=usable;
+		}
 		const prev=samples[samples.length-1];
 		if (prev && !follows(prev,now) && !prev.every((v,i)=>v===now[i]))
 			samples=[];
@@ -120,6 +130,15 @@ return view.extend({
 		txMode.selectedIndex=-1;
 		const txApply=E('button',{type:'button',disabled:true},'应用策略');
 		const graph = div('ei-graph');
+		const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
+		svg.setAttribute('viewBox','0 0 600 110');
+		svg.setAttribute('preserveAspectRatio','none');
+		const curves=['ei-enc','ei-dec'].map(cls=>{
+			const path=document.createElementNS(ns,'path');
+			path.setAttribute('class',cls);
+			svg.append(path);
+			return path;
+		});
 		const info = (id, label, text)=>{
 			const tip=E('span',{id,'class':'ei-tip',role:'tooltip',hidden:''},text);
 			const trigger=E('button',{type:'button','class':'ei-info-button','aria-label':label,
@@ -208,7 +227,8 @@ return view.extend({
 			const latest=points[points.length-1];
 			cells.encrypt.textContent=rate(latest?.[1]);
 			cells.decrypt.textContent=rate(latest?.[2]);
-			const peak=Math.max(0,...points.flatMap(p=>p ? p.slice(1) : []));
+			let peak=0;
+			for (const p of points) if (p) peak=Math.max(peak,p[1],p[2]);
 			if (!points.some(Boolean)) {
 				graph.textContent=s.loaded && s.mode && s.state==='ready'?'等待采样':'暂无硬件数据';
 				graph.classList.add('ei-empty');
@@ -216,24 +236,19 @@ return view.extend({
 				return null;
 			}
 			cells.peak.textContent='峰值 '+rate(peak);
-			const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
-			svg.setAttribute('viewBox','0 0 600 110');
-			svg.setAttribute('preserveAspectRatio','none');
 			for (const i of [1,2]) {
-				const path=document.createElementNS(ns,'path');
+				const path=curves[i-1];
 				let d='', start=true;
 				for (const point of points) {
 					if (!point) { start=true; continue; }
 					const x=598-(s.sampled-point[0])*.00994, y=106-point[i]*102/(peak||1);
-					d+=(start?'M':'L')+x+' '+y+(start?'h0':'');
+					d+=(start?'M':'L')+x.toFixed(2)+' '+y.toFixed(2)+(start?'h0':'');
 					start=false;
 				}
 				path.setAttribute('d',d);
-				path.setAttribute('class',i===2?'ei-dec':'ei-enc');
-				svg.append(path);
 			}
 			graph.classList.remove('ei-empty');
-			graph.replaceChildren(svg);
+			if (graph.firstChild!==svg) graph.replaceChildren(svg);
 			return latest ? latest[1]>0 || latest[2]>0 : null;
 		}
 		function controls() {
@@ -269,6 +284,7 @@ return view.extend({
 			cells.sessions.textContent=count(s.tx_sw)+' / '+count(s.rx_sw);
 			if (!selected) mode.value=s.loaded?(s.mode||''):'cpu';
 			const [label,tone,detail]=runtime(s,draw(s));
+			delete s.history;
 			cells.actual.setAttribute('role','status');
 			if (cells.actual.textContent!==label) cells.actual.textContent=label;
 			cells.actual.className='ei-pill'+(tone?' ei-'+tone:'');
@@ -281,11 +297,16 @@ return view.extend({
 				cells[k].textContent=count(s[k]);
 			controls();
 		}
+		let lastReply=0;
 		async function refresh() {
 			if (busy || reading) return;
 			reading=true;
 			const id=generation;
-			try { const s=await getStatus(); if(id===generation) update(s); }
+			try {
+				const gap=!current || performance.now()-lastReply>10000;
+				const s=await getStatus(gap || graph.classList.contains('ei-empty'));
+				if (id===generation) { lastReply=performance.now(); update(s); }
+			}
 			catch (_) { if(id===generation) update({}); }
 			finally { reading=false; }
 		}

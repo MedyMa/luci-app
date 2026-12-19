@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -B
+#!/usr/bin/python3 -BS
 # SPDX-License-Identifier: GPL-2.0-only
 from contextlib import ExitStack
 import fcntl
@@ -23,6 +23,7 @@ PREFERENCE = '/etc/dpdk-monitor'
 LOCK = '/var/lock/dpdk.lock'
 RESTORE_WAIT = 60
 METHODS = {key: {} for key in ('status', 'snapshot', 'start', 'stop', 'probe')}
+METHODS['status'] = {'history': False}
 METHODS['monitor'] = {'source': ''}
 METHODS['lookup'] = {'mac': ''}
 for key in ('add', 'del'):
@@ -1794,8 +1795,10 @@ def status():
     isolated = os.path.exists(NS)
     try:
         devices = sources()
+        sampled = time.monotonic_ns() // 1000000
     except (OSError, subprocess.SubprocessError, ValueError):
         devices = None
+        sampled = time.monotonic_ns() // 1000000
     blocks = conflicts()
     reserved = dma_reserved()
     if dma or reserved:
@@ -1812,19 +1815,29 @@ def status():
                 passwall=passwall_status(), eip=eip_status(),
                 dma_reserved=reserved, dma_registered=dma,
                 conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
-                sampled=int(time.monotonic() * 1000),
+                sampled=sampled,
                 npu_milli=record['stats'].get('npu_milli') if record else None,
                 hnat='HNAT' in blocks,
                 uio={'dpdk-lab0', 'dpdk-lab1'} <= uio, running=mode in ('isolated', 'conflict'), npu=npu)
 
 
 def call(action, data):
+    if action == 'status' and isinstance(data, dict):
+        if data and (set(data) != {'history'} or type(data['history']) is not bool):
+            raise ValueError
+        result = status()
+        if data.get('history'):
+            sys.path.insert(0, '/usr/libexec')
+            try:
+                from mtk_history import history
+                result['history'] = history(result)
+            except ImportError:
+                pass
+        return result
     if action not in METHODS or not isinstance(data, dict) or data.keys() != METHODS[action].keys():
         raise ValueError
     if action == 'probe':
         return queue_probe()
-    if action == 'status':
-        return status()
     if action == 'snapshot':
         return snapshot()
     if action in ('start', 'stop', 'monitor'):

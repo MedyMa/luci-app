@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-dpdk
 PKG_VERSION:=1.0
-PKG_RELEASE:=50
+PKG_RELEASE:=51
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root
 include $(INCLUDE_DIR)/package.mk
@@ -12,7 +12,7 @@ define Package/luci-app-dpdk
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI MTK DPDK
-  DEPENDS:=@TARGET_mediatek @aarch64 +luci-base +rpcd +python3-light +dpdk +ip-full
+  DEPENDS:=@TARGET_mediatek @aarch64 +mtk-rate-history +luci-base +rpcd +python3-light +dpdk +ip-full
   PKGARCH:=all
 endef
 

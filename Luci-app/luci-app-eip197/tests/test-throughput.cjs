@@ -36,3 +36,14 @@ const blocked=open(new Proxy({},{get(){throw Error('unavailable');}}));
 assert.deepEqual(blocked(sample(0,0)),[]);
 assert.deepEqual(blocked(sample(3000,3000)),[[3000,8000,80000]]);
 console.log('EIP-197 refresh and sample validity PASS');
+
+// A new tab without any storage must start on the real router series.
+const history = [0,3000].map(t=>{
+	const {tx,rx}=sample(t,t);
+	return [t,tx,rx];
+});
+assert.deepEqual(open({})(sample(6000,6000,{history})),trend);
+for (const bad of [[-1,'0','0'],[7000,'1','1'],[5500,'0','0'],null])
+	assert.deepEqual(open({})(sample(6000,6000,{history:[...history,bad]})),[]);
+assert.deepEqual(open({})(sample(6000,6000,{state:'failed',history})),[]);
+console.log('EIP-197 cold tab history PASS');
