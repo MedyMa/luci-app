@@ -11,11 +11,24 @@ function diff(a,b,    i,j,v,borrow,out) {
 }
 function number(n) { return sprintf("%.0f",n) }
 function keyid(k, v) { v=k; if(v!~/[|]id:/)return ""; sub(/^.*[|]id:/,"",v); return v }
+# The vendor terminal ring exports the numeric protocol but drops
+# non-TCP/UDP names and ports. Join only a verified CT lifetime in the
+# original zone. A reused tuple, a different protocol or a different
+# endpoint must never inherit this baseline.
+function remember_terminal(k,    f,n,z) {
+    n=split(k,f,"[|]")
+    if(n!=8 || !(f[2] in lossy) || f[8]!~/^id:[1-9][0-9]*$/)return
+    z=f[1] "|" lossy[f[2]] "|" f[3] "|" f[5] "|" f[7] "|" f[8]
+    if(z in terminal && terminal[z]!=k)terminal[z]=""
+    else terminal[z]=k
+}
 function save(k) {
     printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k] > newst
     saved++
 }
 BEGIN {
+    lossy["icmp"]=1; lossy["icmpv6"]=58; lossy["gre"]=47
+    lossy["dccp"]=33; lossy["sctp"]=132; lossy["udplite"]=136
     while((getline line<state)>0) {
         split(line,f,"\t")
         if(f[1]=="@schema") { version=f[2] }
@@ -27,6 +40,7 @@ BEGIN {
         else if(f[1]!="") {
             prev1[f[1]]=f[2]; prev2[f[1]]=f[3]; pp1[f[1]]=f[4]; pp2[f[1]]=f[5]
             when[f[1]]=f[6]+0; activity[f[1]]=f[7]+0; oldmode[f[1]]=f[8]
+            if(f[1]!~/[|](tcp|udp)[|]/)remember_terminal(f[1])
             have_sample=1; old_entries++
             if(old_entries>65536) { bad=1; break }
         }
@@ -55,6 +69,7 @@ BEGIN {
 }
 {
     src=""; dst=""; sport=""; dport=""; rs=""; rd=""; rsp=""; rdp=""
+    dirzone=0
     nb=0; nt=0; np=0; npt=0; malformed=0; id=""; zone="0"; seq=0
     b1="0"; b2="0"; p1="0"; p2="0"; tb1=""; tb2=""; tp1=""; tp2=""
     for(i=1;i<=NF;i++) {
@@ -68,7 +83,7 @@ BEGIN {
         else if(a[1]=="bytes_total") { nt++; if(!uint(v))malformed=1; if(nt==1)tb1=v; else tb2=v }
         else if(a[1]=="packets_total") { npt++; if(!uint(v))malformed=1; if(npt==1)tp1=v; else tp2=v }
         else if(a[1]=="traffic_id") { if(!uint(v))malformed=1; else id=v }
-        else if(a[1]=="zone") { if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else zone=v }
+        else if(a[1]=="zone" || a[1]=="zone-orig") { if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=a[1]=="zone-orig" } }
         else if(a[1]=="closed_seq")seq=v+0
     }
     if(seq) {
@@ -96,7 +111,28 @@ BEGIN {
     if(npt==2) { p1=tp1; p2=tp2; if(!seq)packet_lifetime++ }
     mode=(nt==2?"total":"reset") ":" (npt==2?"total":"reset")
     suffix="|z:" zone (id!=""?"|id:" id:"")
-    key=$1 "|" $3 "|" src "|" sport "|" dst "|" dport suffix
+    proto=$3
+    if(seq && proto=="unknown" && sport=="" && dport=="") {
+        join_id=$1 "|" $4 "|" src "|" dst suffix
+        if(join_id in terminal) {
+            if(terminal[join_id]=="") { bad=1; next }
+            split(terminal[join_id],prior_tuple,"[|]")
+            proto=prior_tuple[2]; sport=prior_tuple[4]; dport=prior_tuple[6]
+        }
+    }
+    key=$1 "|" proto "|" src "|" sport "|" dst "|" dport suffix
+    # Prior releases stored zone-orig as zero. Re-key that one exact
+    # kernel lifetime only. Never transfer a baseline by tuple alone.
+    if(dirzone && zone!="0" && id~/^[1-9][0-9]*$/ && nt==2 && !(key in prev1)) {
+        legacy=$1 "|" proto "|" src "|" sport "|" dst "|" dport "|z:0|id:" id
+        if(legacy in prev1 && !(legacy in observed)) {
+            prev1[key]=prev1[legacy]; prev2[key]=prev2[legacy]
+            pp1[key]=pp1[legacy]; pp2[key]=pp2[legacy]
+            oldmode[key]=oldmode[legacy]; when[key]=when[legacy]; activity[key]=activity[legacy]
+            delete prev1[legacy]
+        }
+    }
+    if(!seq && proto in lossy)remember_terminal(key)
     if(!seq&&(key in live))next
     if(!(key in observed)&&++observed_count>65536) { bad=1; exit 2 }
     # DNAT clients live in the reply source tuple. Keep the original connection
@@ -106,7 +142,7 @@ BEGIN {
         if(lan(rs)&&!(rs in self)) { adst=rs; adp=rsp }
         else if(lan(rd)&&!(rd in self)) { asrc=rd; asp=rdp }
     }
-    attribution=$1 "|" $3 "|" asrc "|" asp "|" adst "|" adp suffix
+    attribution=$1 "|" proto "|" asrc "|" asp "|" adst "|" adp suffix
     d1=b1+0; d2=b2+0; dp1=p1+0; dp2=p2+0
     elapsed=(key in when)&&when[key]>0?mono-when[key]:sample_dt
     rate_ok=have_sample&&elapsed>0&&elapsed<=60000
