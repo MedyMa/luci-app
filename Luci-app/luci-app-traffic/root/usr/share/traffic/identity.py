@@ -322,7 +322,7 @@ def load_safe(load):
                 all(type(x) is int and 0 <= x <= 100000 for x in values) and
                 type(load['percent_milli']) is int and
                 load['percent_milli'] == (max(1, sum(values)//5) if sum(values) else 0) and
-                load['percent_milli'] < 95000 and cores['Core0'] < 95000)
+                max(values) < 95000)
     except (KeyError, TypeError):
         return False
 

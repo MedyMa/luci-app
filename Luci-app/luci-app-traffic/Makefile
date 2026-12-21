@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-traffic
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=51
+PKG_RELEASE:=52
 PKG_LICENSE:=Apache-2.0
 LUCI_PKGARCH:=all
 

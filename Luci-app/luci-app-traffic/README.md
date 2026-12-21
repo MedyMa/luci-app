@@ -176,8 +176,8 @@ eight tuples or the v6 reducer for a larger batch. A driver without the
 v6 command can still process the first eight. The CPU verifies every
 match, source-address subtotal, protocol and rule sum in a v6 reply.
 Only verified protocol labels can be used as a fallback. Byte counters
-stay in the original conntrack ledger. At 95%
-mean utilization or CX0 load, or on incomplete or failed readings, the CPU handles the
+stay in the original conntrack ledger. When any of the five cores reaches
+95% utilization or a reading is missing or invalid, the CPU handles the
 classification. A mismatched batch disables new attempts until reboot.
 No NPU firmware or forwarding mode is loaded or changed by Traffic.
 
