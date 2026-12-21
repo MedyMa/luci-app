@@ -47,3 +47,24 @@ for (const bad of [[-1,'0','0'],[7000,'1','1'],[5500,'0','0'],null])
 	assert.deepEqual(open({})(sample(6000,6000,{history:[...history,bad]})),[]);
 assert.deepEqual(open({})(sample(6000,6000,{state:'failed',history})),[]);
 console.log('EIP-197 cold tab history PASS');
+
+// Independent regression: complete u64 telemetry and missing driver identity.
+const upper=open({});
+assert.deepEqual(upper(sample(0,0,{tx:'18446744073709551610',rx:'0'})),[]);
+assert.deepEqual(upper(sample(1000,0,{tx:'18446744073709551615',rx:'1'})),[[1000,40,8]]);
+const unknown=open({});
+assert.deepEqual(unknown(sample(0,0,{epoch:null})),[]);
+assert.deepEqual(unknown(sample(1000,100,{epoch:null})),[]);
+console.log('PASS u64 and anonymous lifetime');
+const stable = open({});
+assert.deepEqual(stable(sample(0,0)),[]);
+assert.deepEqual(stable(sample(1000,100)),[[1000,800,8000]]);
+assert.deepEqual(stable(sample(2000,200,{epoch:null})),[]);
+assert.deepEqual(stable(sample(3000,300)),[]);
+assert.deepEqual(stable(sample(4000,400)),[[4000,800,8000]]);
+assert.deepEqual(stable(sample(5000,500,{tx:'18446744073709551616'})),[]);
+assert.deepEqual(stable(sample(6000,600)),[]);
+assert.deepEqual(stable(sample(7000,700)),[[7000,800,8000]]);
+assert.deepEqual(stable(sample(8000,800,{tx:'0'})),[]);
+assert.deepEqual(stable(sample(9000,900,{epoch:'b'.repeat(32)})),[]);
+console.log('PASS identity loss and recovery, overflow, reset, changed lifetime');

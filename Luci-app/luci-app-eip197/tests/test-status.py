@@ -69,3 +69,23 @@ out = read_status(diagnostics=False)
 assert out['mode'] == 'auto' and out['state'] == 'ready' and out['bytes'] == '500'
 assert out['sa_valid'] and 'tls_rx_hw' not in out and 'rx_queue_full' not in out
 print('PASS control read set and legacy snapshot unchanged')
+
+# Existing driver counters are unsigned 64-bit, including 20-digit valid values.
+st, vals = load(path)
+vals[prefix+'tls_tx_stats'] = b'1 18446744073709551615 0 0 0\n'
+vals[prefix+'gcm_stats'] = b'ready 18446744073709551615 0 0 0 0 0 0\n'
+vals[prefix+'managed_stats'] = b'1 18446744073709551615 0 0 0 0 0\n'
+vals[prefix+'prefer_hw'] = b'Y\n'
+assert st().get('tls_hw') == '18446744073709551615'
+assert st().get('enc') == '18446744073709551615'
+assert st().get('tx') == '18446744073709551615'
+print('PASS u64 diagnostic limits')
+# Range violations never become zero or a valid diagnostic snapshot.
+for bad in (b'18446744073709551616', b'99999999999999999999', b'1e19', b'-1'):
+    vals[prefix+'tls_tx_stats'] = b'1 ' + bad + b' 0 0 0\n'
+    vals[prefix+'gcm_stats'] = b'ready ' + bad + b' 0 0 0 0 0 0\n'
+    vals[prefix+'managed_stats'] = b'1 ' + bad + b' 0 0 0 0 0\n'
+    vals['/fake/tls_stat'] = b'TlsTxSw ' + bad + b'\n'
+    s = st()
+    assert s['state'] == 'unknown' and not {'tls_hw','enc','tx','mode','tx_sw'} & s.keys()
+print('PASS invalid old counters and global TLS range')

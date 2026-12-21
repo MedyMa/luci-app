@@ -21,7 +21,7 @@ const messages = {
 };
 const states = {idle:'未加载',off:'未启用',testing:'自检中',ready:'已就绪',reset:'已复位',failed:'故障',quarantine:'已隔离 · 需重启'};
 const modeLabels = {cpu:'软件模式',auto:'硬件优先'};
-const isCounter = v=>typeof v==='string' && /^\d{1,19}$/.test(v);
+const isCounter = v=>typeof v==='string' && /^\d{1,20}$/.test(v) && BigInt(v)<(1n<<64n);
 const isTime = v=>Number.isSafeInteger(v) && v>=0;
 
 function runtime(s, activity) {
@@ -44,7 +44,7 @@ function runtime(s, activity) {
 }
 
 const div = (cls,children)=>E('div',{'class':cls},children);
-const count = v=>typeof v==='string' && /^\d+$/.test(v) ? BigInt(v).toLocaleString() : '—';
+const count = v=>isCounter(v) ? BigInt(v).toLocaleString() : '—';
 function rate(v) {
 	if (v == null) return '—';
 	if (v === 0) return '0 bps';
@@ -63,12 +63,12 @@ function throughput() {
 		const ready=s.ok && s.loaded && s.mode && s.state==='ready';
 		const now=[s.sampled,s.tx,s.rx];
 		const id=ready && /^[a-f0-9]{32}$/.test(s.epoch||'') ? s.epoch+'/'+s.mode : null;
-		if (!ready || !valid(now)) {
+		if (!id || !valid(now)) {
 			samples=[]; scope=undefined;
 			try { sessionStorage.removeItem(key); } catch (_) {}
 			return [];
 		}
-		const next=id || s.mode;
+		const next=id;
 		if (scope===undefined && id) {
 			try {
 				const saved=JSON.parse(sessionStorage.getItem(key));

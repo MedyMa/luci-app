@@ -118,22 +118,35 @@ def status(*, diagnostics=True):
     stat = read(TLS_STAT, 4096)
     for key, field in [('TlsTxSw', 'tx_sw'), ('TlsRxSw', 'rx_sw')]:
         match = re.search(rb'^' + key.encode() + rb'[ \t]+([0-9]{1,20})$', stat, re.M)
-        if match:
+        if match and (not diagnostics or int(match[1]) < 1 << 64):
             out[field] = match[1].decode()
     if not loaded:
         return dict(out, block=preflight(), interrupted=os.path.lexists(GUARD))
     out['epoch'] = sampler_epoch()
     data = read(PARAM + 'tls_tx_stats')
-    if re.fullmatch(rb'[01]( [0-9]{1,19}){4}\n', data):
+    if diagnostics:
+        out.update(optional_counters(data, ('tls_registered', 'tls_hw', 'tls_bytes', 'tls_cpu', 'tls_busy'), flag=True))
+    elif re.fullmatch(rb'[01]( [0-9]{1,19}){4}\n', data):
         out.update(zip(('tls_registered', 'tls_hw', 'tls_bytes', 'tls_cpu', 'tls_busy'), data.decode().split()))
     data = read(PARAM + 'gcm_stats')
-    if re.fullmatch(rb'(ready|off|failed|reset|quarantine|testing)( [0-9]{1,19}){7}\n', data):
+    if diagnostics:
+        state, sep, values = data.partition(b' ')
+        if sep and state in (b'ready', b'off', b'failed', b'reset', b'quarantine', b'testing'):
+            counters = optional_counters(values, ('enc', 'dec', 'bytes', 'bad', 'faults', 'rejected', 'pending'))
+            if counters:
+                out.update(state=state.decode(), **counters)
+    elif re.fullmatch(rb'(ready|off|failed|reset|quarantine|testing)( [0-9]{1,19}){7}\n', data):
         state, *values = data.decode().split()
         out.update(state=state, **dict(zip(('enc', 'dec', 'bytes', 'bad', 'faults',
                                             'rejected', 'pending'), values)))
     data = read(PARAM + 'managed_stats')
     pref = read(PARAM + 'prefer_hw').strip()
-    if re.fullmatch(rb'1( [0-9]{1,19}){6}\n', data) and pref in (b'Y', b'N'):
+    if diagnostics:
+        if data.startswith(b'1 ') and pref in (b'Y', b'N'):
+            counters = optional_counters(data[2:], ('tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors'))
+            if counters:
+                out.update(mode='auto' if pref == b'Y' else 'cpu', **counters)
+    elif re.fullmatch(rb'1( [0-9]{1,19}){6}\n', data) and pref in (b'Y', b'N'):
         out.update(mode='auto' if pref == b'Y' else 'cpu',
                    **dict(zip(('tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors'),
                               data.decode().split()[1:])))
