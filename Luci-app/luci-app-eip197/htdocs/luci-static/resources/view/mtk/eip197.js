@@ -22,11 +22,15 @@ const messages = {
 const states = {idle:'未加载',off:'未启用',testing:'自检中',ready:'已就绪',reset:'已复位',failed:'故障',quarantine:'已隔离 · 需重启'};
 const modeLabels = {cpu:'软件模式',auto:'硬件优先'};
 const isCounter = v=>typeof v==='string' && /^\d{1,20}$/.test(v) && BigInt(v)<(1n<<64n);
+const isEpoch = v=>typeof v==='string' && /^[a-f0-9]{32}$/.test(v);
+const known = (labels,v)=>typeof v==='string' && Object.prototype.hasOwnProperty.call(labels,v);
 const isTime = v=>Number.isSafeInteger(v) && v>=0;
 
 function runtime(s, activity) {
 	// Driver health, applied policy and observed work are independent.
-	if (!s.loaded) return ['未加载','',messages[s.block]||(s.interrupted?'上次加载中断，已暂停自动加载。请重新选择模式并应用。':'')];
+	if (!s.loaded) return ['未加载','',s.interrupted?'上次加载中断，已暂停自动加载。请检查系统日志。':
+		known(messages,s.block)?messages[s.block]:''];
+	if (!isEpoch(s.epoch)) return ['状态未知','warn','无法确认驱动代次，已暂停显示驱动统计。'];
 	const unmanaged=!s.mode?'无法读取受管模式，请检查驱动接口。':'';
 	switch (s.state) {
 	case 'failed': return ['硬件故障','warn',messages.health];
@@ -62,7 +66,7 @@ function throughput() {
 	return s=>{
 		const ready=s.ok && s.loaded && s.mode && s.state==='ready';
 		const now=[s.sampled,s.tx,s.rx];
-		const id=ready && /^[a-f0-9]{32}$/.test(s.epoch||'') ? s.epoch+'/'+s.mode : null;
+		const id=ready && known(modeLabels,s.mode) && isEpoch(s.epoch) ? s.epoch+'/'+s.mode : null;
 		if (!id || !valid(now)) {
 			samples=[]; scope=undefined;
 			try { sessionStorage.removeItem(key); } catch (_) {}
@@ -73,7 +77,7 @@ function throughput() {
 			try {
 				const saved=JSON.parse(sessionStorage.getItem(key));
 				if (saved?.scope===id && Array.isArray(saved.samples) && saved.samples.length<=64 &&
-				    saved.samples.every((p,i,a)=>valid(p) && (!i || follows(a[i-1],p))))
+				    saved.samples.every((p,i,a)=>valid(p) && (!i || (p[0]-a[i-1][0]>=500 && follows(a[i-1],p)))))
 					samples=saved.samples;
 			} catch (_) {}
 		} else if (scope!==next) {
@@ -86,7 +90,7 @@ function throughput() {
 		if (Array.isArray(rows) && rows.length && rows.length<=22 &&
 		    rows.every((p,i)=>valid(p) && now[0]-p[0]<=63000 && p[0]<=now[0] &&
 		        BigInt(p[1])<=BigInt(now[1]) && BigInt(p[2])<=BigInt(now[2]) &&
-		        (!i || follows(rows[i-1],p)))) {
+		        (!i || (p[0]-rows[i-1][0]>=500 && follows(rows[i-1],p))))) {
 			const usable=rows.filter(p=>now[0]-p[0]>=500);
 			if (usable.length) samples=usable;
 		}
@@ -115,7 +119,10 @@ return view.extend({
 	render() {
 		const writable = L.hasViewPermission();
 		let current, busy=false, reading=false, selected=false, generation=0;
-		const cells = {}, measure = throughput();
+		const cells = {}, labels = {}, measure = throughput();
+		const snapshot = E('details',{'class':'ei-snapshot',hidden:''});
+		const remember = E('summary'), previous = E('div');
+		snapshot.append(remember,previous);
 		const field = (key,tag='b')=>cells[key]=E(tag,{},'—');
 		const mode = E('select',{'aria-label':'受管模式'},[
 			E('option',{value:'cpu'},'软件模式'), E('option',{value:'auto'},'硬件优先 · 自动回退')
@@ -124,7 +131,10 @@ return view.extend({
 		const apply = E('button',{type:'button',disabled:true},'应用模式');
 		const note = E('p',{'role':'status'});
 		const metrics = (name,pairs)=>div('ei-diagnostic',[
-			E('h3',{},name), ...pairs.map(([title,key])=>div('ei-row',[E('span',{},title),field(key)]))
+			E('h3',{},name), ...pairs.map(([title,key])=>{
+				labels[key]=name+' · '+title;
+				return div('ei-row',[E('span',{},title),field(key)]);
+			})
 		]);
 		let txSelected=false;
 		const txMode=E('select',{'aria-label':'Trojan 发送策略'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
@@ -140,6 +150,7 @@ return view.extend({
 			svg.append(path);
 			return path;
 		});
+		const closeTips=[];
 		const info = (id, label, text)=>{
 			const tip=E('span',{id,'class':'ei-tip',role:'tooltip',hidden:''},text);
 			const trigger=E('button',{type:'button','class':'ei-info-button','aria-label':label,
@@ -174,7 +185,7 @@ return view.extend({
 				pinned=false;
 				if (!open) return;
 				open=false;
-				if (native) tip.hidePopover();
+				if (native && tip.matches(':popover-open')) tip.hidePopover();
 				tip.hidden=true;
 				trigger.setAttribute('aria-expanded','false');
 				document.removeEventListener('pointerdown',outside,true);
@@ -190,41 +201,50 @@ return view.extend({
 			}
 			trigger.addEventListener('click',()=>{ if (pinned) close(); else { clearTimeout(leave); pinned=true; show(); } });
 			trigger.addEventListener('blur',()=>{ if (!wrap.matches(':hover')) close(); });
+			closeTips.push(close);
 			return wrap;
 		};
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r8'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r16'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
-				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','状态反映专用环；吞吐按相邻采样计算，含受管和纯硬件请求，不含 IPsec。软件模式下仍可能有硬件吞吐。模式仅控制受管 AES-GCM 和专用 TLS 发送，保存后在重启和保留配置升级时恢复。')])
+				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','“已保存”来自配置文件，“当前”来自驱动回读。先选择模式，再点应用。硬件就绪只表示通过自检，有吞吐需要同一代次的两个有效样本。软件模式下仍可能有其他硬件请求。速率不含 IPsec。')])
 			]),
 			div('ei-card ei-speed',[
-				div('ei-row ei-card-head',[E('h3',{},'硬件吞吐'),E('small',{},'最近 1 分钟')]),
+				div('ei-row ei-card-head',[E('h3',{},'硬件吞吐 · 全机'),E('small',{},'最近 1 分钟')]),
 				div('ei-rates',[div('',[E('span',{},'加密'),field('encrypt')]),div('',[E('span',{},'解密'),field('decrypt')])]),
-				graph,div('ei-row ei-axis',[E('small',{},'60 秒前'),field('peak','small'),E('small',{},'现在')])
+				graph,div('ei-row ei-axis',[E('small',{},'60 秒前'),field('peak','small'),E('small',{},'现在')]),
+				div('ei-meta',[E('small',{},'共享计数，无法归属到单个应用。'),field('fresh','small')]),
+				snapshot
 			]),
 			div('ei-card ei-settings',[
 				div('ei-setting ei-top',[
 					div('ei-row ei-card-head',[E('h3',{},'加速模式'),field('applied','small')]),
-					div('ei-controls',[mode,apply]),note
+					div('ei-controls',[mode,apply]),note,field('savedMode','small')
 				]),
 				div('ei-setting ei-tx',[
 					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 适用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM。EIP 优先时，配套核心和驱动也可接管接收，条件不足时由 Go 接收。RX 诊断与 TX 独立，注册不代表实际完成，统计覆盖全机，不能与 Lookaside 直接叠加。不修改或重启 PassWall。')])]),
-					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','已保存的策略与当前策略文件可能不同。检测到进程也不能确认策略生效。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 适用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM。EIP 优先时，配套核心和驱动也可接管接收，条件不足时由 Go 接收。RX 诊断与 TX 独立，注册不代表实际完成，统计覆盖全机，不能与 Lookaside 直接叠加。不修改或重启 PassWall。')])]),
+					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small')),field('savedPolicy','small')
 				])
 			]),
 			E('details',{'class':'ei-card ei-details'},[
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
+				E('p',{'class':'ei-explain'},'0 表示实际读数为零，— 表示缺测。计数为累计值，接口注册不代表有流量。自动回退已计入软件成功，专用 TLS 和硬件请求不能相加。策略只影响新建连接，页面无法确认某条连接实际使用的路径。'),
 				div('ei-diagnostics',[
-					metrics('TLS 1.3 · 专用 TX',[['系统 kTLS 会话累计 · TX / RX','sessions'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
+					metrics('TLS 1.3 · 专用 TX',[['系统 kTLS 会话累计 · TX / RX','sessions'],['TX 接口注册','tls_registered'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
 					metrics('TLS 1.3 · 专用 RX（下载）',[['RX 接口注册','tls_rx_registered'],['硬件完成记录','tls_rx_hw'],['硬件解密字节','tls_rx_bytes'],['软件完成记录','tls_rx_cpu'],['队列繁忙次数','tls_rx_busy'],['同步调用次数','tls_rx_inline'],['认证失败','tls_rx_bad']]),
 					metrics('队列诊断',[['DMA 超时','dma_timeouts'],['隔离次数','quarantines'],['RX 队列满','rx_queue_full']]),
 					metrics('硬件请求 · Lookaside',[['有效载荷 · 字节','bytes'],['加密成功','enc'],['解密成功','dec'],['处理中 / 排队','pending'],['队列拒绝','rejected'],['认证失败','bad'],['引擎故障','faults']]),
-					metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
+					metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退 · 累计','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
 				])
 			])
 		]);
+		function clearRates(reason) {
+			cells.encrypt.textContent=cells.decrypt.textContent=cells.peak.textContent='—';
+			graph.textContent=reason;
+			graph.classList.add('ei-empty');
+		}
 		function draw(s) {
 			const points=measure(s);
 			const latest=points[points.length-1];
@@ -233,9 +253,8 @@ return view.extend({
 			let peak=0;
 			for (const p of points) if (p) peak=Math.max(peak,p[1],p[2]);
 			if (!points.some(Boolean)) {
-				graph.textContent=s.loaded && s.mode && s.state==='ready'?'等待采样':'暂无硬件数据';
-				graph.classList.add('ei-empty');
-				cells.peak.textContent='—';
+				clearRates(s.loaded && s.mode && s.state==='ready' && isEpoch(s.epoch) && isCounter(s.tx) && isCounter(s.rx)
+					? '等待第二个有效样本' : '暂无硬件数据');
 				return null;
 			}
 			cells.peak.textContent='峰值 '+rate(peak);
@@ -257,86 +276,187 @@ return view.extend({
 		function controls() {
 			const kernel=['ktls','eip'].includes(txMode.value);
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
-			const why=!current?'':kernel && current.tx_sw==null?'未检测到 kTLS，请检查 kmod-tls。':
+			const why=!current?'':kernel && !isCounter(current.tx_sw)?'未检测到 kTLS，请检查 kmod-tls。':
 				txMode.value==='eip' && !hw?
 				'先启用硬件优先并通过自检。':'';
 			cells.hint.textContent=writable ? why : '';
 			txMode.disabled=busy || !writable || !current?.tx_mode;
 			txApply.disabled=txMode.disabled || (!txSelected && txMode.value===current?.tx_mode) ||
-				(kernel && current?.tx_sw==null) || (txMode.value==='eip' && !hw);
+				(kernel && !isCounter(current?.tx_sw)) || (txMode.value==='eip' && !hw);
 			mode.disabled=busy || !writable || !current || (current.loaded && !current.mode);
 			apply.disabled=mode.disabled || (!selected && mode.value===(current?.mode||'cpu') && !current?.interrupted) ||
 				(mode.value==='auto' && !!current?.block) ||
 				(mode.value==='auto' && current.loaded && current.state!=='ready');
 			apply.textContent=busy?'处理中…':!writable?'只读':current && !current.loaded && mode.value==='auto'?'加载并启用':'应用模式';
 		}
-		function showRates(s) {
-			const [label,tone,detail]=runtime(s,draw(s));
-			if (cells.actual.textContent!==label) cells.actual.textContent=label;
+		// The slow snapshot and the fast rates have separate lifetimes. Use
+		// router monotonic time for deltas, browser monotonic time for expiry.
+		let fullStart, rateStart, lastGood, lastSample, fullStamp, readingRate=false, revision=0;
+		let mounted=false;
+		const stamp=()=>new Date().toLocaleTimeString('zh-CN',{hour12:false});
+		const rateText=when=>'速率接收 '+when+'　加密 / 解密 '+cells.encrypt.textContent+' / '+cells.decrypt.textContent;
+		function showSnapshot() {
+			if (!lastGood) return;
+			remember.textContent='上次有效快照 · '+lastGood.when+'（历史）';
+			previous.textContent=[lastGood.text,lastGood.rate].filter(Boolean).join('\n');
+			snapshot.hidden=false;
+		}
+		async function bounded(call,limit) {
+			let timer;
+			try {
+				return await Promise.race([call,new Promise((_,reject)=>{
+					timer=setTimeout(()=>reject(new Error('timeout')),limit);
+				})]);
+			} finally { clearTimeout(timer); }
+		}
+		function badge(s,activity) {
+			const [label,tone,detail]=runtime(s,activity);
+			cells.actual.textContent=label;
 			cells.actual.className='ei-pill'+(tone?' ei-'+tone:'');
-			if (note.textContent!==detail) note.textContent=detail;
+			note.textContent=detail;
 		}
-		async function live() {
-			const s=current, id=generation;
-			if (document.hidden || !root.isConnected || busy || !s?.loaded || !s.epoch || !s.mode || s.state!=='ready') return;
-			const d=await getRate().catch(()=>null);
-			if (busy || id!==generation || !root.isConnected || document.hidden || s!==current ||
-			    d?.epoch!==s.epoch || d.mode!==s.mode || !isTime(d.sampled) || d.sampled<=s.sampled ||
-			    !isCounter(d.tx) || !isCounter(d.rx) || !isCounter(d.pending)) return;
-			s.sampled=d.sampled;
-			s.tx=d.tx; s.rx=d.rx; s.pending=d.pending;
-			cells.pending.textContent=count(s.pending);
-			showRates(s);
-		}
-		function update(s) {
-			if (s?.ok!==true || typeof s.loaded!=='boolean') {
-				current=null;
-				cells.actual.textContent='读取失败';
-				cells.actual.className='ei-pill ei-warn';
-				// Discard both the displayed peak and the tab's previous baseline.
-				draw({});
-				for (const cell of Object.values(cells))
-					if (cell!==cells.actual) cell.textContent='—';
-				note.textContent='状态读取失败，稍后自动重试。';
-				controls();
+		function record(s) {
+			const when=stamp();
+			fullStamp=when;
+			cells.fresh.textContent='状态接收 '+when;
+			snapshot.hidden=true;
+			if (s.loaded && (!isEpoch(s.epoch) || s.state==='unknown')) {
+				if (lastGood && isEpoch(s.epoch) && lastGood.epoch!==s.epoch) lastGood=null;
+				showSnapshot();
 				return;
 			}
-			if (!s.loaded || !['cpu','auto'].includes(s.mode)) s={...s,mode:null};
-			if (current?.epoch && s.epoch===current.epoch && s.mode===current.mode &&
-			    current.state==='ready' && s.state==='ready' && s.sampled<current.sampled) {
-				for (const key of ['sampled','tx','rx','pending']) s[key]=current[key];
-				delete s.history;
+			// Only retain the last full reply in this view, never in storage.
+			const summary=[cells.actual.textContent,cells.applied.textContent,cells.policy.textContent,
+				cells.savedMode.textContent,cells.savedPolicy.textContent];
+			for (const key of Object.keys(labels))
+				if (cells[key].textContent!=='—') summary.push(labels[key]+'　'+cells[key].textContent);
+			lastGood={epoch:s.epoch,when,text:summary.filter(Boolean).join('\n'),
+				rate:cells.encrypt.textContent==='—'?null:rateText(when)};
+		}
+		function failed(reason) {
+			current=null;
+			revision++;
+			measure({});
+			for (const cell of Object.values(cells)) cell.textContent='—';
+			cells.actual.textContent='读取失败';
+			cells.actual.className='ei-pill ei-warn';
+			cells.fresh.textContent=reason;
+			clearRates('当前速率缺测');
+			note.textContent='状态不可用，稍后自动重试。';
+			showSnapshot();
+			controls();
+		}
+		function rateMissing(reason) {
+			showSnapshot();
+			clearRates('速率暂缺');
+			badge(current,null);
+			cells.fresh.textContent=reason+' · 状态接收 '+fullStamp;
+		}
+		function checkAge() {
+			if (!current || busy) return;
+			const now=performance.now();
+			if (now<fullStart || now<rateStart || now-fullStart>=10000) failed('状态已过期');
+			else if (current.state==='ready' && current.mode && now-rateStart>=3000)
+				rateMissing('速率已过期，等待新样本');
+		}
+		async function live() {
+			if (!root.isConnected) return detach();
+			if (document.hidden || busy) return;
+			checkAge();
+			const s=current, id=generation, rev=revision;
+			if (reading || readingRate || !s?.loaded || !isEpoch(s.epoch) || !s.mode || s.state!=='ready') return;
+			const start=performance.now();
+			readingRate=true;
+			try {
+				let d;
+				try { d=await bounded(getRate(),1800); } catch (_) { d=null; }
+				if (busy || id!==generation || rev!==revision || !root.isConnected || document.hidden || s!==current) return;
+				const elapsed=performance.now()-start;
+				if (elapsed<0 || elapsed>=1800 || !d || !isTime(d.sampled) ||
+				    !isCounter(d.tx) || !isCounter(d.rx) || !isCounter(d.pending))
+					return rateMissing('速率刷新失败，等待新样本');
+				if (d.epoch!==s.epoch || d.mode!==s.mode)
+					return failed('驱动代次或模式已变化，等待状态回读');
+				if (performance.now()-fullStart>=10000) return failed('状态已过期');
+				if (d.sampled<s.sampled) return rateMissing('采样时间倒退');
+				if (d.sampled===s.sampled) {
+					if (d.tx!==s.tx || d.rx!==s.rx) rateMissing('同一采样时间的计数不一致');
+					return;
+				}
+				s.sampled=d.sampled;
+				lastSample={epoch:s.epoch,sampled:d.sampled};
+				s.tx=d.tx; s.rx=d.rx; s.pending=d.pending;
+				cells.pending.textContent=count(s.pending);
+				rateStart=start;
+				badge(s,draw(s));
+				const when=stamp();
+				if (lastGood && cells.encrypt.textContent!=='—') lastGood.rate=rateText(when);
+				snapshot.hidden=true;
+				cells.fresh.textContent='速率接收 '+when+' · 状态接收 '+fullStamp;
+			} finally { readingRate=false; }
+		}
+		function update(s,start) {
+			if (s?.ok!==true || typeof s.loaded!=='boolean' || !isTime(s.sampled) ||
+			    (s.sample_age_ms!==undefined && (!isTime(s.sample_age_ms) || s.sample_age_ms>=4000)))
+				return failed(s?.error==='changed'?'驱动代次变化，等待重新采样':'未取得有效状态');
+			const driver=s.loaded && isEpoch(s.epoch);
+			if (driver && lastSample?.epoch===s.epoch && s.sampled<=lastSample.sampled) {
+				if (current && s.sampled===current.sampled && s.mode===current.mode &&
+				    s.state===current.state && s.tx===current.tx && s.rx===current.rx)
+					return checkAge();
+				return failed('采样时间未推进，等待重新采样');
 			}
+			if (driver) lastSample={epoch:s.epoch,sampled:s.sampled};
+			const state=!s.loaded?'idle':
+				driver && s.state!=='idle' && known(states,s.state)?s.state:'unknown';
+			s={...s,state,mode:driver && known(modeLabels,s.mode)?s.mode:null,
+				tx_mode:known(txLabels,s.tx_mode)?s.tx_mode:null};
+			if (!driver) s.tls_registered=null;
+			const saved=s.saved;
+			const savedMode=known(modeLabels,saved?.mode)?modeLabels[saved.mode]:'—';
+			const savedPolicy=known(txLabels,saved?.tx_mode)?txLabels[saved.tx_mode]:'—';
+			fullStart=rateStart=Math.min(start,performance.now()-(s.sample_age_ms||0));
 			current=s;
 			if (!txSelected) txMode.value=s.tx_mode||'';
-			cells.policy.textContent=txLabels[s.tx_mode]?'已选：'+txLabels[s.tx_mode]:'—';
+			cells.policy.textContent=s.policy_valid===true && s.tx_mode?'策略文件 · '+txLabels[s.tx_mode]:
+				s.policy_valid===false?'未读到有效策略':'策略文件 · —';
+			cells.savedPolicy.textContent='已保存 · '+savedPolicy+'　'+(s.core_present===true?
+				'检测到核心进程':s.core_present===false?'未检测到核心进程':'进程状态未知');
+			cells.savedMode.textContent='已保存 · '+savedMode;
 			cells.sessions.textContent=count(s.tx_sw)+' / '+count(s.rx_sw);
 			if (!selected) mode.value=s.loaded?(s.mode||''):'cpu';
 			cells.actual.setAttribute('role','status');
-			showRates(s);
+			badge(s,draw(s));
 			delete s.history;
-			cells.applied.textContent=s.mode?'当前：'+modeLabels[s.mode]:'';
-			cells.health.textContent=states[s.state]||'—';
+			cells.applied.textContent=s.mode?'当前 · '+modeLabels[s.mode]:s.loaded?'当前 · —':'驱动未加载';
+			cells.health.textContent=states[state];
 			cells.af.textContent=typeof s.af==='boolean'?(s.af?'已加载':'未检测到'):'—';
-			cells.sa.textContent=s.loaded && s.sa_valid===true &&
-				[s.sa,s.stale].every(v=>Number.isSafeInteger(v) && v>=0)?s.sa+' / '+s.stale:'—';
-			cells.tls_rx_registered.textContent=s.tls_rx_registered==='1'?'已注册':s.tls_rx_registered==='0'?'未注册':'—';
+			cells.sa.textContent=driver && s.sa_valid===true &&
+				[s.sa,s.stale].every(isTime)?s.sa+' / '+s.stale:'—';
+			for (const key of ['tls_registered','tls_rx_registered'])
+				cells[key].textContent=!driver?'—':s[key]==='1'?'已注册':s[key]==='0'?'未注册':'—';
 			for (const k of ['tls_rx_hw','tls_rx_bytes','tls_rx_cpu','tls_rx_busy','tls_rx_inline','tls_rx_bad','dma_timeouts','quarantines','rx_queue_full','tls_hw','tls_bytes','tls_cpu','tls_busy','bytes','enc','dec','pending','bad','faults','rejected','software','fallback','cpu_bad','cpu_errors'])
-				cells[k].textContent=count(s[k]);
+				cells[k].textContent=driver?count(s[k]):'—';
 			controls();
+			record(s);
+			checkAge();
 		}
-		let lastReply=0;
 		async function refresh() {
-			if (busy || reading) return;
+			if (busy || reading || document.hidden || (mounted && !root.isConnected)) return;
 			reading=true;
-			const id=generation;
+			revision++;
+			const id=generation, start=performance.now();
 			try {
-				const gap=!current || performance.now()-lastReply>10000;
-				const s=await getStatus(gap || graph.classList.contains('ei-empty'));
-				if (id===generation) { lastReply=performance.now(); update(s); }
+				const gap=!current || start-fullStart>=10000;
+				const s=await bounded(getStatus(gap || graph.classList.contains('ei-empty')),4000);
+				if (mounted && !root.isConnected) return detach();
+				if (id!==generation || document.hidden) return;
+				const elapsed=performance.now()-start;
+				if (elapsed<0 || elapsed>=4000) failed('状态响应超时');
+				else update(s,start);
 			}
-			catch (_) { if(id===generation) update({}); }
-			finally { reading=false; }
+			catch (_) { if (id===generation && !document.hidden && (!mounted || root.isConnected)) failed('状态刷新失败'); }
+			finally { if (id===generation) reading=false; }
 		}
 		async function save(load) {
 			if (apply.disabled || busy || !current || (load && current.loaded)) return;
@@ -361,6 +481,7 @@ return view.extend({
 		};
 		mode.onchange=()=>{ selected=true;controls(); };
 		apply.onclick=()=>{
+			if (!current || apply.disabled) return;
 			if (current.loaded || mode.value==='cpu') return save(false);
 			ui.showModal('首次加载 EIP-197',[
 				E('p',{},'将按需加载 PCE 和共享网络驱动并执行硬件自检。存在网络中断或内核无响应风险，请确保可以通过串口或断电恢复。启用后将在重启和保留配置升级时自动加载并自检。'),
@@ -369,17 +490,38 @@ return view.extend({
 			]);
 		};
 		controls();
-		poll.add(live,1);
-		poll.add(()=>document.hidden ? undefined : refresh(),3);
-		document.addEventListener('visibilitychange',function resume() {
-			if (!root.isConnected) document.removeEventListener('visibilitychange',resume);
-			else if (!document.hidden && poll.active()) refresh();
-		});
+		function detach() {
+			generation++;
+			clearTimeout(warm);
+			for (const close of closeTips) close();
+			poll.remove?.(live);
+			poll.remove?.(full);
+			document.removeEventListener('visibilitychange',resume);
+		}
+		function full() {
+			if (!root.isConnected) return detach();
+			if (!document.hidden) return refresh();
+		}
+		function resume() {
+			if (!root.isConnected) return detach();
+			generation++;
+			reading=false;
+			if (document.hidden) {
+				clearTimeout(warm);
+				return;
+			}
+			checkAge();
+			if (current?.state==='ready') rateMissing('重新获取速率');
+			if (poll.active()) refresh();
+		}
+		let warm;
 		return refresh().then(()=>{
-			// With no previous baseline, get a real second reading without
-			// waiting for the first full poll or reporting an invented zero.
+			mounted=true;
+			poll.add(live,1);
+			poll.add(full,3);
+			document.addEventListener('visibilitychange',resume);
 			if (current?.loaded && current.state==='ready' && current.mode && graph.classList.contains('ei-empty'))
-				setTimeout(()=>{ if (root.isConnected) refresh(); },800);
+				warm=setTimeout(full,800);
 			return root;
 		});
 	}

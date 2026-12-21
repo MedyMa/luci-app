@@ -84,3 +84,13 @@
 	--ei-mark:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath fill-rule='evenodd' d='M24 2 5 9v12c0 11 7 19 19 25 12-6 19-14 19-25v-5h-6v-6h-6V4.6Z M24 14a6 6 0 0 0-3.2 11.1L19.5 33h9l-1.3-7.9A6 6 0 0 0 24 14Z M34 4h4v4h-4zM40 8h5v5h-5zM42 1h3v3h-3z'/%3E%3C/svg%3E") center / contain no-repeat;
 	-webkit-mask:var(--ei-mark);mask:var(--ei-mark)
 }
+
+.ei-page .ei-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:10px}
+.ei-page .ei-setting>small{display:block;margin-top:6px}
+.ei-page .ei-explain{margin:0 20px 8px;color:var(--muted);font-size:12px}
+.ei-page .ei-snapshot{margin-top:10px;font-size:12px;color:var(--muted)}
+.ei-page .ei-snapshot>summary{color:var(--warn)}
+.ei-page .ei-snapshot>div{white-space:pre-line;max-height:15rem;overflow:auto}
+.ei-page .ei-snapshot[hidden]{display:none!important}
+.ei-page .ei-card-head{flex-wrap:wrap}
+.ei-page .ei-card-head .ei-head-state{flex-shrink:1}
