@@ -4,6 +4,24 @@
 import { readfile, stat } from 'fs';
 import { sha256 } from 'digest';
 
+// Keep u64 values as decimal strings. Numeric conversion loses precision
+// near UINT64_MAX, including when a different field in the row overflows.
+function row(raw, tag, count) {
+	if (!raw || substr(raw, -1) != '\n')
+		return null;
+	let fields = split(substr(raw, 0, length(raw)-1), ' ');
+	if (length(fields) != count+1 || fields[0] !== tag)
+		return null;
+	for (let i = 1; i <= count; i++) {
+		let v = fields[i];
+		let digits = match(v, /[0-9]+/);
+		if (!digits || digits[0] !== v || length(v) > 20 ||
+		    (length(v) == 20 && 'x' + v > 'x18446744073709551615'))
+			return null;
+	}
+	return fields;
+}
+
 function sample() {
 	let base = '/sys/module/crypto_eip_inline';
 	let inode = stat(base)?.inode;
@@ -11,20 +29,20 @@ function sample() {
 		return {};
 	let dir = base + '/parameters/';
 	let pref = readfile(dir + 'prefer_hw', 8);
-	let state = match(readfile(dir + 'gcm_stats', 256) || '', /^ready (\d+ ){6}(\d+)\n$/);
-	let stats = match(readfile(dir + 'managed_stats', 256) || '', /^1 (\d+) (\d+)( \d+){4}\n$/);
+	let state = row(readfile(dir + 'gcm_stats', 256), 'ready', 7);
+	let stats = row(readfile(dir + 'managed_stats', 256), '1', 6);
 	let t = clock(true);
 	if (!state || !stats || (pref != 'Y\n' && pref != 'N\n') ||
 	    stat(base)?.inode != inode || readfile(dir + 'prefer_hw', 8) != pref)
 		return {};
 	let boot = trim(readfile('/proc/sys/kernel/random/boot_id', 64) || '');
-	if (!match(boot, /^[a-f0-9-]{36}$/))
+	if (length(boot) != 36 || !match(boot, /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/))
 		return {};
 	return {
 		sampled: t[0]*1000 + int(t[1]/1000000),
 		mode: pref == 'Y\n' ? 'auto' : 'cpu',
 		epoch: substr(sha256(boot + '/' + inode), 0, 32),
-		tx: stats[1], rx: stats[2], pending: state[2]
+		tx: stats[1], rx: stats[2], pending: state[7]
 	};
 }
 

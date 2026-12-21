@@ -63,10 +63,12 @@ def sampler_epoch():
     # Monotonic timestamps repeat after reboot. Include the sysfs object
     # lifetime and never disclose the system boot ID through RPC.
     boot = read('/proc/sys/kernel/random/boot_id', 64).strip()
-    if not re.fullmatch(rb'[a-f0-9-]{36}', boot):
+    if not re.fullmatch(rb'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', boot):
         return None
     try:
         inode = os.stat(BASE).st_ino
+        if inode <= 0:
+            return None
     except OSError:
         return None
     return hashlib.sha256(boot + b'/' + str(inode).encode()).hexdigest()[:32]
@@ -115,14 +117,21 @@ def status(*, diagnostics=True):
                state='unknown' if loaded else 'idle', sampled=time.monotonic_ns() // 1000000)
     policy = read(POLICY, 16)
     out['tx_mode'] = next((m for m in TX_MODES if policy == (m + '\n').encode()), 'native')
+    if diagnostics:
+        # tx_mode includes the original control fallback. Only a valid
+        # policy file is evidence that a policy was actually published.
+        out['policy_valid'] = policy == (out['tx_mode'] + '\n').encode()
     stat = read(TLS_STAT, 4096)
     for key, field in [('TlsTxSw', 'tx_sw'), ('TlsRxSw', 'rx_sw')]:
         match = re.search(rb'^' + key.encode() + rb'[ \t]+([0-9]{1,20})$', stat, re.M)
-        if match and (not diagnostics or int(match[1]) < 1 << 64):
+        if match and (not diagnostics or (int(match[1]) < 1 << 64 and
+                len(re.findall(rb'^' + key.encode() + rb'\b', stat, re.M)) == 1)):
             out[field] = match[1].decode()
     if not loaded:
         return dict(out, block=preflight(), interrupted=os.path.lexists(GUARD))
     out['epoch'] = sampler_epoch()
+    if diagnostics:
+        initial_pref = read(PARAM + 'prefer_hw')
     data = read(PARAM + 'tls_tx_stats')
     if diagnostics:
         out.update(optional_counters(data, ('tls_registered', 'tls_hw', 'tls_bytes', 'tls_cpu', 'tls_busy'), flag=True))
@@ -140,9 +149,10 @@ def status(*, diagnostics=True):
         out.update(state=state, **dict(zip(('enc', 'dec', 'bytes', 'bad', 'faults',
                                             'rejected', 'pending'), values)))
     data = read(PARAM + 'managed_stats')
-    pref = read(PARAM + 'prefer_hw').strip()
+    raw_pref = read(PARAM + 'prefer_hw')
+    pref = raw_pref.strip()
     if diagnostics:
-        if data.startswith(b'1 ') and pref in (b'Y', b'N'):
+        if data.startswith(b'1 ') and raw_pref in (b'Y\n', b'N\n') and initial_pref == raw_pref:
             counters = optional_counters(data[2:], ('tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors'))
             if counters:
                 out.update(mode='auto' if pref == b'Y' else 'cpu', **counters)
@@ -409,20 +419,79 @@ def run_locked(action, data):
         return error
 
 
+def saved_preferences():
+    """Use an absolute UCI package path to exclude uncommitted delta files."""
+    import subprocess
+    try:
+        st = os.stat('/etc/config/eip197')
+        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= 16384:
+            return None
+        values = subprocess.run(
+            ['/sbin/uci', '-q', 'batch'], check=True, timeout=0.5,
+            input=b'get /etc/config/eip197.main.mode\nget /etc/config/eip197.main.tx_mode\n',
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        mode, tx_mode = values.decode('ascii').splitlines()
+        if mode in ('auto', 'cpu') and tx_mode in TX_MODES:
+            return {'mode': mode, 'tx_mode': tx_mode}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def core_present():
+    """Bounded presence check only. Never read command lines or scan binaries."""
+    complete = True
+    try:
+        with os.scandir('/proc') as entries:
+            count = 0
+            for ent in entries:
+                if not ent.name.isdecimal():
+                    continue
+                count += 1
+                if count > 512:
+                    return None
+                name = read(ent.path + '/comm', 128)
+                if name in (b'sing-box\n', b'singbox\n'):
+                    return True
+                if not name:
+                    complete = False
+    except OSError:
+        return None
+    return False if complete else None
+
+
+def diagnostic_status(include_history):
+    saved = saved_preferences()
+    present = core_present()
+    result = status()
+    if include_history and result.get('epoch') and result.get('mode'):
+        try:
+            sys.path.insert(0, '/usr/libexec')
+            from mtk_history import history
+            rows = history(result, crypto=True).get('eip', [])
+        except (ImportError, OSError, ValueError):
+            rows = []
+        # History opens a separate sysfs view. Fence the snapshot even
+        # when that optional reader failed during a driver transition.
+        expected = b'Y\n' if result['mode'] == 'auto' else b'N\n'
+        if read(PARAM + 'prefer_hw') != expected or sampler_epoch() != result['epoch']:
+            return dict(ok=False, error='changed')
+        result['history'] = rows
+    result['saved'] = saved
+    result['core_present'] = present
+    result['sample_age_ms'] = time.monotonic_ns() // 1000000 - result['sampled']
+    return result
+
+
 def main():
     if sys.argv[1:] == ['list']:
         return METHODS
     if sys.argv[1:] == ['call', 'status']:
-        result = status()
         try:
             args = {} if sys.stdin.isatty() else json.loads(sys.stdin.buffer.readline(1024) or b'{}')
-            if isinstance(args, dict) and args.get('history') is True:
-                sys.path.insert(0, '/usr/libexec')
-                from mtk_history import history
-                result['history'] = history(result, crypto=True).get('eip', [])
-        except (ImportError, ValueError):
-            pass
-        return result
+        except ValueError:
+            args = {}
+        return diagnostic_status(isinstance(args, dict) and args.get('history') is True)
     import subprocess
     if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx']):
         return dict(ok=False, error='invalid')
