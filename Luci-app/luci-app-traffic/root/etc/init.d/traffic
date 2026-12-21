@@ -33,6 +33,8 @@ start_service() {
 }
 
 stop_service() {
+	# Keep the exact accounting table and baselines on APK upgrade.
+	[ "${PKG_UPGRADE:-0}" != "1" ] || return 0
 	# Nothing to flush: the live counters are in /tmp and the hourly history
 	# is written as it happens.  The per-host counter table does have to go:
 	# it is firewall state this package created, and leaving it behind after a

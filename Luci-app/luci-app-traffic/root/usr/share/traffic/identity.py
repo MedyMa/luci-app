@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional per-round enrichment. Never owns a byte counter."""
+from contextlib import ExitStack, contextmanager
 import base64
 import datetime
 import errno
@@ -327,22 +328,39 @@ def load_safe(load):
         return False
 
 
-def ready():
+def ready(directory=None):
     # The full TOPS snapshot is demand-driven by LuCI. Check the MCU and
     # a current five-core sample here without waking its tunnel diagnostics.
     nodes = glob.glob('/sys/bus/platform/drivers/mediatek,npu/*/npu/mcu/state')
     if len(nodes) != 1:
         return False
     state = read(nodes[0])
-    if not (isinstance(state, dict) and state.get('schema') == 1 and
-            state.get('firmware_ready') is True and state.get('mcu_alive') is True):
+    if not (isinstance(state, dict) and type(state.get('schema')) is int and
+            state['schema'] == 1 and state.get('firmware_ready') is True and
+            state.get('mcu_alive') is True):
         return False
     try:
         load = json.loads(command('/usr/bin/mtk-npu-usage'))
     except (ValueError, RecursionError):
         return False
-    return (isinstance(load, dict) and type(load.get('schema')) is int and
-            load['schema'] == 1 and load_safe(load))
+    if not (isinstance(load, dict) and type(load.get('schema')) is int and
+            load['schema'] == 1):
+        return False
+    valid = load_safe(load)
+    if directory is None:
+        return valid
+    # One launcher holds cx0.lock. A process restart or a missing sample
+    # cannot lose the 95% stop until all five cores are below 90%.
+    latch = directory + '/cx0.cooling'
+    if not valid:
+        with open(latch, 'a'):
+            pass
+        return False
+    if present(latch):
+        if max(load['cores'].values()) >= 90000:
+            return False
+        os.unlink(latch)
+    return True
 
 
 RULE_BANK = b''.join(struct.pack('!BBBBHH16x', v, 0, p, 0, port, port)
@@ -350,28 +368,41 @@ RULE_BANK = b''.join(struct.pack('!BBBBHH16x', v, 0, p, 0, port, port)
 RULE_IDS = {r[:3]: i for i, r in enumerate(RULES, 1)}
 
 
-def assist(device, batch, deadline):
-    # Small windows keep the v5 tuple cache. Larger windows share the v6
-    # reducer with DPDK, with one source slot per address in this batch.
-    # Check every counter and match before accepting any protocol label.
-    wide = len(batch) > 8
+def assist(device, batch, deadline, *, legacy=False, check=None):
+    # One compact slot per CT direction, never a station ID. A reply is
+    # classified against the same service tuple as the original direction.
+    # Older callers supply seven fields and expect source-address
+    # subtotals. The collector always supplies an explicit direction.
+    if not batch or len(batch) > (8 if legacy else 32):
+        raise ValueError('invalid batch size')
+    width = len(batch[0])
+    if width not in (7, 8) or any(len(row) != width for row in batch):
+        raise ValueError('inconsistent batch')
+    grouped = width == 7
+    clients = {}
+    wide = not legacy and (not grouped or len(batch) > 8)
     payload = bytearray(2116 if wide else 520)
     struct.pack_into('<I', payload, 0, len(batch))
     start = 4 if wide else 8
     payload[start:start + 192] = RULE_BANK
-    clients, sums, hits = {}, [0] * 43, bytearray(32)
-    for i, (_, src, dst, sp, dp, proto, size) in enumerate(batch):
+    sums, hits = [0] * 43, bytearray(32)
+    for i, row in enumerate(batch):
+        _, src, dst, sp, dp, proto, size = row[:7]
+        direction = 0 if grouped else row[7]
         hits[i] = RULE_IDS[src.version, proto, dp]
         offset = start + 192 + i * (48 if wide else 40)
         struct.pack_into('!BBHH16s16s', payload, offset, src.version, proto, sp, dp,
                          src.packed, dst.packed)
         if wide:
-            slot = clients.setdefault(src, len(clients))
+            slot = clients.setdefault(src, len(clients)) if grouped else i
             payload[offset + 38] = slot
+            payload[offset + 39] = direction
             struct.pack_into('<Q', payload, offset + 40, size)
             sums[slot] += size
             sums[32 + (proto == 17)] += size
             sums[34 + hits[i]] += size
+    if check is not None and not check():
+        raise ValueError('admission changed')
     if time.monotonic() >= deadline:
         return []
     if wide:
@@ -380,7 +411,7 @@ def assist(device, batch, deadline):
         except OSError as exc:
             # Older drivers reject the command before touching the mailbox.
             if exc.errno == errno.ENOTTY:
-                return assist(device, batch[:8], deadline)
+                return assist(device, batch[:8], deadline, legacy=True, check=check)
             raise
         best = max(range(32), key=sums.__getitem__)
         expected = struct.pack('<43QI32s4x', *sums, best, hits)
@@ -394,45 +425,400 @@ def assist(device, batch, deadline):
         if rc or count != len(batch) or result != expected:
             raise ValueError('CX0 mismatch')
         matches = [(result >> (4*i)) & 15 for i in range(count)]
-    return [(row[0], RULES[hit - 1][3]) for row, hit in zip(batch, matches)]
+    labels = [(row[0], RULES[hit - 1][3]) for row, hit in zip(batch, matches)]
+    if grouped:
+        return labels
+    return ('ACC6' if wide else 'FLOW'), labels
 
 
-def cx0(directory):
-    if os.path.exists(directory+'/cx0.fault') or not os.path.exists('/proc/npu/mirror'):
-        return []
-    batch = []
+# The APK prerm can remove the entire ledger directory. Keep the lock,
+# high-water mark and thermal latch on the same boot, outside that tree.
+LEDGER_DIR = '/tmp/traffic'
+BOOT_GUARD = '/tmp/traffic-cx0'
+HARD_FAULT = '/etc/traffic/cx0.fault'
+# The package's keep.d file disappears on actual deinstallation. Only
+# the veto, never the live ledger or a boot permit, survives that case.
+REMOVED_FAULT = '/etc/config/.traffic-cx0.fault'
+
+
+def present(path):
     try:
-        with open(directory+'/flow.delta') as flows:
-            for i, row in enumerate(flows):
-                if i >= 1024:
-                    break
-                key, up, down = row.rstrip('\n').split('\t')
-                family, proto, src, sp, dst, dp = key.split('|')[:6]
-                if proto not in ('tcp', 'udp') or dp not in ('443', '80', '53'):
-                    continue
-                src, dst = ipaddress.ip_address(src), ipaddress.ip_address(dst)
-                proto = 6 if proto == 'tcp' else 17
-                sp, dp = int(sp), int(dp)
-                if (src.version != dst.version or family != 'ipv' + str(src.version) or
-                        (src.version, proto, dp) not in RULE_IDS or not 0 <= sp <= 65535 or
-                        not up.isdecimal() or not down.isdecimal()):
-                    continue
-                size = int(up) + int(down)
-                if not 0 < size < 1 << 48:
-                    continue
-                batch.append((key, src, dst, sp, dp, proto, size))
-                if len(batch) == 32:
-                    break
-        deadline = time.monotonic() + 5
-        if batch and ready():
-            with open('/proc/npu/mirror', 'rb', buffering=0) as device:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def persist_fault(path, status):
+    # A marker is a veto even if truncated. No flow data or routine flash
+    # writes. Failure to persist must leave the RAM veto in force.
+    if path is None:
+        return
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(b'cx0 blocked v1\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        parent = os.open(os.path.dirname(path), os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        status['fault_record'] = 'synced'
+    except FileExistsError:
+        status['fault_record'] = 'present'
+    except OSError:
+        status['fault_record'] = 'sync_failed'
+
+
+def inherit_guard(directory, guard):
+    # Caller holds both locks. Never replace a newer claim by an older
+    # sample. Mixed versions are unsupported: stop the old launcher first.
+    old, new = directory+'/cx0.attempt', guard+'/cx0.attempt'
+    prev = previous_attempt(old)
+    if prev:
+        live = previous_attempt(new)
+        if live and live[0] == prev[0] and live != prev:
+            raise ValueError('conflicting attempts')
+        if not live or prev[0] > live[0]:
+            save(new, [1, *prev])
+    cooling = directory+'/cx0.cooling'
+    if present(cooling):
+        os.replace(cooling, guard+'/cx0.cooling')
+
+
+@contextmanager
+def guard_locks(directory, guard):
+    # Never unlink either lock on an upgrade. The order is boot then
+    # legacy and neither contender waits, including an uninstall.
+    if guard != directory or guard == BOOT_GUARD:
+        os.makedirs(guard, mode=0o700, exist_ok=True)
+    with ExitStack() as stack:
+        held = []
+        for folder in dict.fromkeys((guard, directory)):
+            st = os.lstat(folder)
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or
+                    st.st_mode & (0o077 if folder == guard and (guard != directory or guard == BOOT_GUARD) else 0o022)):
+                raise ValueError('unsafe state directory')
+            name = folder+'/cx0.lock'
+            fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                    info.st_nlink != 1 or info.st_mode & 0o022):
+                raise ValueError('unsafe lock')
+            held.extend(((folder, st), (name, info)))
+
+        def current():
+            return all(os.path.samestat(prev, os.lstat(path)) for path, prev in held)
+
+        if not current():
+            raise ValueError('replaced lock')
+        yield current
+
+
+def persist_veto(durable, status):
+    # A previous firmware may have no Traffic keep.d entry. Its default
+    # /etc/config backup must still carry a veto after a package downgrade.
+    if durable == HARD_FAULT:
+        retained = {}
+        persist_fault(REMOVED_FAULT, retained)
+        status['config_veto'] = retained['fault_record']
+    persist_fault(durable, status)
+
+
+def quarantine(directory, guard, durable, status):
+    fault = guard+'/cx0.fault'
+    if durable and present(durable):
+        status['state'] = 'quarantined'
+        persist_veto(durable, status)
+        return True
+    if (present(fault) or present(directory+'/cx0.fault') or
+            (durable == HARD_FAULT and present(REMOVED_FAULT))):
+        status['state'] = 'quarantined'
+        try:
+            if not present(fault):
+                with open(fault, 'x'):
+                    pass
+        finally:
+            persist_veto(durable, status)
+        return True
+    return False
+
+
+def retire():
+    # Only the installed pre-deinstall script invokes this after procd
+    # stop. An apk script error cannot roll back apk's file operations.
+    # Do not touch the live tree on contention, stale state or I/O error.
+    import shutil
+    import tempfile
+    state = {}
+    try:
+        directory = LEDGER_DIR if present(LEDGER_DIR) else BOOT_GUARD
+        with guard_locks(directory, BOOT_GUARD) as current:
+            if quarantine(directory, BOOT_GUARD, HARD_FAULT, state):
+                veto = os.lstat(REMOVED_FAULT)
+                if (state.get('config_veto') not in ('present', 'synced') or
+                        not stat.S_ISREG(veto.st_mode) or not veto.st_size or
+                        veto.st_uid != os.geteuid() or veto.st_mode & 0o022):
+                    return False
+            if directory != LEDGER_DIR:
+                return not present(LEDGER_DIR)
+            inherit_guard(directory, BOOT_GUARD)
+            if not current():
+                return False
+            # Isolate the old inode before removal. A newly created
+            # ledger must never be a target of recursive cleanup.
+            staging = tempfile.mkdtemp(prefix='retiring-', dir=BOOT_GUARD)
+            os.rename(directory, staging+'/ledger')
+            shutil.rmtree(staging)
+        return True
+    except (OSError, TypeError, ValueError, RecursionError):
+        return False
+
+
+def admission():
+    try:
+        from cx0_boot import admission as validate
+    except ImportError:
+        return None, 'root_unconfirmed'
+    return validate()
+
+
+def cx0(directory, status=None, *, guards=None):
+    if status is None:
+        status = {}
+    status.clear()
+    status.update(state='unavailable', accepted=None)
+    if guards is None:
+        guards = (BOOT_GUARD, HARD_FAULT) if os.path.normpath(directory) == LEDGER_DIR else (directory, None)
+    guard, durable = guards
+    try:
+        with guard_locks(directory, guard) as current:
+            if quarantine(directory, guard, durable, status):
+                return []
+            if guard != directory:
                 try:
-                    return assist(device, batch, deadline)
-                except ValueError:
-                    save(directory+'/cx0.fault', int(time.time()))
-    except (OSError, ValueError, struct.error):
-        pass
-    return []
+                    inherit_guard(directory, guard)
+                except (TypeError, ValueError, OSError, RecursionError):
+                    status['state'] = 'invalid_attempt'
+                    return []
+            try:
+                token, refusal = admission()
+                if token is None:
+                    status['state'] = refusal
+                    return []
+
+                def admitted():
+                    return (current() and token == admission()[0]
+                            and not (durable and present(durable))
+                            and not present(REMOVED_FAULT)
+                            and (directory == guard or not present(directory+'/cx0.fault')))
+
+                return dispatch(directory, status, guard, admitted)
+            finally:
+                if present(guard+'/cx0.fault'):
+                    persist_veto(durable, status)
+    except (OSError, ValueError, struct.error) as error:
+        # Never leak a validated result after a guard or lock failure.
+        status['accepted'] = None
+        for key in ('original_bytes', 'reply_bytes', 'abi'):
+            status.pop(key, None)
+        status['state'] = {errno.EAGAIN: 'busy', errno.ETIMEDOUT: 'timeout',
+                           errno.EBADMSG: 'mismatch', errno.EPROTO: 'protocol_error',
+                           errno.EHOSTDOWN: 'device_down'}.get(getattr(error, 'errno', None), 'io_error')
+        return []
+
+
+def snapshot_id(path):
+    st = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError('snapshot')
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def recent(tick):
+    return (type(tick) is int and tick > 0 and
+            0 <= time.clock_gettime_ns(time.CLOCK_BOOTTIME)//1000000 - tick <= 3000)
+
+
+def previous_attempt(path):
+    # A malformed high-water mark must never enable a replay.
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= 512:
+        raise ValueError('attempt record')
+    with open(path) as stream:
+        version, tick, delta, meta = json.loads(stream.read(513))
+    if (type(version) is not int or version != 1 or type(tick) is not int or tick <= 0 or
+            any(type(item) is not list or len(item) != 5 or
+                any(type(x) is not int for x in item) or min(item[:3]) < 0
+                for item in (delta, meta))):
+        raise ValueError('attempt record')
+    return tick, tuple(delta), tuple(meta)
+
+
+def dispatch(directory, status, guard, locks_current):
+    fault = guard+'/cx0.fault'
+    if not os.path.exists('/proc/npu/mirror'):
+        return []
+    deadline = time.monotonic() + .5
+    delta, meta = directory+'/flow.delta', directory+'/conntrack.json'
+    if not os.path.isfile(delta):
+        status['state'] = 'no_sample'
+        return []
+    generation = snapshot_id(delta), snapshot_id(meta)
+    ct = read(meta)
+    if not isinstance(ct, dict) or not recent(ct.get('sample_mono_ms')):
+        status['state'] = 'stale'
+        return []
+    tick = ct['sample_mono_ms']
+    observed = ct.get('attribution')
+    if (ct.get('available') is not True or ct.get('source') != 'conntrack' or
+            ct.get('counter_coverage') != 'lifetime' or ct.get('closed_coverage') != 'complete' or
+            any(type(ct.get(k)) is not int or ct[k] != 0 for k in
+                ('counter_resets', 'invalid_rows', 'unknown_baselines')) or
+            type(ct.get('interval_ms')) is not int or ct['interval_ms'] <= 0 or
+            not isinstance(observed, dict) or
+            any(type(observed.get(k)) is not int or not 0 <= observed[k] < 1 << 53
+                for k in ('observed_bytes', 'client_bytes', 'router_bytes', 'unknown_bytes'))):
+        status['state'] = 'incomplete'
+        return []
+    status['sample_mono_ms'] = tick
+    claim = guard+'/cx0.attempt'
+    try:
+        previous = previous_attempt(claim)
+    except (TypeError, ValueError, OSError, RecursionError):
+        status['state'] = 'invalid_attempt'
+        return []
+    if previous:
+        last, old_delta, old_meta = previous
+        if tick <= last:
+            status['state'] = ('duplicate' if tick == last and generation == (old_delta, old_meta)
+                               else 'stale')
+            return []
+        if generation[0] == old_delta or generation[1] == old_meta:
+            status['state'] = 'stale'
+            return []
+    batch = []
+    seen = set()
+    full = False
+    with open(delta) as flows:
+        for i in range(1024):
+            row = flows.readline(513)
+            if not row:
+                break
+            if not row.endswith('\n'):
+                raise ValueError('delta row')
+            key, original, reply = row.rstrip('\n').split('\t')
+            parts = key.split('|')
+            if (len(parts) != 8 or parts[6] != 'z:0' or
+                    not re.fullmatch(r'id:[1-9][0-9]{0,19}', parts[7]) or
+                    int(parts[7][3:]) >= 1 << 64):
+                continue
+            if parts[7] in seen:
+                status['state'] = 'ambiguous'
+                return []
+            seen.add(parts[7])
+            if full:
+                continue
+            family, proto, src, sp, dst, dp = parts[:6]
+            if proto not in ('tcp', 'udp') or dp not in ('443', '80', '53'):
+                continue
+            src, dst = ipaddress.ip_address(src), ipaddress.ip_address(dst)
+            proto = 6 if proto == 'tcp' else 17
+            sp, dp = int(sp), int(dp)
+            if (src.version != dst.version or family != 'ipv' + str(src.version) or
+                    (src.version, proto, dp) not in RULE_IDS or not 0 <= sp <= 65535 or
+                    not original.isdecimal() or not reply.isdecimal()):
+                continue
+            counts = int(original), int(reply)
+            if not any(counts) or max(counts) >= 1 << 48:
+                continue
+            pending = [(key, src, dst, sp, dp, proto, size, direction)
+                       for direction, size in enumerate(counts) if size]
+            full = len(batch) + len(pending) > 32
+            if not full:
+                batch.extend(pending)
+                full = len(batch) == 32
+        status['scan_limited'] = bool(flows.read(1))
+    if not batch:
+        status['state'] = 'no_sample'
+        return []
+    attributed = observed['client_bytes'] + observed['router_bytes']
+    if (attributed + observed['unknown_bytes'] != observed['observed_bytes'] or
+            sum(row[6] for row in batch) > attributed):
+        status['state'] = 'inconsistent'
+        return []
+    status['selected'] = len(batch)
+
+    def current():
+        return locks_current() and recent(tick) and generation == (snapshot_id(delta), snapshot_id(meta))
+
+    if not current():
+        status['state'] = 'stale'
+        return []
+    # Claim before even the five TRM queries. No re-submission of this
+    # window after a busy device, a late result or a collector restart.
+    save(claim, [1, tick, *generation])
+    if not current():
+        status['state'] = 'stale'
+        return []
+    if not ready(guard):
+        status['state'] = 'load_or_mcu_unavailable'
+        return []
+    if time.monotonic() >= deadline:
+        status['state'] = 'late'
+        return []
+    if not current():
+        status['state'] = 'stale'
+        return []
+    with open('/proc/npu/mirror', 'rb', buffering=0) as device:
+        if not current():
+            status['state'] = 'stale'
+            return []
+        # Pre-arm before the ioctl. A killed caller or a failed state
+        # write cannot silently re-enable an indeterminate exchange.
+        with open(fault, 'x') as marker:
+            marker.write(str(tick)+'\n')
+        try:
+            result = assist(device, batch, deadline, check=current)
+        except OSError as exc:
+            # These are quarantine paths in mirror.c. A device-down
+            # response never establishes recovery and cannot clear a fault.
+            if exc.errno not in (errno.EBADMSG, errno.EPROTO, errno.ETIMEDOUT):
+                os.unlink(fault)
+            raise
+        except ValueError:
+            status['state'] = 'mismatch'
+            return []
+        if not locks_current():
+            status['state'] = 'stale'
+            return []
+        if result:
+            abi, labels = result
+            expected = batch if abi == 'ACC6' else batch[:8]
+            if abi not in ('ACC6', 'FLOW') or [key for key, label in labels] != [r[0] for r in expected]:
+                status['state'] = 'mismatch'
+                return []
+        os.unlink(fault)
+    if not result or time.monotonic() >= deadline:
+        status['state'] = 'late'
+        return []
+    if not current():
+        status['state'] = 'stale'
+        return []
+    status.update(state='verified', accepted=len(labels), abi=abi)
+    if abi == 'ACC6':
+        # Host direction mapping of verified slots. These are already in
+        # the CT ledger. FLOW has no byte receipt.
+        status.update(original_bytes=sum(row[6] for row in batch if row[7] == 0),
+                      reply_bytes=sum(row[6] for row in batch if row[7] == 1))
+    return list(dict.fromkeys(labels))
 
 
 def scope_hosts(directory, rows, state, now):
@@ -557,11 +943,16 @@ def enrich(directory, mode, dev, agh, log, limit):
     # Never share a previous mode or previous IP owner with lifetime pins.
     write(directory+'/epoch', [(state['token'],)])
 
-    rules = cx0(directory)
+    receipt = {}
+    rules = cx0(directory, receipt, guards=(BOOT_GUARD, HARD_FAULT))
     write(directory+'/cx0.tsv', rules)
     write(directory+'/dnsmap.tsv', scoped)
-    print(json.dumps(dict(sources=sources, cx0=len(rules)), separators=(',', ':')))
+    print(json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':')))
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--retire']:
+        if not retire():
+            sys.exit('traffic: guard busy or incomplete, check preserved state before reinstall')
+        sys.exit(0)
     enrich(*sys.argv[1:])
