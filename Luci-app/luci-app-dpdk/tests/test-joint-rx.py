@@ -113,3 +113,14 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.
         listener.close()
         assert request() is None and len(calls) == count
 print('PASS foreground opt-in, generation, owner, priority, hysteresis, anonymous volumes, legacy and disconnect')
+
+# The foreground monitor, stock train and active probes share this guard.
+env["load_sample"] = rpc["load_sample"]
+for core in telemetry['cores']:
+    for busy in (95000, 94999, 100000):
+        data=dict(telemetry,percent_milli=busy//5,
+                  cores={k:busy if k==core else 0 for k in telemetry['cores']})
+        with patch('subprocess.run',return_value=SimpleNamespace(stdout=json.dumps(data))):
+            assert rpc['live_load']()==busy, (core,busy)
+            assert rpc['load_sample']()==(busy//5,busy)
+print('PASS five separate single-core load limits at 94.999, 95 and 100 percent')

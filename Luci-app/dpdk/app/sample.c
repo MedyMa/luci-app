@@ -138,10 +138,14 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     if (*quit || if_nametoindex(iface) != index) return 1;
     struct rte_eth_stats quality = {0};
     int measured = !rte_eth_stats_get(port, &quality);
+    /* A starved or inconsistent queue cannot establish an idle sample. */
+    if (!measured || quality.rx_nombuf || quality.ipackets != count ||
+        quality.ibytes != bytes || quality.ierrors > count ||
+        (!count && quality.imissed))
+        return 1;
     printf("{\"classifier\":\"%s\",", classifier);
     flow_report();
-    if (measured)
-        printf("\"socket_drops\":%llu,\"truncated\":%llu,",
+    printf("\"socket_drops\":%llu,\"truncated\":%llu,",
                (unsigned long long)quality.imissed, (unsigned long long)quality.ierrors);
     printf("\"duration_ms\":%llu,\"limited\":%s,\"frames\":%u,\"bytes\":%llu,\"ipv4\":%u,"
            "\"ipv6\":%u,\"arp\":%u,\"tagged\":%u,\"npu_frames\":%u}\n",

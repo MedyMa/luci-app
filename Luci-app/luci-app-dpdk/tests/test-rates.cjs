@@ -18,3 +18,5 @@ for (const row of [[15001,1,1],[14000,-1,3],[11000,1,1],[10000,2,3],[11000,3,nul
 assert.deepEqual(rates([samples[0],[20000,2000000,1000000]],port,25000),
 	[{t:20000,v:[null,null]},{t:25000,v:[1.6,.8]}]);
 console.log('DPDK rate history PASS');
+assert.deepEqual(rates(samples,port,30000).at(-1),{t:30000,v:[null,null]});
+console.log('DPDK trailing gap PASS');

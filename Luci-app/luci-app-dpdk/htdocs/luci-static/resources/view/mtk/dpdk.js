@@ -16,13 +16,26 @@ function npuPercent(milli) {
 	return (below ? '<' : '') + (hundredths / 100).toFixed(2) + '%';
 }
 
+// Bound read-only polling. A late settlement cannot refresh the page.
+// Never time out or replay a mode-changing request here.
+const RATE_WINDOW=15000;
+async function readWithin(request,ms) {
+	let timer;
+	try {
+		return await Promise.race([request,new Promise(resolve=>{
+			timer=setTimeout(()=>resolve(null),ms);
+		})]);
+	} catch (_) { return null; }
+	finally { clearTimeout(timer); }
+}
+
 async function readStatus(withHistory=false) {
 	const started=performance.now();
-	const s=await api.status(withHistory).catch(()=>null);
-	if (s?.monitor) s.sampleStarted=started;
+	const s=await readWithin(api.status(withHistory),RATE_WINDOW);
+	if (s?.ok) s.sampleStarted=started;
 	if (s?.ok && s.mode==='normal') {
 		s.npu_milli=null;
-		const u=await getUsage().catch(()=>null);
+		const u=await readWithin(getUsage(),3000);
 		if (u?.schema===1 && u.available===true && u.unit==='mean_core_busy_percent' &&
 		    u.coverage==='complete' && u.core_count===5 && Number.isInteger(u.percent_milli) &&
 		    u.percent_milli>=0 && u.percent_milli<=100000) s.npu_milli=u.percent_milli;
@@ -37,7 +50,7 @@ for (const method of ['status','monitor','start','stop','lookup','add','del'])
 
 const modes = {
 	normal: ['普通模式', '由系统处理网络流量，保留原有路由和硬件加速。'],
-	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0 和 RX。采样时自动校验 CX0，失败时由 CPU 接替。负载有效且低于 95% 时开启 RX 观察。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
+	monitor: ['旁路监测模式', 'LAN / WAN 首次有效采样后保存，保留配置升级或重启时自动恢复。恢复失败退回普通模式，选择普通模式可取消下次恢复。只采样所选接口可见的流量，每轮最多 2 秒或 65,536 帧。不保存报文，硬件卸载流量可能不可见。NPU 使用率为五核平均估计值，Core0 取原厂忙时和镜像分类占用的较高值。任一核达到 95% 时延长采样间隔。旁路通过 AF_PACKET 采样，无需 UIO。兼容固件开机准备 CX0 和 RX。采样时自动校验 CX0，失败时由 CPU 接替。分核负载有效且全部低于 95% 时开启 RX 观察。采样丢帧仅指采样套接字，不代表网络丢包。TOPS 回送单独统计。'],
 	isolated: ['独立网口模式', '两个无 IP 的独立网口做二层转发，绕过路由和防火墙。掉链或心跳超时自动释放，恢复后需重新启动。'],
 	full: ['完整接管模式', '自研 ePMD 直接使用双 SFP+ 的 DMA 队列。只能用独立 RAM 镜像从串口冷启动，普通固件无法在线切换。']
 };
@@ -196,7 +209,7 @@ function rate(n) {
 }
 function difference(a,b,dt,key) {
 	if (!a || !b || !a.up || !b.up || a.name !== b.name || a.index !== b.index || !valid(a[key]) ||
-	    !valid(b[key]) || b[key] < a[key] || !Number.isFinite(dt) || dt <= 0 || dt > 15000) return null;
+	    !valid(b[key]) || b[key] < a[key] || !Number.isFinite(dt) || dt <= 0 || dt > RATE_WINDOW) return null;
 	return (b[key]-a[key])*8/(dt*1000);
 }
 
@@ -216,12 +229,14 @@ function rateHistory(rows, port, now) {
 		if (rx>port.rx || tx>port.tx) return [];
 		if (prev && now-t<=300000) {
 			const dt=t-prev[0];
-			points.push({t,v:dt<=15000 ? [(rx-prev[1])*8/(dt*1000),(tx-prev[2])*8/(dt*1000)] : [null,null]});
+			points.push({t,v:dt<=RATE_WINDOW ? [(rx-prev[1])*8/(dt*1000),(tx-prev[2])*8/(dt*1000)] : [null,null]});
 		}
 		prev=row;
 	}
-	if (prev && now-prev[0]<=15000)
+	if (prev && now-prev[0]<=RATE_WINDOW)
 		points.push({t:now,v:[(port.rx-prev[1])*8/((now-prev[0])*1000),(port.tx-prev[2])*8/((now-prev[0])*1000)]});
+	else if (points.length)
+		points.push({t:now,v:[null,null]});
 	return points;
 }
 
@@ -480,7 +495,7 @@ return view.extend({
 			return value;
 		});
 		const marks=[label(''),label(''),label('')], axis=div('dp-axis',marks);
-		const from=label(''), clock=div('dp-time',[from,label('现在')]);
+		const from=label(''), to=label('现在'), clock=div('dp-time',[from,to]);
 		const graph=svg('svg',{viewBox:'0 0 500 128',preserveAspectRatio:'none','aria-hidden':true});
 		const scale=div('dp-scale',[axis,div('dp-plot',[graph])]);
 		const series=[0,1].map(i=>{
@@ -491,9 +506,15 @@ return view.extend({
 				dot:svg('circle',{r:3.6,fill:'currentColor'},group)
 			};
 		});
+		let rateExpiry;
+		function currentRate() {
+			return state.ok && state.ports?.[source.value]?.up && baseline && performance.now() < baseline.until ?
+				history[history.length-1] : null;
+		}
 		function draw() {
 			const end=history[history.length-1]?.t;
-			const latest=state.ok && state.ports?.[source.value]?.up ? history[history.length-1] : null;
+			const latest=currentRate();
+			setText(to,latest?'现在':'上次采样');
 			for (let i=0;i<2;i++) labels[i].textContent=rate(latest?.v[i]);
 			let max=-1;
 			for (const p of history) if (end-p.t<=range*1000)
@@ -536,14 +557,14 @@ return view.extend({
 		}
 		// One clock for both replies. A slower full status must never replace
 		// a more recent counter or overwrite the new interface after a switch.
-		function accept(key,p,at,seed) {
+		function accept(key,p,at,started,seed) {
 			if (!p?.up || !valid(at) || !valid(p.rx) || !valid(p.tx)) {
 				history=[]; baseline=null;
 				return;
 			}
 			const old=baseline;
 			const same=old && old.key===key && old.name===p.name && old.index===p.index;
-			if (same && at<old.t) return;
+			if (same && at<=old.t) return;
 			const reset=!same || p.rx<old.rx || p.tx<old.tx;
 			if (reset) history=[];
 			if (seed?.length) history=seed;
@@ -553,31 +574,43 @@ return view.extend({
 				history.push({t:at,v:[difference(old,p,dt,'rx'),difference(old,p,dt,'tx')]});
 				while (history.length>310 || history[0]?.t<at-300000) history.shift();
 			}
-			baseline={key,name:p.name,index:p.index,up:true,t:at,rx:p.rx,tx:p.tx};
+			baseline={key,name:p.name,index:p.index,up:true,t:at,rx:p.rx,tx:p.tx,until:started+RATE_WINDOW};
+			clearTimeout(rateExpiry);
+			const remaining=baseline.until-performance.now();
+			if (remaining>0) rateExpiry=setTimeout(()=>{
+				if (page.isConnected) showRates();
+			},Math.ceil(remaining));
 		}
 		function showRates() {
-			const last=state.ok && state.ports?.[source.value]?.up ? history[history.length-1] : null;
+			const last=currentRate();
 			for (let i=0;i<2;i++) setText(totals[i],rate(last?.v[i]));
 			draw();
 		}
 		let expiry;
+		function monitorRemaining(s) {
+			const age=s.monitor.age_ms;
+			return valid(age) ? 8000-age-(performance.now()-s.sampleStarted) : 0;
+		}
+		function checkMonitor(s) {
+			if (!page.isConnected || state!==s || s.mode!=='monitor' || !s.monitor) return;
+			clearTimeout(expiry);
+			const remaining=monitorRemaining(s);
+			if (remaining>0) {
+				expiry=setTimeout(()=>checkMonitor(s),Math.ceil(remaining));
+				return;
+			}
+			const stamp=updated.textContent;
+			update({...s,monitor:null,ppe:null,npu_milli:null});
+			updated.textContent=stamp;
+		}
 		function update(s) {
 			clearTimeout(expiry);
 			// Re-rendering the same status must not extend its lifetime.
+			if (s?.ok && !Number.isFinite(s.sampleStarted)) s={...s,sampleStarted:performance.now()};
 			if (s?.mode==='monitor' && s.monitor) {
-				if (!Number.isFinite(s.sampleStarted)) s={...s,sampleStarted:performance.now()};
-				const age=s.monitor.age_ms;
-				const remaining=valid(age) ? 8000-age-(performance.now()-s.sampleStarted) : 0;
+				const remaining=monitorRemaining(s);
 				if (remaining<=0) s={...s,monitor:null,ppe:null,npu_milli:null};
-				else {
-					expiry=setTimeout(()=>{
-						if (page.isConnected && state===s) {
-							const stamp=updated.textContent;
-							update({...s,monitor:null,ppe:null,npu_milli:null});
-							updated.textContent=stamp;
-						}
-					},remaining);
-				}
+				else expiry=setTimeout(()=>checkMonitor(s),Math.ceil(remaining));
 			}
 			const c=s?.ok?s:{}, all=c.ports||{};
 			const ports=names.map(name=>all[name]);
@@ -607,7 +640,7 @@ return view.extend({
 			if (c.ports && source.value!==nextSource) source.value=nextSource;
 			const key=source.value, p=all[key];
 			if (c.ok && c.ports) {
-				accept(key,p,c.sampled,rateHistory(c.history?.[key],p,c.sampled));
+				accept(key,p,c.sampled,c.sampleStarted,rateHistory(c.history?.[key],p,c.sampled));
 				if (p && baseline && baseline.t>c.sampled) {
 					p.rx=baseline.rx;
 					p.tx=baseline.tx;
@@ -737,12 +770,13 @@ return view.extend({
 			if (busy || document.hidden || !page.isConnected || !state.ok || !port?.up) return;
 			// Only the existing backend can read dpdklab in its own namespace.
 			if (key!=='lan' && key!=='wan') return pending ? undefined : refresh();
-			const result=await getRate(key).catch(()=>null);
+			const started=performance.now();
+			const result=await readWithin(getRate(key),RATE_WINDOW);
 			if (busy || document.hidden || !page.isConnected || key!==source.value || !state.ok ||
 			    state.ports?.[key]!==port || !port.up || result?.name!==port.name || result.index!==port.index ||
 			    !valid(result.sampled) || !valid(result.rx) || !valid(result.tx) ||
 			    (baseline && result.sampled<=baseline.t)) return;
-			accept(key,{...result,up:true},result.sampled);
+			accept(key,{...result,up:true},result.sampled,started);
 			port.rx=result.rx;
 			port.tx=result.tx;
 			const cells=route.querySelectorAll('strong');
@@ -762,7 +796,7 @@ return view.extend({
 			if (!page.isConnected || document.hidden) return;
 			const id=++serial;
 			pending++;
-			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>15000)
+			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>RATE_WINDOW)
 				.finally(()=>{ pending--; });
 			if (serial!==id || !page.isConnected) return;
 			if (next?.ok) lastReply=performance.now();
@@ -840,7 +874,11 @@ return view.extend({
 		poll.add(()=>pending || busy ? undefined : refresh(),5);
 		document.addEventListener('visibilitychange',function resume() {
 			if (!page.isConnected) document.removeEventListener('visibilitychange',resume);
-			else if (!document.hidden && !busy && poll.active()) refresh(true);
+			else if (!document.hidden) {
+				checkMonitor(state);
+				showRates();
+				if (!busy && poll.active()) refresh(true);
+			}
 		});
 		if (!history.length && state.ports?.[source.value]?.up)
 			setTimeout(()=>{ if (!history.length && !busy) refresh(); },800);

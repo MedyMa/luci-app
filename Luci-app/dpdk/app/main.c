@@ -45,13 +45,22 @@ static int conflict(void)
     return 0;
 }
 
+/* This thread owns RX tail and TX head. Check unsigned ring distances
+ * before refreshing the pair lease, including across 32-bit wraparound. */
+static int queues_ready(const struct dpdk_map *map)
+{
+    return __atomic_load_n(&map->online, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&map->rx.head, __ATOMIC_ACQUIRE) - map->rx.tail <= SLOTS &&
+        map->tx.head - __atomic_load_n(&map->tx.tail, __ATOMIC_ACQUIRE) <= SLOTS;
+}
+
 static int forward(void)
 {
     if (!lab_map(0) || !lab_map(1) || conflict() || lab_activate()) return 1;
     uint64_t check=0;
     while (!quit) {
         for (unsigned i=0;i<2;i++)
-            if (!__atomic_load_n(&lab_map(i)->online,__ATOMIC_ACQUIRE)) return 1;
+            if (!queues_ready(lab_map(i))) return 1;
         uint64_t now=rte_get_timer_cycles();
         if (now>=check) {
             if (conflict() || lab_heartbeat()) return 1;
