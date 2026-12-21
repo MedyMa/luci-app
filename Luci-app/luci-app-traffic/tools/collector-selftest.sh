@@ -1050,7 +1050,7 @@ import window
 os.chdir(sys.argv[1])
 Path("epoch").write_text("test")
 Path("devices.tsv").touch()
-Path("window.tsv").touch()
+Path("window.tsv").write_text("#totals\t0\t0\n")
 window.unifi.load = lambda: ("missing", {})
 base = int(time.time()) - 30
 def scan(end, tick, duration):

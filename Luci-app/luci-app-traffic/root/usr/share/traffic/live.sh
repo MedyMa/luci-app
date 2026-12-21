@@ -16,10 +16,10 @@ CT=${CT:-/proc/net/nf_conntrack}
 # no root - the same reason CT is a variable.  The environment wins over the
 # config, which is the convention the collector's own detection is written to.
 NETDEV=${TRAFFIC_PROC_NET_DEV:-/proc/net/dev}
-WATCH="$STATE_DIR/live.watch"
+SELF_DIR=${SELF_DIR:-/usr/share/traffic}
 ENVF="$STATE_DIR/live.env"
 STATE="$STATE_DIR/live.flows"
-AT="$STATE_DIR/live.at"
+AT="$STATE_DIR/live.at.ms"
 CUR="$STATE_DIR/live.cur"
 # The previous absolute reading of the WAN device, one line per direction.  It
 # is not the collector's wan.abs: this runs ten times as often as the collector,
@@ -27,8 +27,6 @@ CUR="$STATE_DIR/live.cur"
 # wrong interval.
 WANABS="$STATE_DIR/live.wan"
 OUT="$STATE_DIR/live.json"
-WATCH_AGE=${LIVE_WATCH_AGE:-60}
-UPTIME=${TRAFFIC_PROC_UPTIME:-/proc/uptime}
 SYSNET=${TRAFFIC_SYS_CLASS_NET:-${TRAFFIC_SYS_NET:-/sys/class/net}}
 
 force=0
@@ -37,22 +35,14 @@ force=0
 now=$(date +%s 2>/dev/null || echo 0)
 case "$now" in ''|*[!0-9]*) now=0 ;; esac
 
-if [ "$force" != "1" ]; then
-	seen=
-	# Tested before the read, not left to the redirect: a failed redirection is
-	# reported by the shell itself, so the 2>/dev/null beside the read does not
-	# silence it, and this runs once a second.  The file only exists after rpcd
-	# has been polled once, so a router with the page closed would log a line a
-	# second about nothing.
-	[ -r "$WATCH" ] && read -r seen < "$WATCH"
-	case "$seen" in ''|*[!0-9]*) seen=0 ;; esac
-	# nobody is looking, so there is nothing to publish
-	[ "$now" -gt 0 ] && [ "$now" -ge "$seen" ] &&
-		[ $((now - seen)) -le "$WATCH_AGE" ] || exit 0
+[ -r "$SELF_DIR/live-watch.sh" ] || exit 0
+. "$SELF_DIR/live-watch.sh"
+if [ "$force" = 1 ]; then
+	live_clock || exit 0
+else
+	live_watched || exit 0
 fi
-
-mono=$(awk '{ printf "%.0f", $1 * 1000; exit }' "$UPTIME" 2>/dev/null)
-case "$mono" in ''|*[!0-9]*) exit 0 ;; esac
+mono=$live_ms
 
 # What the collector detected on its last round: the LAN prefixes, the router
 # addresses, which counter layer is authoritative and which device the WAN
@@ -292,11 +282,11 @@ $cur
 EOF
 prev_at=
 [ -r "$AT" ] && read -r prev_at < "$AT"
-case "$prev_at" in ''|*[!0-9]*) prev_at=$now ;; esac
-printf '%s\n' "$now" > "$AT.new" && mv -f "$AT.new" "$AT"
+case "$prev_at" in ''|*[!0-9]*) prev_at=$mono ;; esac
+printf '%s\n' "$mono" > "$AT.new" && mv -f "$AT.new" "$AT"
 if [ -z "$dt_ms" ]; then
-	dt_ms=$(((now - prev_at) * 1000))
-	[ "$dt_ms" -gt 0 ] || dt_ms=1000
+	dt_ms=$((mono - prev_at))
+	[ "$dt_ms" -gt 0 ] && [ "$dt_ms" -le 2500 ] || { ready=0; dt_ms=1000; }
 fi
 # One bounded RAM history, shared by every browser. nulls are real gaps.
 awk -v state="$STATE_DIR/live.series" -v next_state="$STATE_DIR/live.series.new" \

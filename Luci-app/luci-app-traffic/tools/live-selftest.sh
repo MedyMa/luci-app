@@ -25,7 +25,8 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-live="$here/../root/usr/share/traffic/live.sh"
+export SELF_DIR="$here/../root/usr/share/traffic"
+live="$SELF_DIR/live.sh"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
@@ -79,8 +80,6 @@ EOF
 run_live() {
 	sample_second=$((sample_second + 1))
 	printf '%s 0\n' "$sample_second" > "$TRAFFIC_PROC_UPTIME"
-	date +%s > "$STATE_DIR/live.watch"
-	printf '%s\n' "$(( $(date +%s) - 1 ))" > "$STATE_DIR/live.at"
 	sh "$live" --force
 }
 
@@ -355,7 +354,7 @@ ck "empty WAN_IF: no interface state"       "absent" "$([ -e "$STATE_DIR/live.wa
 rm -f "$STATE_DIR/live.watch"
 err=$(sh "$live" 2>&1 >/dev/null)
 ck "no watch file: nothing on stderr" "" "$err"
-rm -f "$STATE_DIR/live.at"
+rm -f "$STATE_DIR/live.at.ms"
 err=$(sh "$live" --force 2>&1 >/dev/null)
 ck "no timestamp file: nothing on stderr" "" "$err"
 

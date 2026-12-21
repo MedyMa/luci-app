@@ -26,6 +26,9 @@ export STATE_DIR
 
 PEAK_D=0; PEAK_U=0; PEAK_N=0
 test_now=$(date +%s)
+export SELF_DIR="$here/../root/usr/share/traffic"
+export TRAFFIC_PROC_UPTIME="$T/uptime"
+printf '100.00 0\n' > "$TRAFFIC_PROC_UPTIME"
 
 # ---- 1. nothing to read -----------------------------------------------------
 peak_read
@@ -53,13 +56,14 @@ ck "a ready:1 sample is kept"                "118000000 1" "$PEAK_D $PEAK_N"
 # Re-reading a shared cache is not another measurement.
 peak_read
 ck "the same cached sample is counted only once" "1" "$PEAK_N"
-printf '{"at":%s,"monotonic_ms":100001,"bps_down":999,"bps_up":999,"ready":1}\n' "$((test_now-60))" > "$STATE_DIR/live.json"
+printf '{"at":%s,"monotonic_ms":95000,"bps_down":999,"bps_up":999,"ready":1}\n' "$((test_now-60))" > "$STATE_DIR/live.json"
 peak_read
 ck "an expired cache does not become a peak" "1" "$PEAK_N"
 printf '{"at":%s,"monotonic_ms":100002,"bps_down":999,"bps_up":999,"ready":1}\n' "$((test_now+60))" > "$STATE_DIR/live.json"
 peak_read
 ck "a future cache is not sampled" "1" "$PEAK_N"
 
+printf '101.00 0\n' > "$TRAFFIC_PROC_UPTIME"
 # ---- 4. the maximum, not the last reading ----------------------------------
 printf '{"at":%s,"monotonic_ms":101000,"bps_down":5000,"bps_up":9000000,"source":"conntrack","ready":1,"dt":1}\n' "$test_now" > "$STATE_DIR/live.json"
 peak_read
@@ -105,6 +109,7 @@ PEAK_D=0; PEAK_U=0; PEAK_N=0
 record_peak
 ck "an unwatched round adds no row"          "1"          "$(wc -l < "$STATE_DIR/peaks.tsv")"
 
+printf '102.00 0\n' > "$TRAFFIC_PROC_UPTIME"
 # ---- 9. counters that are not numbers must not poison the bucket ------------
 printf '{"at":%s,"monotonic_ms":102000,"bps_down":abc,"bps_up":,"source":"conntrack","ready":1,"dt":1}\n' "$test_now" > "$STATE_DIR/live.json"
 PEAK_D=0; PEAK_U=0; PEAK_N=0

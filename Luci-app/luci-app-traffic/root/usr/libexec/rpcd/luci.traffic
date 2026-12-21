@@ -368,16 +368,14 @@ get_hourly_chunk() {
 	[ "$done" != true ] || rm -f "$HOURLY_FILE"
 }
 
-# The page's realtime meter.  The collector rewrites live.json every second, but
-# only while someone is watching - and rpcd is what tells it that someone is:
-# the timestamp written here is read by live.sh, which exits after two stat()
-# calls when it is stale.  That is the whole reason a router with no page open
-# pays nothing for a one-second meter. The age accompanies this exact reading.
+# Wake both workers from one boot-qualified monotonic observation.
 get_live() {
-	local now sample at mono uptime age
-	now=$(date +%s 2>/dev/null || echo 0)
-	printf '%s\n' "$now" > "$STATE_DIR/live.watch.$$" 2>/dev/null &&
-		mv -f "$STATE_DIR/live.watch.$$" "$STATE_DIR/live.watch"
+	local sample at mono uptime age helper="${SELF_DIR:-/usr/share/traffic}/live-watch.sh"
+	if [ ! -r "$helper" ] || ! . "$helper" || ! live_touch; then
+		printf '{"ready":0,"bps_down":0,"bps_up":0,"source":""}\n'
+		return
+	fi
+	uptime=$live_ms
 	# live.sh writes one compact JSON line with the timestamp first. Read it
 	# once, so its age check and returned rates belong to the same snapshot.
 	# An unwatched sampler leaves its old file behind; waking it does not make
@@ -395,7 +393,6 @@ get_live() {
 		case "$at:$mono" in
 			:*|*:|*:*:*|*[!0-9:]*|0*|*:0[0-9]*) ;;
 			*)
-				uptime=$(awk 'NR==1 && $1 ~ /^[0-9]+[.][0-9]+$/ { printf "%.0f", $1 * 1000; exit }' /proc/uptime 2>/dev/null)
 				if [ -n "$uptime" ] && [ "${#mono}" -le 15 ] && [ "${#at}" -le 12 ] &&
 				   [ "$uptime" -ge "$mono" ] 2>/dev/null; then
 					age=$((uptime - mono))
@@ -413,7 +410,7 @@ get_live() {
 
 # The collector owns NPU mailbox reads. Every browser reads the same cache.
 get_npu_status() {
-    local status schema npu_type tunnels_type accounting_type
+    local status schema npu_type tunnels_type accounting_type tick kind helper
     if [ ! -r "$STATE_DIR/npu.json" ]; then
         printf '{"available":false,"coverage":"collector_pending"}\n'
         return
@@ -425,7 +422,20 @@ get_npu_status() {
         json_get_type tunnels_type tunnels
         json_get_type accounting_type accounting
         case "$schema:$npu_type:$tunnels_type:$accounting_type" in
-            2:object:object:object|3:object:object:object|4:object:object:object) printf '%s\n' "$status"; return ;;
+            2:object:object:object|3:object:object:object|4:object:object:object)
+                json_get_type kind sample_mono_ms
+                if [ -z "$kind" ]; then
+                    printf '%s\n' "$status"
+                    return
+                fi
+                json_get_var tick sample_mono_ms
+                helper="${SELF_DIR:-/usr/share/traffic}/live-watch.sh"
+                if [ "$kind" = int ] && [ -r "$helper" ] && . "$helper" && live_clock &&
+                   [ "$tick" -ge 0 ] && [ "$tick" -le "$live_ms" ]; then
+                    printf '%s,"age_ms":%s}\n' "${status%\}}" "$((live_ms - tick))"
+                    return
+                fi ;;
+
         esac
     fi
     printf '{"available":false,"coverage":"collector_invalid"}\n'
@@ -433,15 +443,33 @@ get_npu_status() {
 
 # Bound responses and age them on the router clock, including after a crash.
 get_window() {
-	local record expiry now
+	local record expiry now start end tick uptime duration field kind
 	record=$(head -c 56001 "$STATE_DIR/window.json" 2>/dev/null)
 	if [ -n "$record" ] && [ "${#record}" -le 56000 ] &&
 	   jshn -r "$record" >/dev/null 2>&1 && json_load "$record" 2>/dev/null; then
+		for field in start end expires sample_mono_ms interval_ms; do
+			json_get_type kind "$field"
+			[ "$kind" = int ] || {
+				printf '{"coverage":"unavailable","rows":[]}\n'
+				return
+			}
+		done
+		json_get_var duration interval_ms
+		json_get_var start start
 		json_get_var expiry expires
+		json_get_var end end
+		json_get_var tick sample_mono_ms
+		uptime=$(awk 'NR==1 && $1 ~ /^[0-9]+[.][0-9]+$/ { printf "%.0f", $1 * 1000; exit }' /proc/uptime 2>/dev/null)
 		now=$(date +%s)
-		case "$expiry" in
-			''|*[!0-9]*) ;;
-			*) if [ "$expiry" -gt "$now" ] 2>/dev/null; then
+		case "$start:$end:$expiry:$tick:$uptime:$duration" in
+			:*|*:|*::*|*[!0-9:]*) ;;
+			*) if [ "$start" -gt 0 ] && [ "$start" -lt "$end" ] &&
+			      [ "$duration" -gt 0 ] &&
+			      [ $(((end - start) * 1000 - duration)) -ge -2000 ] &&
+			      [ $(((end - start) * 1000 - duration)) -le 2000 ] &&
+			      [ "$end" -le "$now" ] && [ "$now" -lt "$expiry" ] &&
+			      [ "$tick" -gt 0 ] && [ "$uptime" -ge "$tick" ] &&
+			      [ $((uptime - tick)) -lt $(((expiry - end) * 1000)) ]; then
 				printf '%s\n' "$record"
 				return
 			fi ;;

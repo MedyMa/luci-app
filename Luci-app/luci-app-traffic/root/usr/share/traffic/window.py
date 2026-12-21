@@ -42,7 +42,9 @@ def publish(mode, interval):
     duration = status.get('interval_ms', 0)
     previous = read('window.state', {})
     expiry = max(60, 3 * interval)
-    if not status.get('available') or not 0 <= now - end <= expiry:
+    tick = status.get('sample_mono_ms')
+    if (status.get('available') is not True or type(tick) is not int or tick <= 0 or
+            type(end) is not int or type(duration) is not int or not 0 <= now - end < expiry):
         raise ValueError('missing current conntrack scan')
     with open('epoch') as stream:
         epoch = stream.readline().strip()
@@ -50,18 +52,14 @@ def publish(mode, interval):
         raise ValueError('missing identity epoch')
     # Check the scan before changing either snapshot. Owners may change
     # during a retry, so the identity epoch alone cannot identify a scan.
-    tick = status.get('sample_mono_ms', 0)
     last_tick = previous.get('tick', 0)
     last_end = previous.get('end', 0)
-    if tick and last_tick:
-        if tick <= last_tick:
-            return
-    elif end <= last_end:
+    if tick == last_tick and end == last_end:
         return
     current = owners()
     save('window.state', dict(end=end, tick=tick, epoch=epoch, owners=current, paths=1))
     if (last_end <= 0 or end <= last_end or duration <= 0 or duration > (2 * interval + 5) * 1000 or
-            (tick and last_tick and tick - last_tick != duration) or
+            (not last_tick or tick - last_tick != duration) or
             abs(end - last_end - duration / 1000) > 2):
         save('window.json', dict(coverage='unavailable', rows=[]))
         return
@@ -77,8 +75,17 @@ def publish(mode, interval):
     catalogue, names = unifi.load()
     groups = {}
     omitted = [0, 0]
+    expected = None
     with open('window.tsv') as stream:
         for i, line in enumerate(stream):
+            if expected is not None or not line.endswith('\n'):
+                raise ValueError('invalid window boundary')
+            if line.startswith('#totals\t'):
+                _, up, down = line.rstrip('\n').split('\t')
+                if not up.isdecimal() or not down.isdecimal():
+                    raise ValueError('invalid totals')
+                expected = dict(up=int(up), down=int(down))
+                continue
             if i > 2048 or len(line) > 1024:
                 raise ValueError('invalid attribution snapshot')
             ip, proto, kind, label, site, evidence, up, down = line.rstrip('\n').split('\t')
@@ -118,10 +125,13 @@ def publish(mode, interval):
         partial = True
         rows.append(dict(evidence='overflow', up=omitted[0], down=omitted[1]))
     totals = {k: sum(row[k] for row in rows) for k in ('up', 'down')}
+    # Compare against the input ledger before grouping, including overflow.
+    if totals != expected or max(totals.values()) >= 2**53:
+        raise ValueError('window byte mismatch')
     # Wall times are whole seconds. Subtracting a monotonic duration from
     # a rounded end creates overlaps or gaps between consecutive scans.
     obj = dict(schema=1, id=os.urandom(12).hex(), source='conntrack', mode=mode, dpi_catalogue=catalogue,
-               start=last_end, end=end, interval_ms=duration,
+               start=last_end, end=end, interval_ms=duration, sample_mono_ms=tick,
                expires=end + expiry, rows=rows,
                coverage='limited' if partial else 'observed', **totals)
     # Bound the UTF-8/JSON payload for rpcd without dropping any bytes.

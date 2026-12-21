@@ -683,19 +683,19 @@ poll_alerts() {
 }
 
 collect_npu() {
-    local watch now payload rc
-    now=$(date +%s)
-    [ -r "$STATE_DIR/live.watch" ] || return 0
-    read -r watch < "$STATE_DIR/live.watch"
-    case "$watch" in ''|*[!0-9]*) return 0 ;; esac
-    [ "$now" -ge "$watch" ] && [ "$((now-watch))" -le 60 ] || return 0
+    local now payload rc started
+    [ -r "$SELF_DIR/live-watch.sh" ] || return 0
+    . "$SELF_DIR/live-watch.sh"
+    live_watched || return 0
     [ -x /usr/bin/mtk-tops-status ] && command -v timeout >/dev/null 2>&1 || return 0
+    # Include provider latency in the published sample age.
+    started=$live_ms
+    now=$(date +%s) || return 0
     payload=$(timeout 12 /usr/bin/mtk-tops-status 2>/dev/null)
     rc=$?
-    now=$(date +%s)
-    if [ "$rc" -eq 0 ] && [ "${#payload}" -le 131072 ]; then
+    if [ "$rc" -eq 0 ] && [ "${#payload}" -le 131072 ] && live_clock && [ "$live_ms" -ge "$started" ]; then
         case "$payload" in
-            \{*) printf '{"sampled_at":%s,%s\n' "$now" "${payload#\{}" > "$STATE_DIR/npu.json.new" &&
+            \{*) printf '{"sampled_at":%s,"sample_mono_ms":%s,%s\n' "$now" "$started" "${payload#\{}" > "$STATE_DIR/npu.json.new" &&
                 mv -f "$STATE_DIR/npu.json.new" "$STATE_DIR/npu.json" ;;
         esac
     fi
@@ -1268,6 +1268,9 @@ classify() {
         fi
     fi
     if [ ! -s "$STATE_DIR/flow.delta" ]; then
+        if [ -n "$WINDOW_FILE" ]; then
+            printf '#totals\t0\t0\n' > "$WINDOW_FILE" || return 1
+        fi
         # No traffic this round is a fact worth recording: the series keeps a
         # point for it, so a quiet spell reads as zero rather than as a gap.
         printf '0\n0\n' > "$STATE_DIR/sample.new" && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
@@ -1491,6 +1494,7 @@ classify() {
             !(lan4!="" && index(dst,lan4)==1) && !(lan6!="" && index(dst,lan6)==1)) {
             wk=src "\t" proto "\t" kind "\t" a "\t" site "\t" evidence
             if (!(wk in wu) && ++groups>2048) wk="-\t-\toverflow\t-\t\toverflow"
+            window_up+=u; window_down+=d
             wu[wk]+=u; wd[wk]+=d
         }
         # client-side throughput of this round, for the two-tier series; the
@@ -1517,6 +1521,7 @@ classify() {
         printf "%.0f\t%.0f\t%.0f\t%.0f\n", m_c, m_g, k_b, k_o > st
         printf "%.0f\n%.0f\n", sd, su > smp
         for (wk in wu) printf "%s\t%.0f\t%.0f\n", wk,wu[wk],wd[wk] > detail
+        if (detail!="") printf "#totals\t%.0f\t%.0f\n", window_up,window_down > detail
         for (z in ac) {
             if (ac[z] <= 0) continue
             split(z, zp, "|")
@@ -1545,8 +1550,18 @@ classify() {
 # Parse the sample the tick loop just asked for.  This runs once a second, so it
 # is pure shell: a sed or an awk here would be another process charged to every
 # tick, which is the cost the meter was already fixed for once.
+# Use the same boot clock as live.sh and rpcd. During a partial package
+# replacement, fall back to one-second sleeps and skip unverifiable peaks.
+peak_clock() {
+    if ! command -v live_clock >/dev/null 2>&1; then
+        [ -r "$SELF_DIR/live-watch.sh" ] || return 1
+        . "$SELF_DIR/live-watch.sh"
+    fi
+    live_clock
+}
+
 peak_read() {
-    local lj d u at now token
+    local lj d u token
     # Tested before the read, not left to the redirect: a failed redirection is
     # reported by the shell itself, so the 2>/dev/null on the read does not
     # silence it, and this runs every second - a router that logged a missing
@@ -1557,14 +1572,14 @@ peak_read() {
         *'"ready":1'*) ;;
         *) return 0 ;;
     esac
-    at=${lj#*'"at":'}; at=${at%%[!0-9]*}
-    case "$at" in ''|*[!0-9]*|0[0-9]*) return 0 ;; esac
-    [ "${#at}" -le 12 ] || return 0
-    now=$(date +%s 2>/dev/null) || return 0
-    [ "$now" -ge "$at" ] && [ "$((now-at))" -le 5 ] || return 0
-    token=${lj#*'"monotonic_ms":'}; token=${token%%[!0-9]*}
-    case "$token" in ''|*[!0-9]*) token=$at ;; esac
-    [ "$token" != "${PEAK_LAST_SAMPLE:-}" ] || return 0
+    case "$lj" in
+        *'"monotonic_ms":'*) token=${lj#*'"monotonic_ms":'}; token=${token%%,*} ;;
+        *) return 0 ;;
+    esac
+    case "$token" in ''|*[!0-9]*|0[0-9]*) return 0 ;; esac
+    [ "${#token}" -le 15 ] && peak_clock &&
+        [ "$live_ms" -ge "$token" ] && [ $((live_ms - token)) -lt 5000 ] &&
+        [ "$token" -gt "${PEAK_LAST_SAMPLE:--1}" ] || return 0
     d=${lj#*'"bps_down":'}; d=${d%%[!0-9]*}
     u=${lj#*'"bps_up":'};   u=${u%%[!0-9]*}
     case "$d" in ''|*[!0-9]*) return 0 ;; esac
@@ -2279,8 +2294,8 @@ run() {
         # be CFG_INTERVAL seconds - silently took twice as long, so the history
         # and the rates were built on an interval nobody had configured.
         tick=0
-        round_at=$(date +%s 2>/dev/null)
-        case "$round_at" in ''|*[!0-9]*) round_at= ;; esac
+        round_at=
+        if peak_clock; then round_at=$live_ms; fi
         PEAK_D=0; PEAK_U=0; PEAK_N=0
         while [ "$tick" -lt "$CFG_INTERVAL" ]; do
             # realtime.sh is an independent procd instance; this loop reads
@@ -2294,13 +2309,11 @@ run() {
             peak_read
             tick=$((tick + 1))
             wait_s=1
-            if [ -n "$round_at" ]; then
-                now_at=$(date +%s 2>/dev/null)
-                case "$now_at" in ''|*[!0-9]*) now_at= ;; esac
-                if [ -n "$now_at" ]; then
-                    wait_s=$((round_at + tick - now_at))
-                    [ "$wait_s" -lt 0 ] && wait_s=0
-                fi
+            if [ -n "$round_at" ] && peak_clock && [ "$live_ms" -ge "$round_at" ]; then
+                # Integer sleep only. Never sleep longer than one tick.
+                [ $((live_ms - round_at)) -lt $((tick * 1000)) ] || wait_s=0
+            else
+                round_at=
             fi
             [ "$wait_s" -gt 0 ] && sleep "$wait_s"
         done

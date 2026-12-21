@@ -1282,6 +1282,8 @@ return view.extend({
 		// The 2s mirror poll owns this value; keep the node across 5s TOPS redraws.
 		this.topsReturnsEl = el('span', {}, [ '—' ]);
 		if (this.mirrorFields) this.mirrorFields.closeHint();
+		this.mirrorFields = null;
+		this.mirrorUntil = 0;
 		this.mirrorCard = hardwareCard(_('DPDK passive sample'));
 		/* One day by default: it is the window that answers "what has been
 		 * happening", where the hour view is mostly the last few minutes. */
@@ -1421,6 +1423,16 @@ return view.extend({
 		watch(this.pollLive, 1);
 		watch(this.pollMirror, 2);
 		watch(this.pollTops, 5);
+		// Timers may be suspended in a background tab.
+		var topsCard = this.topsCardEl;
+		document.addEventListener('visibilitychange', function visible() {
+			if (!topsCard.isConnected || self.topsCardEl !== topsCard)
+				return document.removeEventListener('visibilitychange', visible);
+			if (!document.hidden) {
+				self.pollTops();
+				self.pollMirror();
+			}
+		});
 		ensureIconIndexes();
 		var started = performance.now();
 		poll.add(L.bind(function() {
@@ -1449,22 +1461,30 @@ return view.extend({
 		// Only an explicit stop or sustained unavailability collapses it.
 		var stale = L.bind(function() {
 			if (this.mirrorCard !== card) return;
-			if (!this.mirrorFields) return hardwareNote(card, _('DPDK passive sample'), _('Status unavailable'));
+			this.mirrorUntil = 0;
+			clearTimeout(this.mirrorExpiry);
+			if (!this.mirrorFields || this.mirrorFields.card !== card) return hardwareNote(card, _('DPDK passive sample'), _('Status unavailable'));
 			setText(this.topsReturnsEl, '—');
 			this.mirrorFields.caption.textContent = _('Snapshot out of date') + ' · ' + lastSeen(this.mirrorAt);
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
 		}, this);
 		var stop = L.bind(function() {
 			if (this.mirrorCard !== card) return;
+			this.mirrorUntil = 0;
 			clearTimeout(this.mirrorExpiry);
 			clearTimeout(this.mirrorRemoval);
 			setText(this.topsReturnsEl, '—');
 			if (this.mirrorFields) this.mirrorFields.closeHint();
 			card.style.display = 'none';
 		}, this);
+		// Background timers may have been suspended. Expire before awaiting RPC.
+		if (this.mirrorUntil && started >= this.mirrorUntil) stale();
 		return timed(callDpdkSnapshot, 1800).then(L.bind(function(r) {
 			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
 			if (r && r.ok === true && r.monitoring === false) return stop();
+			// current_sample() rejected the record (e.g. link changed or sample
+			// expired). This successful reply invalidates the previous numbers.
+			if (r && r.ok === true && r.monitoring === true && !r.stats) return stale();
 			var s = r && r.stats;
 			var age = r && r.age_ms + performance.now() - started;
 			if (!s || r.ok !== true || !['lan', 'wan', 'dpdkmirror0'].includes(r.source) ||
@@ -1472,11 +1492,13 @@ return view.extend({
 			    !Number.isInteger(r.age_ms) || r.age_ms < 0 ||
 			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {
 				    return Number.isSafeInteger(s[k]) && s[k] >= 0;
-			    }) || s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
+			    }) || !s.duration_ms || !!s.frames !== !!s.bytes || (!s.frames && s.socket_drops > 0) ||
+			    s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
 			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) throw new Error('Invalid sample');
 
 			if (age >= 8000) return stale();
 			this.mirrorAt = Date.now() - age;
+			this.mirrorUntil = started + 8000 - r.age_ms;
 			var caption = r.name + ' · ' + s.duration_ms + ' ms' +
 				(s.limited ? ' · ' + _('Sample limit reached') : '');
 			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
@@ -1587,36 +1609,62 @@ return view.extend({
 			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
 			// The expiry timer still clears every metric eight seconds after sampling.
 			if (card.style.display === 'none') return;
-			if (!this.mirrorAt || Date.now() - this.mirrorAt >= 8000) return stale();
+			if (!this.mirrorUntil || performance.now() >= this.mirrorUntil) return stale();
 			this.mirrorFields.caption.textContent = lastSeen(this.mirrorAt);
 		}, this));
 	},
 
 	/* Optional provider, metadata only. Never contributes to totals/rates. */
+	expireTops: function() {
+		if (!this.lastTops || performance.now() < this.topsUntil) return;
+		this.renderTops(this.lastTops, true);
+		this.lastTops = null;
+		clearTimeout(this.topsExpiry);
+	},
+
 	pollTops: function() {
 		if (document.hidden) return Promise.resolve();
+		this.expireTops();
+		var started = performance.now(), card = this.topsCardEl;
+		var seq = this.topsSeq = (this.topsSeq || 0) + 1;
 		return timed(callNpuStatus).then(L.bind(function(r) {
-			if (r && r.available === false && r.coverage === 'provider_missing') {
-				this.lastTops = null;
-				this.topsCardEl.style.display = 'none';
+			if (seq !== this.topsSeq || card !== this.topsCardEl) return;
+			if (r && r.available === false) {
+				clearTimeout(this.topsExpiry);
+				this.lastTops = this.topsHeader = null;
+				if (r.coverage === 'provider_missing') card.style.display = 'none';
+				else hardwareNote(card, _('NPU / TOPS'), _('Status unavailable'));
 				return;
 			}
 			var model = topsStatusModel(r);
 			if (!model || !counter(r.sampled_at) || !r.sampled_at) throw new Error('Invalid TOPS sample');
+			if (r.age_ms !== undefined && !counter(r.age_ms)) throw new Error('Invalid TOPS age');
+			var now = performance.now();
+			var age = r.age_ms === undefined ? Date.now() - r.sampled_at * 1000 :
+				r.age_ms + now - started;
+			// A repeated read of the same cache cannot renew its lifetime.
+			var key = r.sample_mono_ms === undefined ? 'wall:' + r.sampled_at : 'boot:' + r.sample_mono_ms;
+			var until = now + 30000 - Math.max(0, age);
+			if (age < -2000) until = now;
+			if (this.topsKey === key) until = Math.min(until, this.topsUntil);
+			else this.topsAt = Date.now() - age;
+			this.topsKey = key;
+			this.topsUntil = until;
 			this.lastTops = model;
-			this.topsAt = r.sampled_at * 1000;
-			var age = Date.now() - this.topsAt;
-			this.renderTops(model, age < -2000 || age > 30000);
+			clearTimeout(this.topsExpiry);
+			if (now >= until) return this.expireTops();
+			this.renderTops(model, false);
+			this.topsExpiry = setTimeout(L.bind(this.expireTops, this), Math.ceil(until - now));
 		}, this)).catch(L.bind(function() {
-			if (this.lastTops) this.renderTops(this.lastTops, true);
-			else {
-				this.topsHeader = null;
-				hardwareNote(this.topsCardEl, _('NPU / TOPS'), _('Status unavailable'));
-			}
+			if (seq !== this.topsSeq || card !== this.topsCardEl) return;
+			this.expireTops();
+			if (this.lastTops) this.renderTops(this.lastTops, false, true);
+			else if (!this.topsHeader && card.style.display !== 'none')
+				hardwareNote(card, _('NPU / TOPS'), _('Status unavailable'));
 		}, this));
 	},
 
-	renderTops: function(m, stale) {
+	renderTops: function(m, stale, failed) {
 		var metric = function(label, value, note) {
 			return el('div', { 'class': 'tf-tops-metric' }, [
 				el('span', { 'class': 'tf-tops-label' }, [ label ]),
@@ -1641,8 +1689,8 @@ return view.extend({
 			]);
 		}
 		var badge = this.topsHeader.badge;
-		badge.setAttribute('class', 'tf-tops-badge ' + (stale ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : ''));
-		dom.content(badge, [ stale ? _('Snapshot out of date') + ' · ' + lastSeen(this.topsAt) : firmware ]);
+		badge.setAttribute('class', 'tf-tops-badge ' + (stale || failed ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : ''));
+		dom.content(badge, [ stale ? _('Snapshot out of date') + ' · ' + lastSeen(this.topsAt) : failed ? lastSeen(this.topsAt) : firmware ]);
 		var versions = [], role = '';
 		m.firmwareInfo.split(/\r?\n/).forEach(function(line) {
 			if (/^npu-(mgmt|offload) FW information:$/.test(line)) role = line.indexOf('mgmt') >= 0 ? 'MGMT' : 'Offload';
@@ -1650,12 +1698,12 @@ return view.extend({
 			if (role && v && v[1].length <= 32) { versions.push(role + ' ' + v[1]); role = ''; }
 		});
 		var content = [ el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
-			metric(_('Firmware'), firmware, versions.length ? versions.join(' · ') : m.platform),
+			metric(_('Firmware'), stale ? '—' : firmware, stale ? '' : versions.length ? versions.join(' · ') : m.platform),
 			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : npuPercent(Math.round(m.utilization * 1000)),
 				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + npuPercent(Math.round(c.percent * 1000)); }).join(' · ') :
 				stale || m.utilization == null ? _('Utilization unavailable') : _('Average busy time of five NPU cores')),
-			metric(_('Synchronized tunnels'), m.complete ? String(m.synced) : '—',
-				_('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types),
+			metric(_('Synchronized tunnels'), !stale && m.complete ? String(m.synced) : '—',
+				stale ? '' : _('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types),
 			metric(_('TOPS tunnel returns to CPU'), this.topsReturnsEl, _('During the latest DPDK sample'))
 		]) ];
 		if (!stale && m.ready && m.complete && m.entries.length && m.diagnosis.flowAvailable) {
@@ -1664,11 +1712,11 @@ return view.extend({
 					topsDirectionState(m.diagnosis, m.entries, path), _('Observed status for this direction'));
 			})));
 		}
-		if (stale) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
+		if (failed) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
 			[ _('Unable to refresh; showing the last snapshot.') ]));
 		if (!m.complete) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
 			[ _('Tunnel state is incomplete or unavailable.') ]));
-		if (m.entries.length) {
+		if (!stale && m.entries.length) {
 			var labels = [ _('Protocol'), _('Local endpoint'), _('Remote endpoint'), _('Direction'), _('NPU to CPU'), _('State') ];
 			var protocols = { gretap: 'GRETAP', vxlan: 'VXLAN', l2tpv2: 'L2TPv2', pptp: 'PPTP' };
 			var rows = m.entries.map(function(t) {

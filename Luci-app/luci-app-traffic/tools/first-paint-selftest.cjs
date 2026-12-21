@@ -49,7 +49,7 @@ async function test(browser,width) {
    getSummary:summary(),getHourlyChunk:part([bucket()]),
    getSeries:range=>({range,interval:60,points:[[tm()-60,0,0],[tm(),0,0]]}),
    getLive:{at:tm(),source:'iface',device:'wan',ready:1,dt:1,monotonic_ms:9000+Math.floor(performance.now()),age_ms:0,bps_down:0,bps_up:0,pps_down:0,pps_up:0},
-   getNpuStatus:{schema:3,sampled_at:tm(),npu:{status_node_present:true,firmware_ready:true,mcu_alive:true,registered_tunnel_types:3,coverage:'complete'},
+   getNpuStatus:{schema:3,sampled_at:tm()-3600,age_ms:100,npu:{status_node_present:true,firmware_ready:true,mcu_alive:true,registered_tunnel_types:3,coverage:'complete'},
      tunnels:{coverage:'complete',capacity:32,count:0,entries:[]},accounting:{}},
    snapshot:{ok:true,monitoring:true,name:'br-lan',source:'lan',age_ms:0,
      stats:{duration_ms:2000,frames:0,bytes:0,ipv4:0,ipv6:0,arp:0,tagged:0,limited:false}}
@@ -69,8 +69,40 @@ async function test(browser,width) {
  assert.deepEqual(first.readings.slice(0,3),['2.00 KiB','44 B','1']);
  assert.equal(first.readings[4],'0.00 Mbps');
  assert.deepEqual(first.ready,[true,true]);
+ assert.equal(await page.evaluate(()=>cards()[0].textContent.includes('Snapshot out of date')),false);
  const desktop=width>832;
  assert.deepEqual(first.open,[desktop,desktop]);
+ const samples=await page.evaluate(async()=>{
+  const now=Date.now, snapshot=reply.snapshot;
+  const values=()=>[0,6,7].map(i=>v.mirrorFields.values[i].textContent);
+  const readings=[values()];
+  try {
+   reply.snapshot='error';
+   for(const jump of [-3600000,3600000]) {
+    Date.now=()=>now()+jump;
+    await v.pollMirror();readings.push(values());
+   }
+  } finally {Date.now=now;reply.snapshot=snapshot;}
+  reply.snapshot.stats.npu_frames=0;
+  await v.pollMirror();readings.push(values());
+  return readings;
+ });
+ assert.deepEqual(samples,[...Array(3).fill(['0','—','—']),['0','0','0']]);
+ const gap=await page.evaluate(async()=>{
+  const snapshot=reply.snapshot;
+  const values=()=>[v.mirrorFields.values[0].textContent,v.topsReturnsEl.textContent];
+  snapshot.stats.tops_returns={frames:0,bytes:0};
+  await v.pollMirror();
+  const result=[values()];
+  reply.snapshot={ok:true,monitoring:true};
+  await v.pollMirror();result.push(values());
+  reply.snapshot='error';
+  await v.pollMirror();result.push(values());
+  reply.snapshot=snapshot;
+  await v.pollMirror();result.push(values());
+  return result;
+ });
+ assert.deepEqual(gap,[['0','0 · 0 B'],['—','—'],['—','—'],['0','0 · 0 B']]);
  await page.evaluate(()=>cards().forEach(c=>c.open=!c.open));
  await page.clock.runFor(4600);
  assert.match(await page.evaluate(()=>v.windowNote.textContent),/Status unavailable/);
@@ -138,6 +170,7 @@ async function test(browser,width) {
   await v.refresh();
  });
  assert.equal(await page.evaluate(()=>v.totalEl.textContent),'—');
+ assert.match(await page.evaluate(()=>v.topsCardEl.textContent),/Status unavailable/);
  assert.match(await page.evaluate(()=>v.windowNote.textContent),/unavailable/);
  await page.clock.runFor(5000);
  await page.evaluate(async()=>{
@@ -155,6 +188,33 @@ async function test(browser,width) {
   reply.getHourlyChunk=part([{...bucket(),clients:[{ip:'192.0.2.1',bytes:0}]}]);await v.refresh();
  });
  assert.deepEqual(await page.evaluate(()=>readings().slice(0,3)),['2.00 KiB','0 B','1']);
+ // Simulate suspended browser timers and a visible tab with a failed RPC.
+ await page.evaluate(async()=>{
+  const r=reply.getNpuStatus;
+  r.sample_mono_ms=1000;r.age_ms=29500;
+  r.npu.utilization={available:true,coverage:'complete',unit:'mean_core_busy_percent',core_count:5,percent_milli:0};
+  await v.pollTops();
+  reply.getNpuStatus='error';
+  await v.pollTops();
+  reply.snapshot.age_ms=7500;
+  await v.pollMirror();
+  reply.snapshot='wait';
+  clearTimeout(v.mirrorExpiry);
+  Object.defineProperty(document,'hidden',{value:true,configurable:true});
+  document.dispatchEvent(new Event('visibilitychange'));
+  clearTimeout(v.topsExpiry);
+ });
+ assert.match(await page.evaluate(()=>v.topsCardEl.textContent),/NPU utilization0%.*Unable to refresh/);
+ await page.clock.runFor(500);
+ assert.deepEqual(await page.evaluate(()=>{
+  delete document.hidden;
+  document.dispatchEvent(new Event('visibilitychange'));
+  return [v.topsCardEl.querySelectorAll('.tf-tops-value')[1].textContent,v.mirrorFields.values[0].textContent];
+ }),['—','—']);
+ await page.evaluate(async()=>{
+  reply=good();reply.getNpuStatus.sample_mono_ms=31000;await v.pollTops();
+ });
+ assert.equal(await page.evaluate(()=>v.topsHeader.badge.textContent),'Ready');
  await page.evaluate(async js=>{
   pollers=[];
   window.result=[];
@@ -171,10 +231,10 @@ async function test(browser,width) {
  },dpdk);
  assert.deepEqual(await page.evaluate(()=>result),[['0','0'],['2','1'],...Array(5).fill(['—','—']),['1','5']]);
  assert.deepEqual(errors,[]);
- console.log('PASS',width,'parallel first paint, deadlines, fresh zeros, range isolation, coverage, toggles, Inline SA');
+ console.log('PASS',width,'parallel first paint, deadlines, fresh zeros, range isolation, coverage, toggles, clock jumps, classifier zeros, NPU and DPDK visibility expiry, explicit sample gap, Inline SA');
  await page.close();
 }
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.CHROMIUM||'/usr/bin/chromium',args:['--no-sandbox','--disable-background-networking']});
- try{for(const width of [390,1280])await test(browser,width);}finally{await browser.close();}
+ try{for(const width of [390,832,833,1280])await test(browser,width);}finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -377,5 +377,30 @@ chk "11a 当前小时大流量保留全部字节" \
     "$(one "$out" '{"hour":"h4"')"
 
 echo
+# Optional real libubox and BusyBox test. Supply JSHN_SH and put jshn on PATH.
+if [ -n "${JSHN_SH:-}" ]; then
+    sed -e "s|^\. /usr/share/libubox/jshn.sh|. $JSHN_SH|" \
+        -e "s|/proc/uptime|$T/uptime|g" -e 's/now=$(date +%s)/now=$WALL/g' "$RPCD" > "$T/real.sh"
+    missing='{"coverage":"unavailable","rows":[]}'
+    sample='{"schema":1,"start":990,"end":1000,"expires":1060,"sample_mono_ms":4500000000,"interval_ms":10000,"rows":[],"coverage":"observed"}'
+    window_check() {
+        local out
+        printf '%s\n' "$4" > "$T/state/window.json"
+        printf '%s 0.00\n' "$3" > "$T/uptime"
+        out=$(echo '{}' | WALL="$2" STATE_DIR="$T/state" busybox ash "$T/real.sh" call getWindow)
+        chk "$1" "$5" "$out"
+    }
+    window_check '12 fresh 64-bit tick' 1000 4500000.00 "$sample" "$sample"
+    window_check '12a both clocks before expiry' 1059 4500059.99 "$sample" "$sample"
+    window_check '12b wall expiry' 1060 4500001.00 "$sample" "$missing"
+    window_check '12c monotonic expiry' 1001 4500060.00 "$sample" "$missing"
+    window_check '12d future wall time' 999 4500000.00 "$sample" "$missing"
+    window_check '12e future tick' 1000 4499999.99 "$sample" "$missing"
+    window_check '12f missing uptime' 1000 - "$sample" "$missing"
+    window_check '12i inconsistent scan length' 1000 4500000.00 "${sample/990/980}" "$missing"
+    window_check '12g invalid start' 1000 4500000.00 "${sample/990/1001}" "$missing"
+    window_check '12h invalid tick type' 1000 4500000.00 "${sample/4500000000/\"4500000000\"}" "$missing"
+fi
+
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"
