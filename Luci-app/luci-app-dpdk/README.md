@@ -493,3 +493,13 @@ r53 在前台每秒请求一次当前接口的计数。LAN 和 WAN 通过只读�
 * 执行 `python3 tools/s07/check_delivery.py plan.json source.jsonl primary.jsonl secondary.jsonl`。角色按顺序为 source、primary、secondary。control 只传前两个仪器文件。dual 要求全部有序无缺口。blocked 仅允许副端有缺口并单列数量。每端都要求仪器未丢包。另行保留关闭副本时的副端静默证据，验证前后两轮基线、负载、时延、暂停帧、拥塞、复位、释放和原厂隧道连续性。
 
 输出摘要仅标识本次输入。即使全部序号和载荷匹配，也无法证明不同仪器身份、硬件分叉或原包无等待。须另查厂商实施依据、实际出口和硬件计数。有线 DSA 对照仅限同交换机的端口。无线 TDMA 单播独立分叉尚未验证。
+
+### 四阶段离线核对
+
+`python3 tools/s07/check_series.py DIR` 只读已封存的独立接收端记录。与 NPU 专用固件的 32 包回显格式分开使用。提前固定 DIR/plan.json，包含上述 count 和 size、challenges、instruments 和 limits。challenges 为 control、dual、blocked、recovery 四个不同的非零 32 字符十六进制串。instruments 的 source、primary、secondary 也各有一个固定、不同的同格式标识。
+
+每阶段一个同名子目录。control 使用 source.jsonl 与 primary.jsonl，其余三组另有 secondary.jsonl。每个文件沿用上节格式。recovery 文件头的 phase 用 dual，但挑战使用 recovery 的独立值。blocked 只允许副端缺包且须确实有缺口。记录仪自身丢包、时钟回退或原端缺包均不能通过。
+
+limits 中的 offered_span_ppm 和 primary_span_ppm 分别约束源、原端在各阶段相对 control 的首尾时长偏差绝对值，单位为百万分之一。primary_max_gap_ns 和 primary_p99_gap_ns 单位为纳秒，约束各阶段原端相邻包的最大间隔和第 99 百分位数。阈值由独立基线预定，禁止事后放宽。不要直接比较不同记录仪的时钟。
+
+control 未记录副端，不能判定副端静默。须另行保留控制组副端零副本证据、会话登记、物理接线、独立硬件路径与暂停证据。全套历史文件一起重放仍可自洽。此工具不认证来源、时间新鲜性、硬件分叉、DMA 独立性、时延或原包不受影响。
