@@ -345,6 +345,20 @@ ck_delta "empty WAN_IF: conntrack upload"   "500"    up
 ck "empty WAN_IF: source is conntrack"      "conntrack" "$(src)"
 ck "empty WAN_IF: no interface state"       "absent" "$([ -e "$STATE_DIR/live.wan" ] && echo present || echo absent)"
 
+
+# A failed neighbour dump invalidates optional aggregate sources only.
+for kind in nft conntrack; do
+    write_env "$kind"
+    echo VETO6=all >> "$STATE_DIR/live.env"
+    run_live
+    ck "$kind failed neighbour snapshot" "unavailable" "$(src)"
+    run_live
+    ck "$kind repeated failure is not measured zero" "0" "$(ready)"
+    write_env "$kind"
+    run_live
+    ck "$kind fresh snapshot requires baseline" "0" "$(ready)"
+done
+
 # ---- 12. a missing state file must not log ---------------------------------
 # The reads were left to fail on their own, and the shell reports a failed
 # redirection itself, so the 2>/dev/null beside them never silenced it.  These

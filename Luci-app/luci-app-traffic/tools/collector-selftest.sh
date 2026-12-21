@@ -240,7 +240,7 @@ collect() {
     return 0
 }
 
-run_collector 30
+run_collector 30 TRAFFIC_SELF=192.168.1.6
 
 echo
 echo "--- totals ---"
@@ -399,7 +399,12 @@ ipv4 2 tcp 6 119 ESTABLISHED src=192.168.2.1 dst=2.2.2.2 sport=2002 dport=443 pa
 ipv6 2 tcp 6 119 ESTABLISHED src=fdc8:64ed:f962:0000:0000:0000:0000:0001 dst=2400:3200:0000:0000:0000:0000:0000:0001 sport=2003 dport=443 packets=1 bytes=300 tos=0 src=2400:3200:0000:0000:0000:0000:0000:0001 dst=fdc8:64ed:f962:0000:0000:0000:0000:0001 sport=443 dport=2003 packets=1 bytes=3000 tos=0 [ASSURED] mark=0 use=1
 ipv6 2 tcp 6 119 ESTABLISHED src=fdc8:64ed:f962:0000:0000:0000:0000:0050 dst=2400:3200:0000:0000:0000:0000:0000:0002 sport=2004 dport=443 packets=1 bytes=400 tos=0 src=2400:3200:0000:0000:0000:0000:0000:0002 dst=fdc8:64ed:f962:0000:0000:0000:0000:0050 sport=443 dport=2004 packets=1 bytes=4000 tos=0 [ASSURED] mark=0 use=1
 EOF
-run_collector_at 30 "$T/state2" "$T/data2" "$T/ct2" /nonexistent \
+# The isolated PATH has no ip. This positive case needs a successful
+# empty neighbour dump. lan6-selftest covers failed and partial dumps.
+mkdir -p "$T/empty-neigh"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "-6 neigh show" ]' > "$T/empty-neigh/ip"
+chmod +x "$T/empty-neigh/ip"
+run_collector_at 30 "$T/state2" "$T/data2" "$T/ct2" /nonexistent "PATH=$T/empty-neigh:$PATH" \
     TRAFFIC_SELF="192.168.2.1 fdc8:64ed:f962:0000:0000:0000:0000:0001" \
     TRAFFIC_LAN6=fdc8:64ed:f962:
 c2() { awk -F'\t' -v ip="$1" '$1==ip {print $2}' "$T/state2/clients.tsv"; }
@@ -1113,6 +1118,7 @@ chk "30 CX0 批量校验、过期、旧驱动和错误回执" "0" "$?"
 for target in acct.ct-overlap acct.abs clients.tsv; do
     (
         . "$T/collector-functions.sh"
+        LAN6_AWK=$(cat "$SELF/../root/usr/share/traffic/lan6.awk") || exit 1
         STATE_DIR="$T/gap-$target"
         CFG_DATADIR="$STATE_DIR/history"
         UCI=/bin/true

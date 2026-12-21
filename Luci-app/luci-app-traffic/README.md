@@ -48,14 +48,10 @@ available sources. Counters remain available when observations fail.
 3. **Attribution** prefers connection evidence over an unambiguous answer
    from the same client. A kernel lifetime ID keeps that association on the
    original connection. Hints are never borrowed from a different client.
-   A flow whose source is the router itself is the proxy tunnel and
-   is reported separately, so the traffic it carries is not counted twice. "The
-   router itself" means two things: a source outside the LAN prefixes (the far
-   end of a tunnel), and a source that *is* one of the box's own LAN addresses
-   (`self`, auto-detected on the LAN interface, v4 and v6). The second case
-   matters on a box that runs its own proxy: those connections are sourced from
-   the LAN address, and counting them as a client put `192.168.2.1` at the top
-   of the client list with 39 MB against it.
+   When neither endpoint identifies a client, only an original source
+   matching a router address qualifies for the router counter. This includes
+   ordinary local sockets and may include proxy tunnels. A prefix miss alone
+   leaves the delta unassigned. The original CT baseline still advances.
    For inbound DNAT, the translated LAN endpoint comes from the reply tuple.
    The counter baseline retains the original source and destination.
 4. **Names** — every flow gets a name, in this order:
@@ -215,7 +211,7 @@ injects the complete version into the collector and the status strip.
 | `identification` | `auto` | `auto`, `adguard` or `independent` |
 | `querylog` | auto | AdGuard Home's `querylog.json` |
 | `dnsmasq_log` | auto | dnsmasq's query log, automatic mode only |
-| `lan4` / `lan6` | auto | client prefixes; anything else is "the router itself" |
+| `lan4` / `lan6` | auto | IPv4 text prefix and IPv6 CIDRs (space-separated). Legacy manual IPv6 hextet prefixes remain supported. |
 | `self` | auto | the box's own LAN addresses (space-separated); their flows are tunnel traffic, not a client |
 | `accounting` | `auto` | per-host nftables counters for the client totals; `0` falls back to conntrack alone |
 | `appmap` | `/etc/traffic/apps.tsv` | the application catalogue |
@@ -733,3 +729,25 @@ unique physical bridge path and null for conflicting or missing evidence.
 A wired path may lead to another AP. Recent MLD affiliations from be14-ucg
 are scoped to the same bridge and a currently associated link. Neither link
 counters nor AP uplink bytes are added to the conntrack window.
+
+### IPv6 accounting (r53)
+
+The collector reads all valid global GUA and ULA addresses on the LAN device each scan. It uses their actual prefix lengths, including non-nibble masks. Tentative, DAD-failed, expired and link-local addresses do not create a prefix. A deprecated address with positive valid lifetime still belongs to the network. A failed address query discards partial output. No heuristic ULA or delegated parent prefix is substituted. A LAN CIDR override replaces autodetection. A same-prefix neighbor on a different interface cannot create an nft rule. The CIDR identifies an address range, not a particular station or physical path.
+
+CT, attribution, the gateway window and optional CLI fallback share lan6.awk. The WAN service stays interface-based. Old nft rules continue advancing absolute baselines while out of scope, without crediting those bytes to clients. Changes are observed at scan boundaries. A CT scan containing IPv6 without usable prefixes marks lan6_missing and limits window coverage. Existing archive files are not reclassified. Run tools/lan6-selftest.py offline.
+
+For each successful scan, `conntrack.json.attribution` partitions observed
+CT bytes into client, router and unknown bytes. Unknown directions follow
+the original/reply tuples. They never increase the router or client totals.
+Conflicting IPv6 neighbour interfaces or link addresses veto a LAN match.
+Missing neighbours alone do not disprove a routed prefix. A valid window
+copies the partition and reports limited coverage for unknown bytes. Its
+gateway rows are a subset of CT client bytes. WAN and nft counters remain
+separate. No backfill is attempted when a prefix returns.
+
+Only a successful IPv6 neighbour dump can clear a conflict. If the dump
+fails, even after emitting rows, the collector discards it and marks IPv6
+deltas unknown for that scan. CT and nft baselines still advance. The
+optional CLI aggregate is unavailable until it has a fresh baseline.
+A successful empty dump permits prefix-based routing again. The WAN
+interface meter remains independent.

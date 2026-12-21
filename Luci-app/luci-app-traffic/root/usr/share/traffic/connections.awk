@@ -9,7 +9,6 @@ function diff(a,b,    i,j,v,borrow,out) {
     for(i=length(a);i>0;i--) { v=substr(a,i,1)-(j>0?substr(b,j--,1):0)-borrow; borrow=v<0; if(borrow)v+=10; out=v out }
     return out+0
 }
-function lan(a) { return (lan4!=""&&index(a,lan4)==1)||(lan6!=""&&index(a,lan6)==1) }
 function number(n) { return sprintf("%.0f",n) }
 function keyid(k, v) { v=k; if(v!~/[|]id:/)return ""; sub(/^.*[|]id:/,"",v); return v }
 function save(k) {
@@ -81,6 +80,15 @@ BEGIN {
     if(src!~/^[0-9a-fA-F:.]+$/||dst!~/^[0-9a-fA-F:.]+$/||length(src)>45||length(dst)>45||$3!~/^[a-z0-9_-]+$/) {
         if(seq)bad=1; else invalid++; next
     }
+    # Closed records may use compact notation. Keep the same keys as live CT.
+    if (index(src,":")) {
+        if (lan6=="") missing6=1
+        if (length(src)!=39) src=full6(src)
+        if (length(dst)!=39) dst=full6(dst)
+        if (rs!="" && length(rs)!=39) rs=full6(rs)
+        if (rd!="" && length(rd)!=39) rd=full6(rd)
+        if (src=="" || dst=="") { if(seq)bad=1; else invalid++; next }
+    }
     if((nt&&nt!=2)||(npt&&npt!=2)||malformed||(!nt&&nb!=2)) {
         if(seq)bad=1; else invalid++; next
     }
@@ -128,7 +136,21 @@ BEGIN {
             if(!migration)baseline_lost++
         } else new_seen++
     }
-    if(d1+d2>0) { changes[attribution]+=d1; replies[attribution]+=d2; activity[key]=at }
+    if(d1+d2>0) {
+        # Advance the original lifetime even when attribution is impossible.
+        # Unknown directions are original/reply, never inferred WAN up/down.
+        activity[key]=at
+        observed_bytes+=d1+d2
+        client=(lan(asrc) && !(asrc in self)) || (lan(adst) && !(adst in self))
+        if(conflict6(src) || conflict6(dst) || conflict6(rs) || conflict6(rd) ||
+           (!client && !(src in self))) {
+            unknown_orig+=d1; unknown_reply+=d2
+        } else {
+            if(client) client_bytes+=d1+d2
+            else router_bytes+=d1+d2
+            changes[attribution]+=d1; replies[attribution]+=d2
+        }
+    }
     # Preserve a terminal value for the rest of this scan if it appears twice.
     prev1[key]=b1; prev2[key]=b2; pp1[key]=p1; pp2[key]=p2; when[key]=mono; oldmode[key]=mode
     observed[key]=1
@@ -180,5 +202,6 @@ END {
     for(k in changes)if(changes[k]+replies[k]>0)
         printf "%s\t%.0f\t%.0f\n",k,changes[k],replies[k] > delta
     coverage=ring?(lost>0?"overflow":(gap_events>0?"gap":"complete")):"unavailable"
-    printf "{\"available\":true,\"sampled_at\":%.0f,\"sample_mono_ms\":%.0f,\"interval_ms\":%.0f,\"source\":\"conntrack\",\"counter_coverage\":\"%s\",\"closed_coverage\":\"%s\",\"closed_gap_events\":%.0f,\"closed_lost\":%.0f,\"closed_merged\":%.0f,\"invalid_rows\":%.0f,\"counter_resets\":%.0f,\"unknown_baselines\":%.0f,\"active_connections\":%.0f,\"transferring_connections\":%.0f,\"packet_lifetime_rows\":%.0f,\"new_connections_per_second\":%s}\n",at,mono,(sample_dt>0?sample_dt:0),(resettable?(lifetime?"mixed":"resettable"):(lifetime?"lifetime":"empty")),coverage,gap_events,lost,closed_seen,invalid,resets,baseline_lost,live_count,active_count,packet_lifetime,rate > status
+    printf "{\"attribution\":{\"observed_bytes\":%.0f,\"client_bytes\":%.0f,\"router_bytes\":%.0f,\"unknown_bytes\":%.0f,\"unknown_orig\":%.0f,\"unknown_reply\":%.0f,\"coverage\":\"%s\"},",observed_bytes,client_bytes,router_bytes,unknown_orig+unknown_reply,unknown_orig,unknown_reply,(unknown_orig+unknown_reply?"partial":"classified") > status
+    printf "\"available\":true,\"sampled_at\":%.0f,\"sample_mono_ms\":%.0f,\"interval_ms\":%.0f,\"source\":\"conntrack\",\"lan6_missing\":%s,\"counter_coverage\":\"%s\",\"closed_coverage\":\"%s\",\"closed_gap_events\":%.0f,\"closed_lost\":%.0f,\"closed_merged\":%.0f,\"invalid_rows\":%.0f,\"counter_resets\":%.0f,\"unknown_baselines\":%.0f,\"active_connections\":%.0f,\"transferring_connections\":%.0f,\"packet_lifetime_rows\":%.0f,\"new_connections_per_second\":%s}\n",at,mono,(sample_dt>0?sample_dt:0),(missing6?"true":"false"),(resettable?(lifetime?"mixed":"resettable"):(lifetime?"lifetime":"empty")),coverage,gap_events,lost,closed_seen,invalid,resets,baseline_lost,live_count,active_count,packet_lifetime,rate > status
 }

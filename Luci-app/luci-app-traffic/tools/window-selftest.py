@@ -9,9 +9,9 @@ from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'root/usr/share/traffic'))
 import window
 
-def scan(end, tick, data, now=None):
+def scan(end, tick, data, now=None, **extra):
     Path('conntrack.json').write_text(json.dumps(dict(sampled_at=end, sample_mono_ms=tick,
-        interval_ms=10000, available=True, closed_coverage='complete', counter_coverage='lifetime')))
+        interval_ms=10000, available=True, closed_coverage='complete', counter_coverage='lifetime', **extra)))
     Path('window.tsv').write_text(data)
     with patch.object(window.time,'time',return_value=end if now is None else now):
         window.publish('auto',10)
@@ -68,3 +68,23 @@ with tempfile.TemporaryDirectory() as d, patch.object(window.unifi,'load',return
     assert sum(r['down'] for r in changed['rows'] if r['mac'] is None)==32
     assert changed['up']==22 and changed['down']==38
     print('PASS client, protocol, direction, merged rows and reassigned IP')
+
+    ledger=dict(observed_bytes=925,client_bytes=5,router_bytes=460,unknown_bytes=460,
+                unknown_orig=120,unknown_reply=340,coverage='partial')
+    partial=scan(285,55000,good,attribution=ledger)
+    assert partial['coverage']=='limited' and partial['attribution']==ledger
+    assert partial['up']==2 and partial['down']==3
+    assert scan(285,55000,good,attribution=ledger)==partial
+    recovered=scan(295,65000,good,attribution=dict(ledger,observed_bytes=465,
+        unknown_bytes=0,unknown_orig=0,unknown_reply=0,coverage='classified'))
+    assert recovered['coverage']=='observed' and recovered['attribution']['unknown_bytes']==0
+    for edit in (dict(coverage='classified'),dict(observed_bytes=926),dict(unknown_orig=121),dict(unknown_reply=-1),
+                 dict(unknown_bytes=True),dict(client_bytes=4,observed_bytes=924)):
+        state=Path('window.state').read_bytes()
+        try:
+            scan(305,75000,good,attribution=dict(ledger,**edit))
+        except ValueError:
+            Path('window.state').write_bytes(state)
+            continue
+        raise AssertionError('accepted invalid CT attribution')
+    print('PASS unknown CT bytes, client subset, replay, recovery, legacy and invalid ledgers')

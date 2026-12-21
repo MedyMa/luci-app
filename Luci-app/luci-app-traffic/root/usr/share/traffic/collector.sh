@@ -31,7 +31,7 @@
 #           derived from protocol and port: SSL/TLS, QUIC, HTTP, DNS, STUN,
 #           RTSP, Email, Other.  This is why an unnamed encrypted flow shows
 #           up as "SSL/TLS" instead of disappearing into an "unknown" heap.
-#      A flow whose source is the router itself is the proxy tunnel and is
+#      A local source (possibly a proxy tunnel) without a LAN peer is
 #      accounted separately, so it never doubles the client traffic it carries.
 #
 # State lives in /tmp/traffic (RAM).  Once an hour the session totals are
@@ -73,7 +73,9 @@ CFG_DATADIR=/etc/traffic
 CFG_QUERYLOG=
 CFG_LAN4=
 CFG_LAN6=
-# the router's own LAN addresses, space separated; a source matching one of
+CFG_VETO6=
+NEIGH6_SNAPSHOT=
+# the router's own addresses, space separated; a source matching one of
 # these is the router, not a client
 CFG_SELF=
 # per-host byte counters in nftables, on top of the conntrack accounting: they
@@ -205,18 +207,72 @@ detect_lan() {
     printf '192.168.1.\n'
 }
 
-detect_lan6() {
-    local ip br
-    br=$(uci -q get network.lan.device 2>/dev/null)
-    [ -n "$br" ] || br=br-lan
-    ip=$(ip -6 addr show dev "$br" scope global 2>/dev/null | awk '/inet6 /{print $2; exit}')
-    [ -n "$ip" ] || ip=$(ip -6 addr show dev "$br" 2>/dev/null | awk '/inet6 /{print $2; exit}')
-    if [ -n "$ip" ]; then
-        # first 3 hextets are enough to recognise the prefix
-        expand6 "${ip%/*}" | cut -c1-15
-        return
+# One snapshot per scan. A failed command may have emitted partial output.
+refresh_lan6() {
+    local br snapshot parsed local_addrs
+    br=$(detect_lan_dev)
+    snapshot=$(ip -6 addr show dev "$br" 2>/dev/null) || snapshot=
+    parsed=$(printf '%s\n' "$snapshot" | awk -v lan6="$LAN6_OVERRIDE" "$LAN6_AWK"'
+        function flush6() {
+            if (valid) own=own addr " "
+            if (usable && valid && lan6=="") add6(spec)
+            valid=0
+            usable=0
+        }
+        $1=="inet6" {
+            flush6()
+            spec=$2
+            split(spec,parts,"/")
+            addr=full6(parts[1])
+            if (!length(addr)) next
+            valid=!/tentative|dadfailed/
+            usable=(addr ~ /^([23]|f[cd])/ && spec ~ /\/[0-9]+$/ && /scope global/)
+        }
+        /valid_lft[ \t]+0(sec)?([ \t]|$)/ { valid=0 }
+        END { flush6(); print v6list "|" own }
+    ')
+    CFG_LAN6=${parsed%%|*}
+    CFG_SELF=$SELF_OVERRIDE
+    if [ -z "$CFG_SELF" ]; then
+        # Include local WAN sources. Never infer ownership from a prefix miss.
+        local_addrs=$(ip -4 addr show dev "$br" 2>/dev/null) || local_addrs=
+        SELF4=$(printf '%s\n' "$local_addrs" | awk '/inet /{ sub(/\/.*/, "", $2); printf "%s ", $2 }')
+        local_addrs=$(ip addr show scope global 2>/dev/null) || local_addrs=
+        CFG_SELF=$(printf '%s\n' "$local_addrs" | awk -v br="$br" -v base="$SELF4${parsed#*|}" "$LAN6_AWK"'
+            function emit() { if (addr!="") printf "%s ",addr; addr="" }
+            BEGIN { printf "%s",base }
+            /^[0-9]+:/ { emit(); dev=$2; sub(/[:@].*/, "", dev) }
+            $1=="inet" || $1=="inet6" {
+                emit()
+                if (dev=="" || dev==br || /tentative|dadfailed/) next
+                split($2,f,"/"); addr=($1=="inet6" ? full6(f[1]) : f[1])
+            }
+            /valid_lft[ \t]+0(sec)?([ \t]|$)/ { addr="" }
+            END { emit() }')
     fi
-    printf 'fd00:\n'
+    # Conflicting live neighbours veto a prefix match. Absence alone
+    # cannot rule out a routed client. Bound the list passed to exec.
+    # Only a successful dump can clear a conflict. Discard even nonempty
+    # output on failure and suppress IPv6 attribution until a good scan.
+    if ! NEIGH6_SNAPSHOT=$(ip -6 neigh show 2>/dev/null); then
+        NEIGH6_SNAPSHOT=
+        CFG_VETO6=all
+        return 0
+    fi
+    CFG_VETO6=$(printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="$br" -v lan6="$CFG_LAN6" "$LAN6_AWK"'
+        $2=="dev" && $4=="lladdr" && !/FAILED|INCOMPLETE/ {
+            a=full6($1)
+            if (!lan(a)) next
+            if ($3!=dev || ((a in seen) && seen[a]!=$5)) bad[a]=1
+            seen[a]=$5
+        }
+        END {
+            for (a in bad) {
+                if (++count>256) { print "all"; exit }
+                list=list a " "
+            }
+            print list
+        }') || CFG_VETO6=all
 }
 
 # Store new DNS answers in the same form as conntrack. The classifier
@@ -238,23 +294,6 @@ DNSKEY_AWK='
         return s
     }
 '
-
-expand6() {
-    awk -v ip="$1" "$DNSKEY_AWK"'BEGIN { print dnskey(tolower(ip)) }'
-}
-
-# The addresses of the router itself on the LAN.  Traffic whose source is one of
-# these is the router talking, not a client: on a box that runs its own proxy it
-# is the outbound connections of that proxy, and counting them as a client put
-# "192.168.2.1" at the top of the client list with 40 MB against it.
-detect_self() {
-    local br a
-    br=$($UCI -q get network.lan.device 2>/dev/null)
-    [ -n "$br" ] || br=br-lan
-    ip -4 addr show dev "$br" 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2 }'
-    ip -6 addr show dev "$br" 2>/dev/null | awk '/inet6 /{ sub(/\/.*/, "", $2); print $2 }' \
-        | while read -r a; do expand6 "$a"; done
-}
 
 detect_querylog() {
     local wl
@@ -288,23 +327,11 @@ load_config() {
     v=$(uci_get datadir);      [ -n "$v" ] && CFG_DATADIR=$v
     v=$(uci_get lan4);         [ -n "$v" ] && CFG_LAN4=$v
     [ -n "$CFG_LAN4" ] || CFG_LAN4=$(detect_lan)
-    v=$(uci_get lan6);         [ -n "$v" ] && CFG_LAN6=$v
-    [ -n "$CFG_LAN6" ] || CFG_LAN6=$(detect_lan6)
-    # Kernel CT records use four digits per hextet. Keep custom partial
-    # prefixes intact and pad complete prefix groups only.
-    CFG_CT_LAN6=$(printf '%s\n' "$CFG_LAN6" | awk -F: '
-        /::$/ { sub(/:$/, "") }
-        /:$/ {
-            for (i=1; i<NF; i++) {
-                if ($i == "" || length($i)>4) { print; next }
-                out = out substr("0000" $i,length($i)+1) ":"
-            }
-            print tolower(out); next
-        }
-        { print }')
-    v=$(uci_get self);         [ -n "$v" ] && CFG_SELF=$v
+    LAN6_AWK=$(cat "$SELF_DIR/lan6.awk") || exit 1
+    LAN6_OVERRIDE=$(uci_get lan6)
+    SELF_OVERRIDE=$(uci_get self)
+    refresh_lan6
     v=$(uci_get accounting);   [ -n "$v" ] && CFG_ACCT=$v
-    [ -n "$CFG_SELF" ] || CFG_SELF=$(detect_self | tr '\n' ' ')
     v=$(uci_get appmap);       [ -n "$v" ] && CFG_APPMAP=$v
     [ -n "$CFG_APPMAP" ] || CFG_APPMAP=$CFG_DATADIR/apps.tsv
     # the category table sits next to the application table, so relocating one
@@ -650,9 +677,9 @@ poll_ct() {
     [ ! -r "$closed" ] || set -- "$@" "$closed"
     if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
         -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
-        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" \
+        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
         -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
-        -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@") &&
+        -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") &&
        mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
         CT_CONTIGUOUS=1
         WINDOW_OK=1
@@ -785,14 +812,11 @@ acct_hosts() {
                 if (lan == "" || index($1, lan) == 1) print $1
             }' "$CFG_ARPFILE"
     fi
-    if command -v ip >/dev/null 2>&1; then
-        ip -6 neigh show 2>/dev/null | awk -v lan="${CFG_CT_LAN6:-$CFG_LAN6}" "$DNSKEY_AWK"'
-            /^[0-9a-fA-F:]+[ \t]/ {
-                if ($0 ~ /(FAILED|INCOMPLETE)/) next
-                a = $1
-                sub(/%[^%]*$/, "", a)
-                full=dnskey(tolower(a))
-                if (lan == "" || index(full,lan)==1) print a
+    if [ -n "$NEIGH6_SNAPSHOT" ] && [ "$CFG_VETO6" != all ]; then
+        printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="$(detect_lan_dev)" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
+            $2=="dev" && $3==dev && / lladdr / && !/FAILED|INCOMPLETE/ {
+                a=full6($1)
+                if (lan(a) && !index(own," " a " ")) print $1
             }'
     fi
 }
@@ -893,7 +917,8 @@ publish_live_env() {
     if [ "$ACCT_ON" = "1" ]; then src=nft; else src=conntrack; fi
     {
         printf 'LAN4=%s\n' "$CFG_LAN4"
-        printf 'LAN6=%s\n' "${CFG_CT_LAN6:-$CFG_LAN6}"
+        printf 'LAN6=%s\n' "$CFG_LAN6"
+        printf 'VETO6=%s\n' "$CFG_VETO6"
         printf 'SELF=%s\n' "$CFG_SELF"
         printf 'SOURCE=%s\n' "$src"
         printf 'TABLE=%s\n' "$ACCT_TABLE"
@@ -1009,7 +1034,8 @@ read_client_counters() {
     printf '' > "$STATE_DIR/acct.total.new" || return 1
 
     awk -F'\t' -v abs="$STATE_DIR/acct.abs" -v cum="$STATE_DIR/acct.tsv" \
-        -v nextcum="$STATE_DIR/acct.total.new" -v dl="$STATE_DIR/acct_delta.tsv" '
+        -v nextcum="$STATE_DIR/acct.total.new" -v dl="$STATE_DIR/acct_delta.tsv" \
+        -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
         BEGIN {
             while ((getline l < abs) > 0) { split(l, f, "\t"); old[f[1] "|" f[2]] = f[3] + 0 }
             close(abs)
@@ -1020,11 +1046,16 @@ read_client_counters() {
             close(cum)
         }
         {
+            # Advance absolute baselines even for retired nft rules.
+            ip6=index($2,":") ? full6($2) : ""
+            if (index($2,":") && (!lan(ip6) || index(own," " ip6 " "))) next
             b = $3 + 0
             d = b - old[$1 "|" $2]
             if (d < 0) d = b
-            if ($1 == "pre") up[$2] += d; else down[$2] += d
-            seen[$2] = 1
+            # Use the CT spelling for the shared client and overlap ledgers.
+            client=ip6!="" ? ip6 : $2
+            if ($1 == "pre") up[client] += d; else down[client] += d
+            seen[client] = 1
         }
         END {
             for (ip in seen) {
@@ -1283,7 +1314,7 @@ classify() {
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
         -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
-        -v lan4="$CFG_LAN4" -v lan6="${CFG_CT_LAN6:-$CFG_LAN6}" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" '
+        -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" "$LAN6_AWK"'
     '"$DNSKEY_AWK"'
     # A shared address is not evidence for whichever site resolved last.
     # Retain aliases only when their displayed kind and label agree.
@@ -1418,17 +1449,14 @@ classify() {
         u = $2 + 0; d = $3 + 0; t = u + d
         if (t <= 0) next
         outbound=1
-        # Not a client when the source is the router itself: either it is one of
-        # the box own addresses, or it is outside the LAN prefix (a WAN-sourced
-        # flow is the far end of the tunnel).
-        if (!((lan4 != "" && index(src, lan4) == 1) ||
-              (lan6 != "" && index(src, lan6) == 1)) || (src in isself)) {
-            if (!(dst in isself) && ((lan4 != "" && index(dst, lan4) == 1) ||
-                                    (lan6 != "" && index(dst, lan6) == 1))) {
+        # Unknown ownership is already separated in the CT scan. A
+        # legacy delta without a verified local source must not bill router.
+        if (!lan(src) || (src in isself)) {
+            if (!(dst in isself) && lan(dst)) {
                 outbound=0; peer=src; src=dst; dst=peer; port=k[4]
                 v=u; u=d; d=v
             } else {
-                rb["proxy"] += t
+                if (src in isself) rb["local"] += t
                 next
             }
         }
@@ -1490,8 +1518,7 @@ classify() {
         ac[a "|" src] += t
         # The local window is another view of this delta, not a second ledger.
         # Exclude router services and intra-LAN traffic from the gateway view.
-        if (detail!="" && !(dst in isself) &&
-            !(lan4!="" && index(dst,lan4)==1) && !(lan6!="" && index(dst,lan6)==1)) {
+        if (detail!="" && !(dst in isself) && !lan(dst)) {
             wk=src "\t" proto "\t" kind "\t" a "\t" site "\t" evidence
             if (!(wk in wu) && ++groups>2048) wk="-\t-\toverflow\t-\t\toverflow"
             window_up+=u; window_down+=d
@@ -1517,7 +1544,7 @@ classify() {
         if (!acct) for (y in cb) {
             if (cb[y] > 0) printf "%s\t%.0f\t%.0f\t%.0f\n", y, cb[y], cdown[y], cup[y] > cli
         }
-        printf "%.0f\n", rb_total + rb["proxy"] > rt
+        printf "%.0f\n", rb_total + rb["local"] > rt
         printf "%.0f\t%.0f\t%.0f\t%.0f\n", m_c, m_g, k_b, k_o > st
         printf "%.0f\n%.0f\n", sd, su > smp
         for (wk in wu) printf "%s\t%.0f\t%.0f\n", wk,wu[wk],wd[wk] > detail
@@ -2235,6 +2262,7 @@ run() {
     local hour last_hour now
     last_hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
     while :; do
+        refresh_lan6
         poll_ct
         # the counters are read before classify(): they are what the client
         # totals come from, and reading them first keeps a rule rebuild from
