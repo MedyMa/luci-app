@@ -22,16 +22,59 @@ function remember_terminal(k,    f,n,z) {
     if(z in terminal && terminal[z]!=k)terminal[z]=""
     else terminal[z]=k
 }
-function save(k) {
-    printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k] > newst
+# Schema 2 originally folded zone-orig into zero. The terminal ring
+# exports nf_ct_zone_id(..., IP_CT_DIR_ORIGINAL) as plain zone=.
+# Index only unmarked historical zeros. Field 9 belongs to source tags.
+function index_zero(k,    lifetime) {
+    lifetime="id:" keyid(k)
+    if(lifetime in zeros)zeros[lifetime]=""
+    else zeros[lifetime]=k
+}
+function migrate_zero(    old,f,lifetime,exact) {
+    lifetime="id:" id
+    if(!(lifetime in zeros))return
+    old=zeros[lifetime]
+    if(old=="") { bad=1; return }
+    if(!(old in prev1) || old in observed || split(old,f,"[|]")!=8 ||
+       f[1]!=$1 || f[3]!=src || f[5]!=dst || f[7]!="z:0" || f[8]!=lifetime)return
+    if(seq && proto=="unknown" && sport=="" && dport=="") {
+        if(!(f[2] in lossy) || ("p" lossy[f[2]])!=("p" $4))return
+        proto=f[2]; sport=f[4]; dport=f[6]
+    } else if(!(proto in protocol) || ("p" protocol[proto])!=("p" $4) ||
+              f[2]!=proto || ("p" f[4])!=("p" sport) || ("p" f[6])!=("p" dport))return
+
+    exact=$1 "|" proto "|" src "|" sport "|" dst "|" dport suffix
+    # A downgrade can leave both keys. Keep the per-direction high
+    # watermarks, never sum them or infer a source across two baselines.
+    if(exact in prev1) {
+        if(oldmode[old]!=oldmode[exact]) { bad=1; return }
+        if(cmp(prev1[old],prev1[exact])>0)prev1[exact]=prev1[old]
+        if(cmp(prev2[old],prev2[exact])>0)prev2[exact]=prev2[old]
+        if(cmp(pp1[old],pp1[exact])>0)pp1[exact]=pp1[old]
+        if(cmp(pp2[old],pp2[exact])>0)pp2[exact]=pp2[old]
+        if(when[old]>when[exact])when[exact]=when[old]
+        if(activity[old]>activity[exact])activity[exact]=activity[old]
+    } else {
+        prev1[exact]=prev1[old]; prev2[exact]=prev2[old]
+        pp1[exact]=pp1[old]; pp2[exact]=pp2[old]
+        oldmode[exact]=oldmode[old]; when[exact]=when[old]; activity[exact]=activity[old]
+    }
+    delete prev1[old]; delete zeros[lifetime]
+}
+function save(k,    confirmed) {
+    confirmed=k~/[|]z:0[|]id:[1-9][0-9]*$/ && ((k in observed) || !(("id:" keyid(k)) in zeros))
+    printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k],(confirmed?"\t\tz0":"") > newst
     saved++
 }
 BEGIN {
     lossy["icmp"]=1; lossy["icmpv6"]=58; lossy["gre"]=47
     lossy["dccp"]=33; lossy["sctp"]=132; lossy["udplite"]=136
+    protocol["tcp"]=6; protocol["udp"]=17
+    for(i in lossy)protocol[i]=lossy[i]
     while((getline line<state)>0) {
         split(line,f,"\t")
         if(f[1]=="@schema") { version=f[2] }
+        else if(f[1]=="@sources")continue
         else if(f[1]=="@gaps") { old_gaps=f[2]+0 }
         else if(f[1]=="@floor") { floor_id=f[2] }
         else if(f[1]=="@closed") { cursor=f[2]+0; have_cursor=1 }
@@ -40,6 +83,7 @@ BEGIN {
         else if(f[1]!="") {
             prev1[f[1]]=f[2]; prev2[f[1]]=f[3]; pp1[f[1]]=f[4]; pp2[f[1]]=f[5]
             when[f[1]]=f[6]+0; activity[f[1]]=f[7]+0; oldmode[f[1]]=f[8]
+            if(f[10]=="" && f[1]~/[|]z:0[|]id:[1-9][0-9]*$/ && f[8]~/^total:/)index_zero(f[1])
             if(f[1]!~/[|](tcp|udp)[|]/)remember_terminal(f[1])
             have_sample=1; old_entries++
             if(old_entries>65536) { bad=1; break }
@@ -69,11 +113,11 @@ BEGIN {
 }
 {
     src=""; dst=""; sport=""; dport=""; rs=""; rd=""; rsp=""; rdp=""
-    dirzone=0
+    dirzone=nids=nzones=0
     nb=0; nt=0; np=0; npt=0; malformed=0; id=""; zone="0"; seq=0
     b1="0"; b2="0"; p1="0"; p2="0"; tb1=""; tb2=""; tp1=""; tp2=""
     for(i=1;i<=NF;i++) {
-        t=$i; split(t,a,"="); v=a[2]
+        t=$i; fields_t=split(t,a,"="); v=a[2]
         if(a[1]=="src") { if(src=="")src=v; else rs=v }
         else if(a[1]=="dst") { if(dst=="")dst=v; else rd=v }
         else if(a[1]=="sport") { if(sport=="")sport=v; else rsp=v }
@@ -82,10 +126,11 @@ BEGIN {
         else if(a[1]=="packets") { np++; if(!uint(v))malformed=1; if(np==1)p1=v; else p2=v }
         else if(a[1]=="bytes_total") { nt++; if(!uint(v))malformed=1; if(nt==1)tb1=v; else tb2=v }
         else if(a[1]=="packets_total") { npt++; if(!uint(v))malformed=1; if(npt==1)tp1=v; else tp2=v }
-        else if(a[1]=="traffic_id") { if(!uint(v))malformed=1; else id=v }
-        else if(a[1]=="zone" || a[1]=="zone-orig") { if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=a[1]=="zone-orig" } }
+        else if(a[1]=="traffic_id") { nids+=fields_t==2?1:2; if(!uint(v))malformed=1; else id=v }
+        else if(a[1]=="zone" || a[1]=="zone-orig") { nzones+=fields_t==2?1:2; if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=a[1]=="zone-orig" } }
         else if(a[1]=="closed_seq")seq=v+0
     }
+    if(nids>1 || nzones>1) { bad=1; next }
     if(seq) {
         if(!ring||seq>ring_seq||id=="") { bad=1; next }
         if(seq<=cursor)next
@@ -120,18 +165,9 @@ BEGIN {
             proto=prior_tuple[2]; sport=prior_tuple[4]; dport=prior_tuple[6]
         }
     }
+    if(!migration && (dirzone || seq) && zone!="0" && nzones==1 &&
+       nids==1 && id~/^[1-9][0-9]*$/ && nt==2)migrate_zero()
     key=$1 "|" proto "|" src "|" sport "|" dst "|" dport suffix
-    # Prior releases stored zone-orig as zero. Re-key that one exact
-    # kernel lifetime only. Never transfer a baseline by tuple alone.
-    if(dirzone && zone!="0" && id~/^[1-9][0-9]*$/ && nt==2 && !(key in prev1)) {
-        legacy=$1 "|" proto "|" src "|" sport "|" dst "|" dport "|z:0|id:" id
-        if(legacy in prev1 && !(legacy in observed)) {
-            prev1[key]=prev1[legacy]; prev2[key]=prev2[legacy]
-            pp1[key]=pp1[legacy]; pp2[key]=pp2[legacy]
-            oldmode[key]=oldmode[legacy]; when[key]=when[legacy]; activity[key]=activity[legacy]
-            delete prev1[legacy]
-        }
-    }
     if(!seq && proto in lossy)remember_terminal(key)
     if(!seq&&(key in live))next
     if(!(key in observed)&&++observed_count>65536) { bad=1; exit 2 }
