@@ -15,12 +15,27 @@ function keyid(k, v) { v=k; if(v!~/[|]id:/)return ""; sub(/^.*[|]id:/,"",v); ret
 # non-TCP/UDP names and ports. Join only a verified CT lifetime in the
 # original zone. A reused tuple, a different protocol or a different
 # endpoint must never inherit this baseline.
+function proto_num(v) { return v~/^(0|[1-9][0-9]?[0-9]?)$/ && v+0<=255 }
+# The live vendor ABI uses "unknown" for every other IP protocol.
+# Field 11 preserves the number for these rows without changing the
+# public tuple, source tags (9), or confirmed original-zone zero (10).
 function remember_terminal(k,    f,n,z) {
     n=split(k,f,"[|]")
-    if(n!=8 || !(f[2] in lossy) || f[8]!~/^id:[1-9][0-9]*$/)return
-    z=f[1] "|" lossy[f[2]] "|" f[3] "|" f[5] "|" f[7] "|" f[8]
+    if(n!=8 || f[8]!~/^id:[1-9][0-9]*$/ || f[2]=="tcp" || f[2]=="udp")return
+    z=f[1] "|" (f[2] in lossy?lossy[f[2]]:"*") "|" f[3] "|" f[5] "|" f[7] "|" f[8]
     if(z in terminal && terminal[z]!=k)terminal[z]=""
     else terminal[z]=k
+}
+# An older generic baseline has no number. Only the same unique kernel
+# traffic_id, family, original addresses and portless generic ABI can
+# recover it. Do not guess a protocol name from the terminal record.
+function generic_match(k,f,    tagged) {
+    tagged=(k in ipnum)
+    if(!proto_num($4) || f[4]!="" || f[6]!="" || sport!="" || dport!="" ||
+       (!tagged && f[2]!="unknown") || (tagged && ipnum[k]!="p:" $4) ||
+       (f[2]=="unknown" && $4 in named) ||
+       (proto!="unknown" && proto!=f[2] && f[2]!="unknown")) { bad=1; return 0 }
+    return 1
 }
 # Schema 2 originally folded zone-orig into zero. The terminal ring
 # exports nf_ct_zone_id(..., IP_CT_DIR_ORIGINAL) as plain zone=.
@@ -37,7 +52,10 @@ function migrate_zero(    old,f,lifetime,exact) {
     if(old=="") { bad=1; return }
     if(!(old in prev1) || old in observed || split(old,f,"[|]")!=8 ||
        f[1]!=$1 || f[3]!=src || f[5]!=dst || f[7]!="z:0" || f[8]!=lifetime)return
-    if(seq && proto=="unknown" && sport=="" && dport=="") {
+    if(!(f[2] in protocol)) {
+        if(!generic_match(old,f))return
+        proto=f[2]
+    } else if((seq || $4==50 || $4==51) && proto=="unknown" && sport=="" && dport=="") {
         if(!(f[2] in lossy) || ("p" lossy[f[2]])!=("p" $4))return
         proto=f[2]; sport=f[4]; dport=f[6]
     } else if(!(proto in protocol) || ("p" protocol[proto])!=("p" $4) ||
@@ -46,6 +64,7 @@ function migrate_zero(    old,f,lifetime,exact) {
     exact=$1 "|" proto "|" src "|" sport "|" dst "|" dport suffix
     # A downgrade can leave both keys. Keep the per-direction high
     # watermarks, never sum them or infer a source across two baselines.
+    if(exact in ipnum && ipnum[exact]!="p:" $4) { bad=1; return }
     if(exact in prev1) {
         if(oldmode[old]!=oldmode[exact]) { bad=1; return }
         if(cmp(prev1[old],prev1[exact])>0)prev1[exact]=prev1[old]
@@ -61,9 +80,11 @@ function migrate_zero(    old,f,lifetime,exact) {
     }
     delete prev1[old]; delete zeros[lifetime]
 }
-function save(k,    confirmed) {
+function save(k,    confirmed,extra) {
     confirmed=k~/[|]z:0[|]id:[1-9][0-9]*$/ && ((k in observed) || !(("id:" keyid(k)) in zeros))
-    printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k],(confirmed?"\t\tz0":"") > newst
+    extra=confirmed?"\t\tz0":""
+    if(k in ipnum)extra=(confirmed?extra:"\t\t") "\t" ipnum[k]
+    printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k],extra > newst
     saved++
 }
 BEGIN {
@@ -71,6 +92,10 @@ BEGIN {
     lossy["dccp"]=33; lossy["sctp"]=132; lossy["udplite"]=136
     protocol["tcp"]=6; protocol["udp"]=17
     for(i in lossy)protocol[i]=lossy[i]
+    for(i in protocol)named[protocol[i]]=i
+    # Some snapshots spell out ESP and AH. The vendor kernel prints
+    # "unknown" for both, so these are aliases, not mandatory names.
+    protocol["esp"]=lossy["esp"]=50; protocol["ah"]=lossy["ah"]=51
     while((getline line<state)>0) {
         split(line,f,"\t")
         if(f[1]=="@schema") { version=f[2] }
@@ -83,6 +108,10 @@ BEGIN {
         else if(f[1]!="") {
             prev1[f[1]]=f[2]; prev2[f[1]]=f[3]; pp1[f[1]]=f[4]; pp2[f[1]]=f[5]
             when[f[1]]=f[6]+0; activity[f[1]]=f[7]+0; oldmode[f[1]]=f[8]
+            if(f[11]!="") {
+                if(f[11]!~/^p:/ || !proto_num(substr(f[11],3)))bad=1
+                ipnum[f[1]]=f[11]
+            }
             if(f[10]=="" && f[1]~/[|]z:0[|]id:[1-9][0-9]*$/ && f[8]~/^total:/)index_zero(f[1])
             if(f[1]!~/[|](tcp|udp)[|]/)remember_terminal(f[1])
             have_sample=1; old_entries++
@@ -157,7 +186,14 @@ BEGIN {
     mode=(nt==2?"total":"reset") ":" (npt==2?"total":"reset")
     suffix="|z:" zone (id!=""?"|id:" id:"")
     proto=$3
-    if(seq && proto=="unknown" && sport=="" && dport=="") {
+    if(id!="" && nt==2 && (!proto_num($4) ||
+       (proto in protocol && ("p:" protocol[proto])!="p:" $4))) { bad=1; next }
+    if(seq && (id!~/^[1-9][0-9]*$/ || nids!=1 ||
+       (("id:" id) in zeros && (!nt || nzones!=1)) ||
+       (proto=="unknown" && ($4==6 || $4==17 || sport!="" || dport!="")))) {
+        bad=1; next
+    }
+    if(proto=="unknown" && sport=="" && dport=="" && (seq || $4==50 || $4==51)) {
         join_id=$1 "|" $4 "|" src "|" dst suffix
         if(join_id in terminal) {
             if(terminal[join_id]=="") { bad=1; next }
@@ -165,10 +201,23 @@ BEGIN {
             proto=prior_tuple[2]; sport=prior_tuple[4]; dport=prior_tuple[6]
         }
     }
+    if(nids==1 && nt==2 && (!(proto in protocol) || proto=="esp" || proto=="ah")) {
+        generic_id=$1 "|*|" src "|" dst suffix
+        if(generic_id in terminal) {
+            prior=terminal[generic_id]
+            if(prior=="" || split(prior,prior_tuple,"[|]")!=8 ||
+               !generic_match(prior,prior_tuple)) { bad=1; next }
+            proto=prior_tuple[2]
+        }
+    }
     if(!migration && (dirzone || seq) && zone!="0" && nzones==1 &&
        nids==1 && id~/^[1-9][0-9]*$/ && nt==2)migrate_zero()
     key=$1 "|" proto "|" src "|" sport "|" dst "|" dport suffix
-    if(!seq && proto in lossy)remember_terminal(key)
+    if(!seq && nids==1 && nt==2 && !(proto in protocol)) {
+        if(proto=="unknown" && $4 in named) { bad=1; next }
+        ipnum[key]="p:" $4
+    }
+    if(!seq && proto!="tcp" && proto!="udp")remember_terminal(key)
     if(!seq&&(key in live))next
     if(!(key in observed)&&++observed_count>65536) { bad=1; exit 2 }
     # DNAT clients live in the reply source tuple. Keep the original connection

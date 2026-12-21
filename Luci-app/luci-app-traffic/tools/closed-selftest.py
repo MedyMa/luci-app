@@ -46,6 +46,8 @@ def legacy(w, proto, num, ident, *, tags=''):
     first = row(proto, num, ident, 120, 340, 9).replace('zone-orig=9', tags)
     assert scan(w, 1, first)[0]['attribution']['observed_bytes'] == 460
     state = (w/'state').read_text().replace('\t\tz0\n', '\n').replace('\tz0\n', '\n')
+    state = '\n'.join('\t'.join(line.split('\t')[:9]).rstrip('\t') if '|id:' in line else line
+                      for line in state.splitlines()) + '\n'
     assert '|z:0|id:' in state
     (w/'state').write_text(state)
     return state
@@ -54,7 +56,8 @@ def legacy(w, proto, num, ident, *, tags=''):
 def migration_tests(w):
     ident = 2**60 + 1
     for proto, num in [('tcp',6), ('sctp',132), ('icmp',1), ('icmpv6',58),
-                       ('udp',17), ('dccp',33), ('udplite',136), ('gre',47)]:
+                       ('udp',17), ('dccp',33), ('udplite',136), ('gre',47), ('esp',50), ('ah',51),
+                       ('unknown',99), ('unknown',50), ('unknown',255), ('unknown',0)]:
         end = row(proto, num, ident, 130, 355, 9, 1)
         for live in ['', row(proto, num, ident, 124, 350, 9)]:
             legacy(w, proto, num, ident)
@@ -70,6 +73,42 @@ def migration_tests(w):
         legacy(w, proto, num, ident)
         assert scan(w, 2, tail=[row(proto,num,ident+1,130,355,9,1)])[0]['attribution']['observed_bytes'] == 485
         print('PASS legacy', proto, 'terminal only, intervening gap, live+end, replay, distinct u64 id')
+
+    # Numeric protocol is retained in private state, never guessed from a port.
+    for name,num in [('unknown',99), ('unknown',50), ('esp',50), ('ah',51), ('custom',253)]:
+        (w/'state').write_text('')
+        scan(w,1,row(name,num,ident,120,340,9))
+        prior = (w/'state').read_text()
+        if name in ('unknown','custom'):
+            assert f'\tp:{num}\n' in prior
+        _,d = scan(w,2,tail=[row(name,num,ident,130,355,9,1)])
+        assert d.endswith('\t10\t15\n') and f'|{name}|' in d
+    print('PASS generic numeric protocol survives a same-zone delayed terminal')
+
+    def missing(state, final):
+        (w/'state').write_text(state)
+        try:
+            scan(w,2,tail=[final])
+        except subprocess.CalledProcessError as err:
+            assert err.returncode==2 and (w/'state').read_text()==state
+            assert not (w/'delta').read_text() and not json.loads((w/'meta').read_text())['available']
+        else:
+            raise AssertionError('unproven protocol accepted')
+
+    old = legacy(w,'unknown',99,ident)
+    final = row('unknown',99,ident,130,355,9,1)
+    for token in ('-1','256','09','1e2','not-a-number','6'):
+        missing(old,final.replace('unknown 99 ',f'unknown {token} '))
+    missing(old,final.replace('zone=9 ',''))
+    missing(old,final.replace('bytes_total=', 'bytes='))
+    missing(old,final.replace(f'traffic_id={ident}', 'traffic_id=001'))
+    missing(old,final.replace('src=10.0.0.1','src=10.0.0.1 sport=5'))
+    missing(old,final.replace(f'traffic_id={ident}', 'traffic_id=0'))
+    missing(old.replace('|unknown|','|other|'),final)
+    missing(old.replace('total:total\n','total:total\t\t\tp:50\n'),final)
+    (w/'state').write_text(old)
+    assert scan(w,2,tail=[final])[0]['attribution']['observed_bytes']==25
+    print('PASS generic conflict, unknown legacy label, malformed number and missing lifetime leave cursor intact')
 
     # An actual observed zero, including reply-only zones, is not a legacy alias.
     for marker in ['zone=0', 'zone-reply=9', 'zone-orig=8']:
