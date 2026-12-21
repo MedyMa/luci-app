@@ -31,11 +31,17 @@ async function readWithin(request,ms) {
 
 async function readStatus(withHistory=false) {
 	const started=performance.now();
-	const s=await readWithin(api.status(withHistory),RATE_WINDOW);
+	let s;
+	try { s=await readWithin(api.status(withHistory),RATE_WINDOW); }
+	catch (_) { return null; }
+	if (performance.now()-started>=RATE_WINDOW) return null;
 	if (s?.ok) s.sampleStarted=started;
 	if (s?.ok && s.mode==='normal') {
 		s.npu_milli=null;
-		const u=await readWithin(getUsage(),3000);
+		const since=performance.now();
+		let u;
+		try { u=await readWithin(getUsage(),3000); } catch (_) { u=null; }
+		if (performance.now()-since>=3000) u=null;
 		if (u?.schema===1 && u.available===true && u.unit==='mean_core_busy_percent' &&
 		    u.coverage==='complete' && u.core_count===5 && Number.isInteger(u.percent_milli) &&
 		    u.percent_milli>=0 && u.percent_milli<=100000) s.npu_milli=u.percent_milli;
@@ -273,7 +279,10 @@ return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
 		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r35'});
-		const ready = new Promise(resolve => { link.onload = link.onerror = () => resolve(); });
+		const ready = new Promise(resolve => {
+			const timer = setTimeout(resolve, 3000);
+			link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
+		});
 		document.head.appendChild(link);
 		return Promise.all([readStatus(true), ready]).then(r=>r[0]);
 	},
@@ -286,7 +295,11 @@ return view.extend({
 		const port = E('select',{'aria-label':'逻辑端口'},Array.from({length:11},(_,i)=>
 			E('option',{value:String(i)},i ? 'LAN '+(i-1)+' · 位 '+i : 'WAN · 位 0')));
 		const refreshBtn = E('button',{type:'button',title:'刷新状态','aria-label':'刷新状态',class:'dp-square',
-			click:async()=>{refreshBtn.disabled=true;await refresh();refreshBtn.disabled=false;}},[icon('refresh')]);
+			click:async()=>{
+				if (busy || pending) return;
+				refreshBtn.disabled=true;
+				try { await refresh(true); } finally { refreshBtn.disabled=false; }
+			}},[icon('refresh')]);
 		const headline = div('dp-status'), updated = label(''), totals = [E('strong'),E('strong')];
 		const header = div('dp-hero',[
 			div('dp-brand',[icon('logo'),div('',[E('h2',{},'DPDK'),E('small',{},'BPI-R4 · MT7988')])]),
@@ -319,7 +332,10 @@ return view.extend({
 		const flowState=label('—'), eipState=label('—'), guardState=label('—');
 		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
-			return E('details',{'class':'dp-fold dp-'+name},[
+			const attrs={'class':'dp-fold dp-'+name};
+			// Apply the responsive default once. Polling must respect manual toggles.
+			if (window.matchMedia('(min-width: 52.01rem)').matches) attrs.open='';
+			return E('details',attrs,[
 				E('summary',{},[label(title),status]),...children
 			]);
 		}
@@ -877,7 +893,7 @@ return view.extend({
 			else if (!document.hidden) {
 				checkMonitor(state);
 				showRates();
-				if (!busy && poll.active()) refresh(true);
+				if (!busy && !pending && poll.active()) refresh(true);
 			}
 		});
 		if (!history.length && state.ports?.[source.value]?.up)
