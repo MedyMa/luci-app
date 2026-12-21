@@ -19,8 +19,15 @@ function loadStylesheet() {
 	if (!stylesheetReady) {
 		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r38' });
 		stylesheetReady = new Promise(resolve => {
-			link.onload = () => resolve();
+			const timer = setTimeout(() => {
+				link.onload = link.onerror = null;
+				link.remove();
+				stylesheetReady = null;
+				resolve();
+			}, 3000);
+			link.onload = () => { clearTimeout(timer); resolve(); };
 			link.onerror = () => {
+				clearTimeout(timer);
 				link.remove();
 				stylesheetReady = null;
 				resolve();
@@ -1528,7 +1535,9 @@ return view.extend({
 			// Keep a real zero-client snapshot distinct from this envelope.
 			const cfg = data?.settings;
 			const received = !data?.error && typeof cfg?.enabled === 'boolean';
-			const ok = received && !data.radio_error && Array.isArray(data.radios) && Array.isArray(data.clients);
+			const rows = list => Array.isArray(list) && list.every(row =>
+				row && typeof row === 'object' && !Array.isArray(row));
+			const ok = received && !data.radio_error && rows(data.radios) && rows(data.clients);
 			if (ok && tab !== 'device' && tab !== requested) return;
 			const configOK = received && (data.radio_error === true || (ok && Array.isArray(data.candidates))) &&
 				Array.isArray(data.networks) && data.networks.every(n => typeof n === 'string') &&
@@ -1563,9 +1572,19 @@ return view.extend({
 			loadStylesheet();
 			if (!latest) summary.loading();
 			const requested = tab, started = Date.now();
-			inFlight = getStatus(requested === 'radios', requested === 'clients').catch(() => ({})).then(data => {
-				accept(data, requested, started);
+			// Expire read-only status even when the transport never settles.
+			// The wall clock is used only for the visible snapshot label.
+			const mono = () => globalThis.performance?.now();
+			const begin = mono(), limit = 12000;
+			let timer, read;
+			try { read = getStatus(requested === 'radios', requested === 'clients'); }
+			catch (_) { read = {}; }
+			const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({}), limit); });
+			inFlight = Promise.race([read, timeout]).catch(() => ({})).then(data => {
+				const elapsed = mono() - begin;
+				accept(elapsed >= limit || elapsed < 0 ? {} : data, requested, started);
 			}).finally(() => {
+				clearTimeout(timer);
 				inFlight = null;
 				const follow = detailQueued && tab !== 'device' && tab !== requested;
 				detailQueued = false;
