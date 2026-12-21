@@ -3,6 +3,8 @@
 """Standard BPI-R4 only. Run only on an isolated test bridge. No flash or service change."""
 import argparse
 import fcntl
+import hashlib
+import stat
 import ipaddress
 import json
 import os
@@ -68,11 +70,13 @@ def healthy(rpc, session=None):
 
 
 def plan(row, src):
-    check(all(row[k] == 1 for k in ('backend','armed','split','restore','owned','bound')) and
+    check(all(type(row.get(k)) is int for k in ('backend','armed','split','restore','owned',
+          'bound','source','mask','sp','ppe','slot','error','fault','epoch')) and
+          all(row[k] == 1 for k in ('backend','armed','split','restore','owned','bound')) and
           row['source'] == int(ipaddress.IPv4Address(src)) and
           row['mask'] in (0x88000,0xc0000) and row['sp'] in (8,9,13) and
-          0 <= row['ppe'] <= 2 and 0 <= row['slot'] and not row['error'] and
-          not row['fault'] and row['epoch']>0, 'no stable dual destination FOE')
+          0 <= row['ppe'] <= 2 and 0 <= row['slot'] < 2**32 and not row['error'] and
+          not row['fault'] and 0 < row['epoch'] < 2**32, 'no stable dual destination FOE')
 
 
 def selector(src):
@@ -93,16 +97,45 @@ def stock_binding(state,src):
           'members','engine','index','binding','mdb','epoch')) and
           state['stock']==state['members']==1 and state['ingress'] in (8,9,13) and
           state['sender']==int(ipaddress.IPv4Address(src)) and state['target']==10 and
-          0 <= state['engine'] <= 2 and state['index']>=0 and state['binding']>0,
+          0 <= state['engine'] <= 2 and 0 <= state['index'] < 2**32 and
+          0 < state['binding'] < 2**64 and 0 <= state['mdb'] < 2**32 and
+          0 <= state['epoch'] < 2**32,
           'no single-listener WDMA to TDMA binding for this source')
 
 
-def router(src, passive=False):
+def unique(pairs):
+    check(len(dict(pairs)) == len(pairs), 'duplicate JSON key')
+    return dict(pairs)
+
+
+def nonce(value):
+    check(type(value) is str and len(value) == 32 and value != '0'*32 and
+          all(c in '0123456789abcdef' for c in value), 'invalid session ID')
+    return value
+
+
+def request_for(src, passive, listeners, salt):
+    # Bind each independent listener after it joined, before the arm.
+    roles = ['wired'] if passive else ['sfp', 'lan']
+    check(len(listeners) == len(roles), 'incorrect listener count')
+    labels, addresses = set(), {address(src)}
+    for role, item in zip(roles, listeners):
+        tag, local, label = item.split('@')
+        check(tag == role and address(local) not in addresses and nonce(label) not in labels,
+              'wrong role or shared listener')
+        addresses.add(local)
+        labels.add(label)
+    key = '|'.join(['s07-asm-v2', src, nonce(salt)] + listeners)
+    return nonce(hashlib.sha256(key.encode('ascii')).hexdigest()[:32])
+
+
+def router(src, passive, listeners):
     check(os.geteuid()==0, 'root required')
     rpc=runpy.run_path(RPC)['train_request'].__globals__
     if 'read_train_rings' not in rpc or 'asm_source' not in rpc['train_request'].__code__.co_varnames:
         raise ValueError('requires DPDK r55 and NPU r52')
-    os.environ['S07_REQUEST_ID'] = os.urandom(16).hex()
+    salt = os.urandom(16).hex()
+    os.environ['S07_REQUEST_ID'] = request_for(src, passive, listeners, salt)
     with open('/var/lock/wdma-tdma-mcast.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         session=healthy(rpc)
@@ -136,7 +169,7 @@ def router(src, passive=False):
             end=get_state()
             stock_binding(end,src)
             check(before==end,'stock binding changed during measurement')
-            emit(dict(result,mode='stock',before=before,after=end))
+            emit(dict(result,mode='stock',before=before,after=end,listener_salt=salt))
             return
         set_state(src)
         try:
@@ -177,7 +210,28 @@ def router(src, passive=False):
                 if not any(final[k] for k in ('armed','owned','split','restore')):
                     break
                 time.sleep(.05)
-        emit(dict(result, before=state, after=end, released=True))
+        emit(dict(result, before=state, after=end, released=True, listener_salt=salt))
+
+
+def arm_ids(ack):
+    return {k:nonce(ack.get(k)) for k in ('request_id','arm_id')}
+
+
+def live_arm(path):
+    # Independent management path, atomically delivered while listening.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(fd)
+        check(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 1024, 'invalid live arm file')
+        raw = stream.read(1025)
+    check(len(raw) == st.st_size, 'arm file changed')
+    ack = json.loads(raw, object_pairs_hook=unique)
+    check(type(ack) is dict and ack.get('state') == 'armed' and
+          type(ack.get('token')) is int and 0 < ack['token'] < 2**32, 'invalid live arm')
+    return dict(token=ack['token'], **arm_ids(ack))
 
 
 def send(src,path,passive=False):
@@ -203,7 +257,7 @@ def send(src,path,passive=False):
                 elif warm:
                     sock.send(b'WARM'+bytes(60))
             raw,buf=buf.split(b'\n',1)
-            return json.loads(raw)
+            return json.loads(raw,object_pairs_hook=unique)
         ready=dict(state='warmup',source=src)
         if passive:
             ready['mode']='stock'
@@ -211,11 +265,12 @@ def send(src,path,passive=False):
         ack=line(time.monotonic()+14,True)
         check(ack['state']=='armed' and type(ack['token']) is int and 0<ack['token']<2**32,
               'invalid arm')
+        ids=arm_ids(ack)
         print(json.dumps(ack),file=report,flush=True)
         for seq in range(32):
             data=train.packet(ack['token'],seq)
             check(sock.send(data)==len(data),'UDP send failed')
-            emit(dict(train.receipt(ack['token'],seq,data,'tx'),source=src))
+            emit(dict(train.receipt(ack['token'],seq,data,'tx'),source=src,**ids))
             time.sleep(.005)
         progress=line(time.monotonic()+15)
         check(progress.get('state')=='rx-progress', 'no independent RX progress')
@@ -229,19 +284,28 @@ def send(src,path,passive=False):
         print(json.dumps(row),file=report,flush=True)
 
 
-def receive(local,src,role):
+def receive(local,src,role,arm_path):
+    check(not os.path.lexists(arm_path), 'use a fresh arm file')
     import sequence as train
     import socket
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
         sock.bind((GROUP,DPORT))
         sock.setsockopt(socket.IPPROTO_IP,socket.IP_ADD_MEMBERSHIP,
                         socket.inet_aton(GROUP)+socket.inet_aton(local))
+        listener=nonce(os.urandom(16).hex())
+        print('@'.join((role,local,listener)), file=sys.stderr, flush=True)
         start=time.monotonic_ns()
         count=0
         last=start
-        end=time.monotonic()+50
-        while time.monotonic()<end:
-            sock.settimeout(max(.01,end-time.monotonic()))
+        arm=None
+        end=start+50_000_000_000
+        while time.monotonic_ns()<end:
+            if arm is None:
+                arm=live_arm(arm_path)
+                if arm:
+                    armed=time.monotonic_ns()
+                    check(start<=armed<end,'late control record')
+            sock.settimeout(max(.001,min(.2,(end-time.monotonic_ns())/1e9)))
             try:
                 data,peer=sock.recvfrom(2048)
             except socket.timeout:
@@ -252,12 +316,16 @@ def receive(local,src,role):
             check(item,'malformed datagram on controlled flow')
             last=time.monotonic_ns()
             count+=1
-            emit(dict(train.receipt(*item,data,'rx'),source=src,local=local,role=role))
+            check(count<=32, 'extra controlled datagram')
+            emit(dict(train.receipt(*item,data,'rx'), source=src, local=local, role=role,
+                      listener=listener, at_ms=(last-start)//1000000))
 
         # An ordered prefix is insufficient if the listener died before
         # a late duplicate could be observed.
         finish=time.monotonic_ns()
-        emit(dict(state='closed',source=src,local=local,role=role,count=count,
+        check(arm and live_arm(arm_path)==arm, 'missing or changed live arm')
+        emit(dict(state='closed',source=src,local=local,role=role,count=count,**arm,
+                  listener=listener,arm_ms=(armed-start)//1000000,
                   elapsed_ms=(finish-start)//1000000,quiet_ms=(finish-last)//1000000))
 
 
@@ -266,9 +334,14 @@ def compare(sent,sfp,lan,report):
     check(len(report)==3 and len(sent)==32,'missing sender or router record')
     src=address(sent[0]['source'])
     ack,progress,row=report
+    # The UDP token alone can be reused. Bind the observations from the
+    # sender's live control stream to the seal without changing wire bytes.
+    ids=arm_ids(sent[0])
+    check(all(arm_ids(r)==ids for r in sent) and arm_ids(ack)==ids,
+          'sender and router have different windows')
     check(type(row.get('asm_source')) is int and ack.get('state')=='armed' and progress.get('state')=='rx-progress' and
           row.get('state')=='seen' and row.get('asm_source')==selector(src) and
-          train.window_status(ack,progress,row,ack.get('request_id'))=='matched',
+          train.window_status(ack,progress,row,ids['request_id'])=='matched',
           'wrong source or RX generation')
     token=row['token']
     check(type(token) is int and 0<token<2**32 and
@@ -306,6 +379,7 @@ def compare(sent,sfp,lan,report):
               'flow changed or not released')
         targets=[('sfp',sfp),('lan',lan)]
     seen={src}
+    listeners=[]
     for role,rows in targets:
         check(all(r['source']==src for r in sent+rows),'sender changed')
         check(rows and all(r['role']==role and r['local']==rows[0]['local'] for r in rows),
@@ -318,17 +392,29 @@ def compare(sent,sfp,lan,report):
               close['count']==32 and type(close.get('elapsed_ms')) is int and
               close['elapsed_ms']>=50000 and type(close.get('quiet_ms')) is int and
               500<=close['quiet_ms']<=close['elapsed_ms'], 'missing full listener interval')
+        label=nonce(close.get('listener'))
+        check(arm_ids(close)==ids and type(close.get('token')) is int and close['token']==token and
+              type(close.get('arm_ms')) is int and 0<=close['arm_ms']<50000 and
+              all(r.get('listener')==label for r in rows), 'wrong receiver window')
+        listeners.append('@'.join((role,local,label)))
+        times=[r.get('at_ms') for r in rows[:-1]]
+        check(times and all(type(x) is int and 0<=x<50000 for x in times) and
+              times==sorted(times) and 0<=close['elapsed_ms']-times[-1]-close['quiet_ms']<=1,
+              'invalid listener timeline')
         check(ordered(rows[:-1],'rx'),role+' order, count or payload mismatch')
+    check(request_for(src,sfp is None,listeners,row.get('listener_salt'))==ids['request_id'],
+          'window does not bind these listeners')
     if sfp is None:
         return dict(scope='stock ASM reception',source=src,wired=32,tdma=32,
                     generation=row['generation'],rings=rings,wdma=row['before']['ingress'],
                     ppe=row['before']['engine'],split_verified=False,
-                    token=token,request_id=ack['request_id'],binding=row['before']['binding'],
+                    token=token,binding=row['before']['binding'],**ids,
                     receiver=local,ordered=True,hardware_fork_verified=False,
                     unicast_verified=False)
     return dict(scope='one ASM train',source=src,wdma=row['before']['sp'],
                 ppe=row['before']['ppe'],direct_gdm=3 if row['before']['mask']==0x88000 else 2,
-                sfp=32,lan=32,tdma=32,released=True,hardware_fork_verified=False,unicast_verified=False)
+                sfp=32,lan=32,tdma=32,ordered=True,released=True,token=token,generation=row['generation'],
+                hardware_fork_verified=False,unicast_verified=False,**ids)
 
 
 if __name__=='__main__':
@@ -337,6 +423,7 @@ if __name__=='__main__':
     p=sub.add_parser('router')
     p.add_argument('--stock',action='store_true',help='observe without arming the PPE split')
     p.add_argument('source',type=address)
+    p.add_argument('--listeners',nargs='+',required=True)
     p=sub.add_parser('send')
     p.add_argument('--stock',action='store_true')
     p.add_argument('source',type=address)
@@ -345,6 +432,7 @@ if __name__=='__main__':
     p.add_argument('role',choices=('sfp','lan','wired'))
     p.add_argument('local',type=address)
     p.add_argument('source',type=address)
+    p.add_argument('--arm-file',required=True)
     p=sub.add_parser('compare')
     p.add_argument('files',nargs=4,metavar='LOG')
     p=sub.add_parser('compare-stock')
@@ -352,15 +440,12 @@ if __name__=='__main__':
     args=a.parse_args()
     try:
         if args.cmd=='router':
-            router(args.source,args.stock)
+            router(args.source,args.stock,args.listeners)
         elif args.cmd=='send':
             send(args.source,args.report,args.stock)
         elif args.cmd=='receive':
-            receive(args.local,args.source,args.role)
+            receive(args.local,args.source,args.role,args.arm_file)
         else:
-            def unique(pairs):
-                check(len(dict(pairs))==len(pairs),'duplicate JSON key')
-                return dict(pairs)
             def read(path):
                 with open(path,encoding='utf8') as f:
                     return [json.loads(line,object_pairs_hook=unique) for line in f]

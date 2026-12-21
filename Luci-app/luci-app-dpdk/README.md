@@ -284,10 +284,14 @@ IPv4 UDP 47987 到 239.255.79.88 端口 47988，按来源及组播 MAC 匹配。
 LAN/WAN 旁路、1:1 RX、HNAT 记账和 TOPS 组播后端。无线发送端和有线接收端需要
 在同一无标签网桥，启用组播侦听，只有一个 DSA 或直连 SFP 接收端加入该组。
 保留独立管理通道。将 multicast.py 放到备机 /tmp，两端将 sequence.py 放在脚本旁。
-示例中有线端先启动接收，Wi-Fi 端再启动 SSH 管道。收齐日志后执行最后一条。
+示例中有线端先启动接收。加入组后接收端在标准错误输出本次的角色、地址与随机编号，
+经独立管理通道交给 Wi-Fi 发送端保存为 WIRED。每个接收端使用私有目录中尚不存在的
+arm.json。发端启动管道后，独立观察者须在监听结束前通过已认证的管理通道，将本轮
+stock.jsonl 首行 armed 记录原样交付到接收端，先写临时文件再同目录原子改名为 arm.json。
+只交付这行，保留至监听结束，缺失或过时则整轮无效。收齐日志后执行最后一条。
 
-    python3 multicast.py receive wired 192.168.4.5 192.168.4.3 > wired.jsonl
-    ssh -T test-router python3 -B /tmp/multicast.py router --stock 192.168.4.3 | python3 multicast.py send --stock 192.168.4.3 stock.jsonl > sent.jsonl
+    python3 multicast.py receive wired 192.168.4.5 192.168.4.3 --arm-file arm.json > wired.jsonl
+    ssh -T test-router python3 -B /tmp/multicast.py router --stock 192.168.4.3 --listeners "$WIRED" | python3 multicast.py send --stock 192.168.4.3 stock.jsonl > sent.jsonl
     python3 multicast.py compare-stock sent.jsonl wired.jsonl stock.jsonl
 
 该命令只读取 wdma_tdma_mcast，通过现有监测进程申请一次接收窗口。测试流量会触发
@@ -304,10 +308,13 @@ tools/s07/multicast.py 仅用于隔离的标准 BPI-R4 备机，不安装到固�
 SFP 和 LAN 端分别为 192.168.4.4、192.168.4.5。按实际地址替换。
 先在两个接收端各运行对应命令，再从 Wi-Fi 端通过已认证 SSH 启动路由端。
 将 multicast.py 放到备机 /tmp，端点保留同目录的 sequence.py。
+按上面的监听流程独立记录 SFP 和 LAN 两个新编号，依次传入。每个监听者均需在窗口内
+从独立管理面取得 router.jsonl 第一行并原子发布。禁止复用旧文件或向旧日志补写标识。
+仅在已获额外批准的可恢复隔离板且确认端口无其它使用者时使用双出口。
 
-    python3 multicast.py receive sfp 192.168.4.4 192.168.4.3 > sfp.jsonl
-    python3 multicast.py receive lan 192.168.4.5 192.168.4.3 > lan.jsonl
-    ssh -T test-router python3 -B /tmp/multicast.py router 192.168.4.3 | python3 multicast.py send 192.168.4.3 router.jsonl > sent.jsonl
+    python3 multicast.py receive sfp 192.168.4.4 192.168.4.3 --arm-file arm.json > sfp.jsonl
+    python3 multicast.py receive lan 192.168.4.5 192.168.4.3 --arm-file arm.json > lan.jsonl
+    ssh -T test-router python3 -B /tmp/multicast.py router 192.168.4.3 --listeners "$SFP" "$LAN" | python3 multicast.py send 192.168.4.3 router.jsonl > sent.jsonl
     python3 multicast.py compare sent.jsonl sfp.jsonl lan.jsonl router.jsonl
 
 路由端临时启用已有的 wdma_tdma_mcast 双出口，结束后撤销。异常断线时
@@ -476,3 +483,13 @@ r53 在前台每秒请求一次当前接口的计数。LAN 和 WAN 通过只读�
 普通完整诊断保持每 5 秒一次。页面隐藏后暂停轮询，返回时重新读取历史。
 按设备单调时间计算增量，旧请求不能覆盖较新的速率。接口更换或计数回退时重新建立基线。
 前台最多保留 310 个点，后台历史仍为 5 秒间隔。设备负载和网络会影响实际到达时间。
+
+## 独立单播实验的离线核对
+
+`tools/s07/check_delivery.py` 只读专用实验载荷记录。仅用于独立且可恢复的实验板，不装入运行包。组播脚本的 TD 序列沿用现有固件协议，不可用下面的格式替代。单播实验开始前独立确定计划，每个阶段使用全新挑战值。保留仪器导出的原文件，禁止预排序、补包或去重。
+
+* 计划 JSON 含 phase、challenge、count、size。phase 可为 control、dual、blocked。challenge 为非零的 32 位小写十六进制串，count 为 32 至 65536，size 为 32 至 1400 个字节。每个专用 UDP 载荷依次包含 ASCII 的 R4U1、16 字节挑战、网络序的 64 位序号和 16 位载荷长度，其余填零。序号从零开始。
+* 每台独立仪器输出 JSONL，每行以换行符结束，最长 4096 字节。首行含 role、phase、challenge、capture_id 和 start_ns。每个 capture_id 为不同的非零 32 位小写十六进制串。数据行含 mono_ns 与 payload_hex，后者是完整实验载荷的小写十六进制。末行含 end_ns、capture_drops、closed 和 count，依次表示结束时间、仪器丢包、已关闭和实收行数。时间均为本机单调纳秒，不允许跨机直接相减。
+* 执行 `python3 tools/s07/check_delivery.py plan.json source.jsonl primary.jsonl secondary.jsonl`。角色按顺序为 source、primary、secondary。control 只传前两个仪器文件。dual 要求全部有序无缺口。blocked 仅允许副端有缺口并单列数量。每端都要求仪器未丢包。另行保留关闭副本时的副端静默证据，验证前后两轮基线、负载、时延、暂停帧、拥塞、复位、释放和原厂隧道连续性。
+
+输出摘要仅标识本次输入。即使全部序号和载荷匹配，也无法证明不同仪器身份、硬件分叉或原包无等待。须另查厂商实施依据、实际出口和硬件计数。有线 DSA 对照仅限同交换机的端口。无线 TDMA 单播独立分叉尚未验证。

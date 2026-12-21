@@ -122,10 +122,100 @@ binding = dict(error=0, backend=1, armed=0, owned=0, fault=0, split=0, restore=0
                stock=1, members=1, ingress=8, target=10, sender=0xc0a81408, engine=0,
                index=1, binding=1, mdb=1, epoch=1)
 t.update(before=binding, after=binding)
-sent = [dict(x, source=src) for x in tx]
-seen = [dict(x, source=src, local='192.168.20.9', role='wired') for x in rx]
-seen.append(dict(state='closed',source=src,local='192.168.20.9',role='wired',count=32,elapsed_ms=50000,quiet_ms=500))
+salt='9'*32
+listener='5'*32
+tickets=['wired@192.168.20.9@'+listener]
+req=asm.request_for(src,True,tickets,salt)
+for r in (ack,progress,t,row):
+    r['request_id']=req
+t['listener_salt']=salt
+sent = [dict(x, source=src, request_id=req, arm_id=ack['arm_id']) for x in tx]
+seen = [dict(x, source=src, local='192.168.20.9', role='wired',listener=listener,at_ms=5*(i+1))
+        for i,x in enumerate(rx)]
+seen.append(dict(state='closed',source=src,local='192.168.20.9',role='wired',count=32,
+                 elapsed_ms=50000,quiet_ms=49840,listener=listener,arm_ms=400,
+                 token=token,request_id=req,arm_id=ack['arm_id']))
 result = asm.compare(sent, None, seen, [ack, progress, t])
+assert result['arm_id']==ack['arm_id'] and result['request_id']==ack['request_id']
+for k in ('arm_id','request_id'):
+    other={k:'a'*32}
+    for logs,window_rows in (
+        ([dict(x,**other) for x in sent], [ack,progress,t]),
+        (sent[:-1]+[dict(sent[-1],**other)], [ack,progress,t]),
+        (sent,[dict(r,**other) for r in (ack,progress,t)]),
+        ([dict(x,source=src) for x in tx],[ack,progress,t])):
+        try:
+            asm.compare(logs,None,seen,window_rows)
+        except ValueError:
+            continue
+        raise AssertionError('window mix or unbound sender accepted')
+for key,bad in (('binding',2**64),('mdb',-1),('index',2**32),('epoch',2**32)):
+    changed=dict(binding,**{key:bad})
+    try:
+        asm.compare(sent,None,seen,[ack,progress,dict(t,before=changed,after=changed)])
+    except ValueError:
+        continue
+    raise AssertionError('impossible stock field accepted')
+split=dict(backend=1,armed=1,split=1,restore=1,owned=1,bound=1,source=0xc0a81408,
+           mask=0x88000,sp=8,ppe=0,slot=2,error=0,fault=0,epoch=3)
+dual=dict(t,before=split,after=split,released=True)
+del dual['mode']
+dual_req=asm.request_for(src,False,['sfp@192.168.20.10@'+'6'*32,'lan@192.168.20.9@'+listener],salt)
+dual_logs=[dict(r,request_id=dual_req) for r in sent]
+dual_report=[dict(r,request_id=dual_req) for r in (ack,progress,dual)]
+sfp=[dict(r,local='192.168.20.10',role='sfp',listener='6'*32) for r in seen]
+lan=[dict(r,role='lan') for r in seen]
+sfp[-1]['request_id']=lan[-1]['request_id']=dual_req
+both=asm.compare(dual_logs,sfp,lan,dual_report)
+assert not both['hardware_fork_verified'] and not both['unicast_verified']
+for a,b in ((sfp,sfp),(sfp,lan[:-1]),(sfp,[dict(r,local=sfp[0]['local']) for r in lan]),
+            (sfp[:-2]+[sfp[-1]],lan),(sfp,lan[:4]+[lan[3]]+lan[4:])):
+    try:
+        asm.compare(dual_logs,a,b,dual_report)
+    except ValueError:
+        continue
+    raise AssertionError('incomplete, duplicate or shared endpoint accepted')
+for logs in (sfp,lan):
+    for idx in range(32):
+        for mode in ('loss','duplicate','order','digest','listener'):
+            bad=deepcopy(logs)
+            if mode=='loss':
+                del bad[idx]
+            elif mode=='duplicate':
+                bad.insert(idx, bad[idx])
+            elif mode=='order':
+                j=(idx+1)%32
+                bad[idx],bad[j]=bad[j],bad[idx]
+            elif mode=='listener':
+                bad[idx]['listener']='7'*32
+            else:
+                bad[idx]['sha256']='0'*64
+            try:
+                asm.compare(dual_logs,bad if logs is sfp else sfp,bad if logs is lan else lan,dual_report)
+            except ValueError:
+                continue
+            raise AssertionError(('bad sequence accepted',idx,mode))
+for bad in (dict(request_id='a'*32),dict(arm_id='a'*32),dict(token=token+1),
+            dict(arm_ms=50000),dict(arm_ms=True),dict(listener='0'*32)):
+    for i in (0,1):
+        inputs=deepcopy([sfp,lan])
+        inputs[i][-1].update(bad)
+        try:
+            asm.compare(dual_logs,*inputs,dual_report)
+        except ValueError:
+            continue
+        raise AssertionError(('stale receiver',bad))
+for other in ([dict(r,listener='7'*32) for r in seen],
+              [dict(r,local='192.168.20.19') for r in seen],
+              seen[:1]+[dict(seen[1],at_ms=0)]+seen[2:],
+              seen[:-1]+[dict(seen[-1],quiet_ms=510)]):
+    try:
+        asm.compare(sent,None,other,[ack,progress,t])
+    except ValueError:
+        continue
+    raise AssertionError('unbound trace')
+print('PASS 320 dual sequence negatives, 12 stale closes, listener and local clock binding')
+print('PASS sender arm/request correlation, 32/64-bit fields, distinct ASM endpoints, no fork claim')
 assert not result['unicast_verified'] and not result['split_verified']
 assert result['ordered'] and not result['hardware_fork_verified']
 for bad in (seen[:-1], seen[:-1]+[seen[0],seen[-1]], seen[1:], seen[::-1],
@@ -153,6 +243,7 @@ except ValueError:
     pass
 else:
     raise AssertionError('wrong multicast source accepted')
+t['window']['train_rings'][3] = t['asm_source']
 print('PASS S07 ring correlation, age, legacy, endpoints and independent ASM source')
 
 # Replay the actual CLI with no network or device dependency.
@@ -178,23 +269,42 @@ print('PASS offline unicast CLI replay including loss, duplicate, order, mixed w
 # Exercise receive() through the timeout, without binding a real socket.
 from unittest.mock import patch
 import socket
-clock=[0]
-packets=[(seq.packet(token,i),(src,asm.SPORT)) for i in range(32)]
-def read_datagram(size):
-    if packets:
-        clock[0]+=0.005
-        return packets.pop(0)
-    clock[0]=50
-    raise socket.timeout
-records=[]
-with patch('socket.socket') as make, patch.object(asm,'emit',records.append), \
-     patch.object(asm.time,'monotonic',lambda:clock[0]), \
-     patch.object(asm.time,'monotonic_ns',lambda:int(clock[0]*10**9)):
-    make.return_value.__enter__.return_value.recvfrom.side_effect=read_datagram
-    asm.receive('192.168.20.9',src,'wired')
+def listener_model(mode):
+    with tempfile.TemporaryDirectory() as work:
+        live=Path(work)/'arm'
+        clock=[0]
+        records=[]
+        if mode=='old':
+            live.write_text(json.dumps(ack))
+        packets=[(seq.packet(token,i),(src,asm.SPORT)) for i in range(32)]
+        def read_datagram(size):
+            if packets:
+                clock[0]+=5_000_000
+                if len(packets)==13 and mode not in ('missing','late'):
+                    live.write_text(json.dumps(ack) if mode!='malformed' else '{"state":0,"state":1}')
+                return packets.pop(0)
+            clock[0]=50_000_000_000
+            if mode in ('late','replaced'):
+                live.write_text(json.dumps(dict(ack,arm_id='a'*32)))
+            raise socket.timeout
+        with patch('socket.socket') as make, patch.object(asm,'emit',records.append), \
+                patch.object(asm.os,'urandom',return_value=bytes.fromhex(listener)), \
+                patch.object(asm.time,'monotonic_ns',lambda:clock[0]):
+            make.return_value.__enter__.return_value.recvfrom.side_effect=read_datagram
+            asm.receive('192.168.20.9',src,'wired',live)
+        return records
+
+records=listener_model('current')
 assert records[:-1]==seen[:-1] and records[-1]['count']==32
-assert records[-1]['elapsed_ms']==50000 and records[-1]['quiet_ms']>=49839
-print('PASS actual multicast listener with synthetic socket and monotonic clock')
+assert records[-1]['elapsed_ms']==50000 and records[-1]['quiet_ms']==49840
+assert asm.compare(sent,None,records,[ack,progress,t])['ordered']
+for mode in ('missing','late','replaced','old','malformed'):
+    try:
+        listener_model(mode)
+    except ValueError:
+        continue
+    raise AssertionError('bad live arm accepted '+mode)
+print('PASS actual listener and live arm file, missing, late, changed, stale, malformed, synthetic socket')
 
 stats=dict(ps_session='test',npu_milli=19000,rx_observer='sampled',
            tdma_rx=dict(generation=1,stride=1),reduced=False,limited=False)
@@ -222,3 +332,52 @@ for peak in (95000,100000,None,True,-1):
         continue
     raise AssertionError('unsafe core peak accepted')
 print('PASS stock ASM requests all cores and rejects high or unknown peaks')
+
+
+# Actual sender and compare CLI, with a fake socket and a local control stream.
+with tempfile.TemporaryDirectory() as work:
+    report=Path(work)/'router'
+    txlog=[]
+    feed=[dict(state='warmup',source=src,mode='stock'),ack,progress,t]
+    with patch('socket.socket') as make, patch.object(asm,'emit',txlog.append), \
+         patch('select.select',return_value=([0],[],[])), patch.object(asm.time,'sleep'), \
+         patch.object(asm.os,'read',side_effect=[(json.dumps(r)+'\n').encode() for r in feed]):
+        sock=make.return_value.__enter__.return_value
+        sock.send.side_effect=len
+        asm.send(src,report,True)
+        assert sock.send.call_count==32 and txlog==sent
+    paths=[Path(work)/'tx',Path(work)/'rx',report]
+    for path,items in zip(paths,[txlog,seen]):
+        path.write_text(''.join(json.dumps(item)+'\n' for item in items))
+    cmd=[sys.executable,str(ROOT/'tools/s07/multicast.py'),'compare-stock',*paths]
+    assert json.loads(subprocess.check_output(cmd))==asm.compare(sent,None,seen,[ack,progress,t])
+    txlog[16]['arm_id']='3'*32
+    paths[0].write_text(''.join(json.dumps(item)+'\n' for item in txlog))
+    assert subprocess.run(cmd,capture_output=True).returncode!=0
+print('PASS stock sender socket model and real compare-stock CLI refuse mixed windows')
+
+# Execute passive router() without a kernel backend. Never enter split mode.
+import os
+from contextlib import redirect_stdout
+from io import StringIO
+assert asm.request_for(src,True,tickets,salt)==req
+for labels in ([], ['lan@192.168.20.9@'+listener], [tickets[0],tickets[0]],
+               ['wired@'+src+'@'+listener], ['wired@192.168.20.9@'+'0'*32]):
+    try:
+        asm.request_for(src,True,labels,salt)
+    except ValueError:
+        continue
+    raise AssertionError('unusable challenge')
+def offline_request(asm_source=None):
+    assert os.environ['S07_REQUEST_ID']==req and asm_source==asm.selector(src)
+    return {k:v for k,v in t.items() if k not in ('mode','before','after','listener_salt')}
+with tempfile.TemporaryDirectory() as work, patch.dict(os.environ), \
+     patch.dict(globals(),read_train_rings=None,train_request=offline_request,probe_read=lambda s:None), \
+     patch.object(asm.runpy,'run_path',return_value={'train_request':offline_request}), \
+     patch.object(asm.os,'geteuid',return_value=0), patch.object(asm.os,'urandom',return_value=bytes.fromhex(salt)), \
+     patch.object(asm,'open',create=True,side_effect=lambda name,mode:open(Path(work)/'lock',mode)), \
+     patch.object(asm,'get_state',return_value=binding), patch.object(asm,'set_state',side_effect=AssertionError), \
+     patch.object(asm,'healthy',return_value='test'), redirect_stdout(StringIO()) as out:
+    asm.router(src,True,tickets)
+    assert json.loads(out.getvalue().splitlines()[-1])==t
+print('PASS stock router request, post-join nonce and independent arm, no forwarding change in model')
