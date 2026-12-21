@@ -1,0 +1,71 @@
+import ast, sys, re, time
+from pathlib import Path
+from types import SimpleNamespace
+def load(path, epochs=None):
+    asts=ast.parse(Path(path).read_text())
+    names={"status","optional_counters"}
+    module=ast.Module(body=[n for n in asts.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[])
+    data={}
+    def read(path, limit=512):
+        return data.get(path,b'')
+    env=dict(BASE='/fake',PARAM='/fake/parameters/',POLICY='/fake/policy', TLS_STAT='/fake/tls_stat',
+             TX_MODES=('native','batch','ktls','eip'), read=read, re=re, time=time, sampler_epoch=(lambda:next(epochs)) if epochs is not None else (lambda:'epoch'),
+             preflight=lambda:'board',inline_counts=lambda:(0,0), GUARD='/fake/guard',
+             os=SimpleNamespace(path=SimpleNamespace(isdir=lambda _:True,lexists=lambda _:False)))
+    exec(compile(module,path,'exec'),env)
+    return env["status"],data
+path = str(Path(__file__).resolve().parents[1] / 'root/usr/libexec/rpcd/luci.eip197')
+if len(sys.argv) > 1:
+    path = sys.argv[1]
+status,data=load(path)
+prefix='/fake/parameters/'
+# Legacy files missing => no new zero values.
+s=status()
+assert 'tls_rx_hw' not in s and 'dma_timeouts' not in s
+# Authentic numeric layouts, including zero, precision and distinct scopes.
+data[prefix+'tls_rx_stats']=b'1 5 9007199254740993 0 2 1 0\n'
+data[prefix+'gcm_queue_stats']=b'0 1 2\n'
+data[prefix+'tls_tx_stats']=b'1 9 400 0 0\n'
+data[prefix+'gcm_stats']=b'ready 1 2 500 0 0 0 0\n'
+s=status()
+assert s['tls_rx_registered']=='1' and s['tls_rx_hw']=='5' and s['tls_rx_bytes']=='9007199254740993'
+assert s['tls_rx_cpu']=='0' and s['tls_rx_busy']=='2' and s['tls_rx_inline']=='1' and s['tls_rx_bad']=='0'
+assert (s['dma_timeouts'],s['quarantines'],s['rx_queue_full'])==('0','1','2')
+assert s['tls_hw']=='9' and s['bytes']=='500'
+# Registration is not hardware work.
+data[prefix+'tls_rx_stats']=b'0 0 0 0 0 0 0\n'
+s=status(); assert s['tls_rx_registered']=='0' and s['tls_rx_hw']=='0'
+for bad in [b'',b'1 2 3 4 5 6 7',b'2 2 3 4 5 6 7\n',b'1 2 3 -4 5 6 7\n',b'1 2 3 4 5 6 7 8\n',b'1 2 3 4 5 6 18446744073709551616\n',b'1 2 3 4 5 6 1e1\n',b'1 2 3 4 5 6 7\n\n']:
+    data[prefix+'tls_rx_stats']=bad
+    s=status(); assert 'tls_rx_hw' not in s and s['tls_hw']=='9' and s['rx_queue_full']=='2'
+for bad in [b'0 0\n',b'0 0 -1\n',b'0 0 0 1\n',b'0 0 18446744073709551616\n']:
+    data[prefix+'gcm_queue_stats']=bad
+    assert 'dma_timeouts' not in status()
+print('PASS 15 cases: missing, exact ABI, independent TX/RX, zero, malformed/truncated/overflow')
+
+for ep in [(None,None), ('old','new')]:
+    st, vals = load(path, iter(ep))
+    vals[prefix+'tls_rx_stats']=b'1 5 600 0 0 0 0\n'
+    vals[prefix+'gcm_queue_stats']=b'1 2 3\n'
+    vals[prefix+'gcm_stats']=b'ready 1 2 500 0 0 0 0\n'
+    vals['/fake/tls_stat']=b'TlsTxSw 12\n'
+    s=st()
+    assert s['state']=='unknown' and s['sa_valid'] is False and s['tx_sw']=='12'
+    assert 'tls_rx_hw' not in s and 'epoch' not in s and 'dma_timeouts' not in s and 'bytes' not in s
+print('PASS missing or changed driver epoch: per-driver totals withheld; global TLS stats retained')
+
+# Boot and policy checks must keep the r13 read set, including a single epoch read.
+def control_read(name, limit=512):
+    assert not name.endswith(('tls_rx_stats', 'gcm_queue_stats'))
+    return baseline.get(name, b'')
+
+
+read_status, baseline = load(path, iter([None]))
+baseline[prefix + 'gcm_stats'] = b'ready 1 2 500 0 0 0 0\n'
+baseline[prefix + 'prefer_hw'] = b'Y\n'
+baseline[prefix + 'managed_stats'] = b'1 1 2 3 4 5 6\n'
+read_status.__globals__['read'] = control_read
+out = read_status(diagnostics=False)
+assert out['mode'] == 'auto' and out['state'] == 'ready' and out['bytes'] == '500'
+assert out['sa_valid'] and 'tls_rx_hw' not in out and 'rx_queue_full' not in out
+print('PASS control read set and legacy snapshot unchanged')

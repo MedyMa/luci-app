@@ -99,7 +99,17 @@ def inline_counts():
     return configured, rekey
 
 
-def status():
+def optional_counters(data, fields, flag=False):
+    """Read exact unsigned decimal ABI; an absent or malformed file is unknown."""
+    parts = data[:-1].split(b' ') if data.endswith(b'\n') else []
+    if len(parts) != len(fields) or any(not re.fullmatch(rb'[0-9]{1,20}', v) for v in parts):
+        return {}
+    if any(int(v) >= 1 << 64 for v in parts) or (flag and parts[0] not in (b'0', b'1')):
+        return {}
+    return dict(zip(fields, (v.decode() for v in parts)))
+
+
+def status(*, diagnostics=True):
     loaded = os.path.isdir(BASE)
     out = dict(ok=True, loaded=loaded, sa_valid=False, af=os.path.isdir('/sys/module/algif_aead'),
                state='unknown' if loaded else 'idle', sampled=time.monotonic_ns() // 1000000)
@@ -133,6 +143,28 @@ def status():
             out.update(sa=pair[0], stale=pair[1], sa_valid=True)
     except OSError:
         pass
+    # Control and boot callers keep their original snapshot and I/O.
+    if not diagnostics:
+        return out
+    # Independent TLS RX and queue diagnostics. Never infer success from
+    # registration or add these counters to managed/Lookaside totals.
+    out.update(optional_counters(read(PARAM + 'tls_rx_stats'),
+                   ('tls_rx_registered', 'tls_rx_hw', 'tls_rx_bytes', 'tls_rx_cpu',
+                    'tls_rx_busy', 'tls_rx_inline', 'tls_rx_bad'), flag=True))
+    out.update(optional_counters(read(PARAM + 'gcm_queue_stats'),
+                   ('dma_timeouts', 'quarantines', 'rx_queue_full')))
+    # Never publish a mixture from two driver lifetimes. Leave global
+    # system TLS session counters alone; they are not per-driver data.
+    if out['epoch'] is None or sampler_epoch() != out['epoch']:
+        for field in ('epoch', 'mode', 'tls_registered', 'tls_hw', 'tls_bytes',
+                      'tls_cpu', 'tls_busy', 'tls_rx_registered', 'tls_rx_hw',
+                      'tls_rx_bytes', 'tls_rx_cpu', 'tls_rx_busy', 'tls_rx_inline',
+                      'tls_rx_bad', 'dma_timeouts', 'quarantines', 'rx_queue_full',
+                      'enc', 'dec', 'bytes', 'bad', 'faults', 'rejected', 'pending',
+                      'tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors',
+                      'sa', 'stale'):
+            out.pop(field, None)
+        out.update(state='unknown', sa_valid=False)
     return out
 
 
@@ -191,7 +223,7 @@ def set_mode(mode):
 
 
 def apply(mode, allow_load, boot=False):
-    current = status()
+    current = status(diagnostics=False)
     if not current['loaded']:
         if mode == 'cpu':
             if not boot:
@@ -212,7 +244,7 @@ def apply(mode, allow_load, boot=False):
             error = load()
             if error:
                 return error
-            current = status()
+            current = status(diagnostics=False)
         finally:
             if boot:
                 clear_guard()
@@ -225,7 +257,7 @@ def apply(mode, allow_load, boot=False):
     try:
         if previous != mode:
             set_mode(mode)
-        check = status()
+        check = status(diagnostics=False)
         if check.get('mode') != mode:
             return 'verify'
         if mode == 'auto' and check['state'] != 'ready':
@@ -299,7 +331,7 @@ def compatible_core():
 
 def tx(mode, boot=False):
     if mode in ('ktls', 'eip'):
-        state = status()
+        state = status(diagnostics=False)
         if 'tx_sw' not in state:
             return 'tls'
         if mode == 'eip' and (state.get('tls_registered') != '1' or
@@ -307,7 +339,7 @@ def tx(mode, boot=False):
             return 'health'
     if mode != 'native' and not compatible_core():
         return 'core'
-    previous = status()['tx_mode']
+    previous = status(diagnostics=False)['tx_mode']
     if previous != mode:
         publish(mode)
     if not boot:

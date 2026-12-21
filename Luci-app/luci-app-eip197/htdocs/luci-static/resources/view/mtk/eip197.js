@@ -210,7 +210,7 @@ return view.extend({
 				]),
 				div('ei-setting ei-tx',[
 					div('ei-row ei-card-head',[E('h3',{},'Trojan 发送策略'),
-						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 适用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM。EIP 优先时，配套核心和驱动也可接管接收，条件不足时由 Go 接收。不修改或重启 PassWall。')])]),
+						div('ei-head-state',[field('policy','span'),info('ei-trojan','关于 Trojan 发送策略','升级 sing-box 后仍需 MTK 发送补丁，未适配的版本沿用 Go。仅对新建 Trojan TCP 连接生效，重启后按保存的策略恢复，条件不足时保留 Go。kTLS 适用于标准 TLS 或 uTLS 的 TLS 1.3 AES-GCM。EIP 优先时，配套核心和驱动也可接管接收，条件不足时由 Go 接收。RX 诊断与 TX 独立，注册不代表实际完成，统计覆盖全机，不能与 Lookaside 直接叠加。不修改或重启 PassWall。')])]),
 					div('ei-controls',[txMode,txApply]), E('p',{'role':'status'},field('hint','small'))
 				])
 			]),
@@ -218,6 +218,8 @@ return view.extend({
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'TLS · 硬件 · 驱动')]),
 				div('ei-diagnostics',[
 					metrics('TLS 1.3 · 专用 TX',[['系统 kTLS 会话累计 · TX / RX','sessions'],['硬件完成记录','tls_hw'],['硬件字节','tls_bytes'],['软件完成记录','tls_cpu'],['队列繁忙次数','tls_busy']]),
+					metrics('TLS 1.3 · 专用 RX（下载）',[['RX 接口注册','tls_rx_registered'],['硬件完成记录','tls_rx_hw'],['硬件解密字节','tls_rx_bytes'],['软件完成记录','tls_rx_cpu'],['队列繁忙次数','tls_rx_busy'],['同步调用次数','tls_rx_inline'],['认证失败','tls_rx_bad']]),
+					metrics('队列诊断',[['DMA 超时','dma_timeouts'],['隔离次数','quarantines'],['RX 队列满','rx_queue_full']]),
 					metrics('硬件请求 · Lookaside',[['有效载荷 · 字节','bytes'],['加密成功','enc'],['解密成功','dec'],['处理中 / 排队','pending'],['队列拒绝','rejected'],['认证失败','bad'],['引擎故障','faults']]),
 					metrics('受管回退与驱动',[['软件成功（含回退）','software'],['其中自动回退','fallback'],['软件认证失败','cpu_bad'],['软件错误','cpu_errors'],['专用环 1','health'],['AF_ALG 模块','af'],['IPsec SA · 有效 / 待更新','sa']])
 				])
@@ -291,7 +293,10 @@ return view.extend({
 				current=null;
 				cells.actual.textContent='读取失败';
 				cells.actual.className='ei-pill ei-warn';
-				cells.sa.textContent=cells.encrypt.textContent=cells.decrypt.textContent='—';
+				// Discard both the displayed peak and the tab's previous baseline.
+				draw({});
+				for (const cell of Object.values(cells))
+					if (cell!==cells.actual) cell.textContent='—';
 				note.textContent='状态读取失败，稍后自动重试。';
 				controls();
 				return;
@@ -315,7 +320,8 @@ return view.extend({
 			cells.af.textContent=typeof s.af==='boolean'?(s.af?'已加载':'未检测到'):'—';
 			cells.sa.textContent=s.loaded && s.sa_valid===true &&
 				[s.sa,s.stale].every(v=>Number.isSafeInteger(v) && v>=0)?s.sa+' / '+s.stale:'—';
-			for (const k of ['tls_hw','tls_bytes','tls_cpu','tls_busy','bytes','enc','dec','pending','bad','faults','rejected','software','fallback','cpu_bad','cpu_errors'])
+			cells.tls_rx_registered.textContent=s.tls_rx_registered==='1'?'已注册':s.tls_rx_registered==='0'?'未注册':'—';
+			for (const k of ['tls_rx_hw','tls_rx_bytes','tls_rx_cpu','tls_rx_busy','tls_rx_inline','tls_rx_bad','dma_timeouts','quarantines','rx_queue_full','tls_hw','tls_bytes','tls_cpu','tls_busy','bytes','enc','dec','pending','bad','faults','rejected','software','fallback','cpu_bad','cpu_errors'])
 				cells[k].textContent=count(s[k]);
 			controls();
 		}
