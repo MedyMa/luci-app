@@ -14,7 +14,7 @@ const end=src.lastIndexOf('return view.extend(');
 assert.ok(end>0);
 vm.runInContext(src.slice(0,end)+`
 loadStylesheet=()=>Promise.resolve();
-summaryCard=(reload)=>{globalThis.reload=reload;return {node:{},loading(){}, update(d,stale,sampledAt){log.push({kind:'summary',data:d,stale,sampledAt})}}};
+summaryCard=(reload,open)=>{globalThis.reload=reload;globalThis.open=open;return {node:{},loading(){}, update(d,stale,sampledAt){log.push({kind:'summary',data:d,stale,sampledAt})}}};
 topology=(d,stale)=>{log.push({kind:'topology',stale}); return {}};
 distribution=()=>({});
 detailPanel=()=>({panel:{},update(d,tab,band,stale){log.push({kind:'detail',stale,data:d})}});
@@ -24,13 +24,41 @@ view.extend(`+src.slice(end+'return view.extend('.length),ctx);
 ctx.log=log;
 async function wait() { await new Promise(r=>setImmediate(r)); }
 (async()=>{
+  const settings={enabled:true,wired_host:false,auto_provision:false,inform_url:'',provision_network:'',
+      management_network:'lan',wlan_id:'',firmware_version:'',sections:[]};
+  const first={settings,networks:['lan'],running:true,paired:true,radio_error:true};
+  let opened;
+  ctx.showSettings=d=>{opened=d;};
+  returned.render();
+  rpcPending.shift().resolve(first);await wait();
+  assert.equal(ctx.reload.canEdit(),false);
+  assert.equal(ctx.reload.hasSettings(),true);
+  ctx.open();assert.equal(opened,first);
+  const captured=[], error={};let submitted=0;
+  ctx.ui={hideModal(){},showModal(title,children){captured.push(children)}};
+  ctx.showSaveDialog('settings',true,{},error,()=>{submitted++;},ctx.reload,{valid:ctx.reload.capture(true)});
+  const apply=captured.pop()[1].children[2];
+  await apply.attrs.click();assert.equal(submitted,1);
+  pollStep();rpcPending.shift().resolve({});await wait();
+  assert.equal(ctx.reload.hasSettings(),false);
+  const fresh={...first,settings:{...settings,management_network:'wan'}};
+  pollStep();rpcPending.shift().resolve(fresh);await wait();
+  ctx.open();assert.equal(opened,fresh);
+  await apply.attrs.click();assert.equal(submitted,1);
+  for(const age of [-1,null,undefined,NaN,Infinity,-Infinity,false,'0',121])
+    assert.notEqual(ctx.connection({...first,inform_age:age})[1],'ok');
+  for(const age of [0,119,120])assert.equal(ctx.connection({...first,inform_age:age})[1],'ok');
+  console.log('PASS first radio failure, current settings only, recovery invalidates stale editor, bounded receipt age');
+  log=[];ctx.log=log;submitted=0;
   returned.render();
   let initial=rpcPending.shift(); assert.deepEqual(initial.args,[false,true]);
   initial.resolve({settings:{enabled:true},radios:[],clients:[{mac:'fake',raw_link:false}],total:1});
   await wait(); assert.equal(log.findLast(x=>x.kind==='summary').data.total,1);
   log=[];ctx.log=log;
   assert.equal(ctx.reload.canEdit(),true);
-  const captured=[], error={}; let submitted=0;
+  vm.runInContext("String.prototype.format=function(){return String(this)}",ctx);
+  ctx.confirmRecovery({...first,mac:"02:00:00:00:00:01"},ctx.reload);
+  const recovery=captured.pop().at(-1).children.at(-1);
   ctx.ui={hideModal(){},showModal(title,children){captured.push(children)}};
   ctx.showSaveDialog('edit',false,{},error,()=>{submitted++;},ctx.reload);
   const save=captured[0][1].children[2];
@@ -44,6 +72,11 @@ async function wait() { await new Promise(r=>setImmediate(r)); }
   s=log.findLast(x=>x.kind==='summary');assert.equal(s.stale,false);assert.equal(s.data.total,0);
   assert.equal(ctx.reload.canEdit(),true);
   assert.ok(s.sampledAt>=stamp);
+  await save.attrs.click();assert.equal(submitted,0);
+  const retry=recovery.attrs.click();assert.equal(rpcPending.length,0);await retry;
+  ctx.showSaveDialog('edit',false,{},error,()=>{submitted++;},ctx.reload);
+  await captured.at(-1)[1].children[2].attrs.click();assert.equal(submitted,1);
+  console.log('PASS old client and recovery dialogs rejected after recovery, reopened dialog accepted');
   pollStep();rpcPending.shift().resolve({settings:{enabled:true}});await wait();
   s=log.findLast(x=>x.kind==='summary');assert.equal(s.stale,true);assert.equal(s.data.total,0);
   assert.equal(ctx.reload.canEdit(),false);

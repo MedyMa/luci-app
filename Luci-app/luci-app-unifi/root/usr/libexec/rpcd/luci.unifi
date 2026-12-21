@@ -180,14 +180,18 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
         except ValueError:
             out["state_error"] = True
         if not out.get("state_error") and receipt and receipt["mac"] == out["mac"]:
-            out.update(receipt, inform_age=int(time.time()) - receipt["last_inform"])
+            # The wall clock can step after the receipt was read.
+            stamp = receipt.get("last_inform")
+            now = time.time()
+            if type(stamp) is int and 0 < stamp <= now < float("inf"):
+                out.update(receipt, inform_age=int(now) - stamp)
         if (cfg["enabled"] and out["running"] and not out.get("state_error") and "pending" not in state
                 and rejected_pairing(cfg["inform_url"], out["mac"])):
             out["inform_error"] = 400
             out["adoption_recovery"] = "requested" if recovery_requested(state, out["mac"]) else "available"
         elif "inform_age" not in out or out["inform_age"] > 120:
             failure = contact_record(LAST_FAILURE, cfg["inform_url"])
-            if failure and failure[0] == out["mac"] and time.time() - failure[2] <= 180:
+            if failure and failure[0] == out["mac"] and 0 <= time.time() - failure[2] <= 180:
                 out["inform_error"] = failure[1]
     if out.get("radio_error"):
         return out

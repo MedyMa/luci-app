@@ -103,6 +103,10 @@ function trafficPair(aps) {
 	]);
 }
 
+function recentInform(d) {
+	return Number.isFinite(d.inform_age) && d.inform_age >= 0 && d.inform_age <= 120;
+}
+
 function connection(d) {
 	if (!d.settings.enabled) return [_('Disabled'), ''];
 	if (!d.running) return [_('Agent stopped'), 'warn'];
@@ -110,7 +114,7 @@ function connection(d) {
 	if (!d.paired) return [_('Awaiting adoption'), 'warn'];
 	if (d.adoption_recovery === 'requested') return [_('Retrying adoption'), 'warn'];
 	if (d.adoption_recovery === 'available') return [_('Inform returned HTTP %s').format(400), 'warn'];
-	if (d.inform_age != null && d.inform_age <= 120) return [_('Inform response received'), 'ok'];
+	if (recentInform(d)) return [_('Inform response received'), 'ok'];
 	if (Number.isInteger(d.inform_error)) return [_('Inform returned HTTP %s').format(d.inform_error), 'warn'];
 	if (d.inform_error === 'reply') return [_('Invalid inform response'), 'warn'];
 	if (d.inform_error === 'transport') return [_('Inform connection failed'), 'warn'];
@@ -309,8 +313,9 @@ function summaryCard(reload, openSettings) {
 		const message = d ? subtitle(d) + (stale ? ' · ' + _('Last successful local snapshot') + ' ' + new Date(sampledAt).toLocaleTimeString() : '') : _('Unable to read the UniFi agent.');
 		if (caption.textContent !== message) caption.textContent = message;
 		metrics.removeAttribute('aria-busy');
+		if (settings) settings.disabled = !reload.hasSettings();
 		if (!d) return;
-		if (settings) settings.disabled = stale === true;
+		if (d.radio_error) caption.textContent = message + ' · ' + _('Radio data unavailable');
 		const aps = d.radio_error || d.radios.some(r => r.incomplete_associations || r.up == null) ? [] : d.radios.flatMap(r => r.aps);
 		setMetric(total, d.total);
 		setMetric(speed, rate(d.uplink));
@@ -358,11 +363,12 @@ function gatewayState(d) {
 }
 
 function confirmRecovery(d, reload) {
+	const valid = reload.capture();
 	const error = E('p', { 'class': 'uf-error', role: 'alert' });
 	const cancel = btn(_('Cancel'), 'btn cbi-button', ui.hideModal);
 	const retry = btn(_('Retry adoption'), 'btn cbi-button cbi-button-apply', async () => {
 		if (retry.disabled) return;
-		if (!reload.canEdit()) {
+		if (!valid()) {
 			error.textContent = _('Refresh to check the current adoption status.');
 			return;
 		}
@@ -687,12 +693,12 @@ function invalidField(control, message) {
 	return false;
 }
 
-function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.hideModal, minWait = 1, layout } = {}) {
+function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.hideModal, minWait = 1, layout, valid = reload.capture() } = {}) {
 	const cancel = btn(_('Cancel'), 'btn cbi-button', back);
 	const save = btn(apply ? _('Save and apply') : _('Save'),
 		apply ? 'btn cbi-button cbi-button-apply important' : 'btn cbi-button cbi-button-save', async () => {
 		if (save.disabled) return;
-		if (!reload.canEdit()) {
+		if (!valid()) {
 			error.textContent = _('Client or settings changed. Close and refresh before retrying.');
 			return;
 		}
@@ -718,7 +724,7 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 				while (Date.now() < deadline) {
 					// A modal may outlive a failed poll. Only check progress of
 					// an already submitted operation while the snapshot is stale.
-					if (!readOnly() && !reload.canEdit())
+					if (!readOnly() && !valid())
 						throw new Error(_('Client or settings changed. Close and refresh before retrying.'));
 					let reply;
 					try { reply = await Promise.race([request(), expired]); }
@@ -1111,6 +1117,8 @@ function localWifiSettings(reload, back) {
 }
 
 async function showDirectWifi(back, reload) {
+	const valid = reload.capture();
+	if (!valid()) return;
 	const title = _('Local Wi-Fi via UCG');
 	const pending = E('p', { 'class': 'spinning' }, t(_('Loading…')));
 	const goBack = div('right', [btn(_('Back'), 'btn cbi-button', back)]);
@@ -1206,10 +1214,11 @@ async function showDirectWifi(back, reload) {
 		}
 		key.value = '';
 		return true;
-	}, reload, { back, minWait: 90, layout: 'uf-direct-dialog' });
+	}, reload, { back, minWait: 90, layout: 'uf-direct-dialog', valid });
 }
 
 function showSettings(d, reload) {
+	const basicOnly = !!d.radio_error;
 	const old = d.settings;
 	let previous = old;
 	const input = (value, attrs) => E('input', Object.assign({ type: 'text', value: value || '', autocomplete: 'off' }, attrs));
@@ -1235,7 +1244,7 @@ function showSettings(d, reload) {
 		.map(n => E('option', { value: n }, t(n))));
 	net.value = old.management_network;
 	const wid = input(old.wlan_id, { maxlength: 24 });
-	const choices = new Map(d.candidates.map(x => [x.section, bands[x.band]]));
+	const choices = new Map((basicOnly ? [] : d.candidates).map(x => [x.section, bands[x.band]]));
 	for (const section of old.sections) if (!choices.has(section)) choices.set(section, '');
 	const checks = [...choices].map(([section, band]) => {
 		const field = E('input', { type: 'checkbox', value: section });
@@ -1251,7 +1260,7 @@ function showSettings(d, reload) {
 	const mode = E('select', {}, [option('off', _('Report only')), option('auto', _('Automatic · dedicated AP')),
 		option('manual', _('Manual binding'))]);
 	mode.value = old.auto_provision ? 'auto' : old.wlan_id ? 'manual' : 'off';
-	const wlans = d.controller_wlans || [];
+	const wlans = basicOnly ? [] : d.controller_wlans || [];
 	const wlan = E('select', {}, [option('', _('Choose a controller Wi-Fi network')),
 		...wlans.map(w => {
 			const item = option(w.id, w.ssid + ' · ' + (w.in_use ? _('SSID already in use') : w.bands.map(b => bands[b]).join(' / ')));
@@ -1275,7 +1284,7 @@ function showSettings(d, reload) {
 		reconnectNote.hidden = !selected;
 		if (!selected) return;
 		for (const b of Object.keys(bands).filter(b => selected.bands.includes(b))) {
-			const slots = (d.slots || []).filter(s => s.band === b);
+			const slots = (basicOnly ? [] : d.slots || []).filter(s => s.band === b);
 			const select = E('select', {}, [option('', slots.length ? _('Skip this band') : _('No spare secondary AP')),
 				...slots.map(s => option(s.section, s.create ? _('Create a dedicated AP') : [s.ssid, s.section].filter(Boolean).join(' · ')))]);
 			const saved = old.auto_provision && old.wlan_id === selected.id;
@@ -1384,7 +1393,7 @@ function showSettings(d, reload) {
 		service: _('Settings were saved. The agent could not reload. Tap Save and apply to retry.') };
 	let reopen;
 	const managementField = settingsField('management', _('Management interface'), net, _('Select the interface the E7 uses to reach its controller.'));
-	if (d.paired && (d.inform_age == null || d.inform_age > 120)) {
+	if (d.paired && !recentInform(d)) {
 		managementField.appendChild(E('small', { id: 'uf-management-note', 'class': 'uf-note uf-caution' },
 			t(_('If the E7 went offline after switching interfaces, select the interface used for adoption. The dedicated AP uplink is under Wi-Fi provisioning.'))));
 		net.setAttribute('aria-describedby', net.getAttribute('aria-describedby') + ' uf-management-note');
@@ -1403,14 +1412,16 @@ function showSettings(d, reload) {
 	const provisioning = settingsGroup(_('WLAN provisioning'), [settingsField('mode', _('Provisioning mode'), mode, [modeHelp]), bridgeField]);
 	const categories = settingsCategories([
 		{ key: 'basic', label: _('Basic settings'), sections: [connection, identity] },
-		{ key: 'wifi', label: _('Wi-Fi provisioning'), sections: [provisioning, quick, manual] },
-		localWifiSettings(reload, () => reopen())
+		...(basicOnly ? [] : [
+			{ key: 'wifi', label: _('Wi-Fi provisioning'), sections: [provisioning, quick, manual] },
+			localWifiSettings(reload, () => reopen())
+		])
 	], err);
 	reopen = showSaveDialog(settingsTitle(_('UniFi settings'), subtitle(d)), true, categories.form, err, async send => {
-		const auto = mode.value === 'auto', manualMode = mode.value === 'manual';
+		const auto = basicOnly ? old.auto_provision : mode.value === 'auto', manualMode = mode.value === 'manual';
 		const uplinkChanged = !old.auto_provision || net.value !== old.management_network || bridge.value !== provisionNet;
 		let wlanId = '', sections = [];
-		if (auto && old.auto_provision && !bindingEdited) {
+		if (basicOnly || (auto && old.auto_provision && !bindingEdited)) {
 			// The controller can reassign a withdrawn WLAN. Keep its binding across unrelated saves.
 			wlanId = old.wlan_id;
 			sections = old.sections.slice();
@@ -1422,10 +1433,10 @@ function showSettings(d, reload) {
 			sections = checks.filter(c => c.field.checked).map(c => c.section);
 		}
 		const cfg = { enabled: enabled.checked, wired_host: wired.checked, inform_url: url.value.trim(), firmware_version: version.value.trim(),
-			management_network: net.value, provision_network: auto && uplinkChanged ? bridge.value : old.provision_network || '',
+			management_network: net.value, provision_network: !basicOnly && auto && uplinkChanged ? bridge.value : old.provision_network || '',
 			auto_provision: auto, wlan_id: wlanId, sections: sections.sort() };
 		if (cfg.enabled && !cfg.inform_url) return invalidUrl();
-		if (auto && (!cfg.wlan_id || !sections.length)) {
+		if (!basicOnly && auto && (!cfg.wlan_id || !sections.length)) {
 			categories.select('wifi');
 			if (!cfg.wlan_id) return invalidField(wlan, selectableWlan ? _('Choose a Wi-Fi from the list.') : emptyWlan);
 			const available = targets.find(f => !f.disabled);
@@ -1439,7 +1450,7 @@ function showSettings(d, reload) {
 			url.value = cfg.inform_url = reply.inform_url ?? cfg.inform_url;
 			previous = cfg;
 		}
-		if (Object.prototype.hasOwnProperty.call(uplinkMessages, reply.error)) {
+		if (!basicOnly && Object.prototype.hasOwnProperty.call(uplinkMessages, reply.error)) {
 			categories.select('wifi');
 			showUplink(reply.error, true, reply.upstream_conflicts);
 			window.requestAnimationFrame(() => bridge.focus());
@@ -1450,14 +1461,14 @@ function showSettings(d, reload) {
 				categories.select('basic');
 				return invalidField(reply.error === 'version' ? version : net, errors[reply.error]);
 			}
-			if (['controller_config', 'binding', 'slot', 'controller_wlan'].includes(reply.error)) {
+			if (!basicOnly && ['controller_config', 'binding', 'slot', 'controller_wlan'].includes(reply.error)) {
 				categories.select('wifi');
 				return invalidField(manualMode ? wid : wlan, errors[reply.error]);
 			}
 			throw new Error(errors[reply.error] || _('Could not apply settings.'));
 		}
 		return true;
-	}, reload, { layout: 'uf-category-dialog' });
+	}, reload, { layout: 'uf-category-dialog', valid: reload.capture(true) });
 }
 
 return view.extend({
@@ -1465,9 +1476,19 @@ return view.extend({
 		const styles = loadStylesheet();
 		let band = null, tab = 'clients', latest = null, stale = false, inFlight = null;
 		let latestMode = null, detailQueued = false, sampledAt = 0;
-		const summary = summaryCard(reload, () => showSettings(latest, reload));
+		let management = null, generation = 0;
+		const summary = summaryCard(reload, () => {
+			if (reload.canEdit(true)) showSettings(management, reload);
+		});
 		const root = div('uf-page', [summary.node]);
-		reload.canEdit = () => root.isConnected && !!latest && !stale && L.hasViewPermission() !== false;
+		reload.hasSettings = () => !!management;
+		reload.canEdit = basic => root.isConnected && L.hasViewPermission() !== false &&
+			(basic ? !!management : !!latest && !stale);
+		// Refreshing later cannot revive an editor that crossed a failed read.
+		reload.capture = basic => {
+			const opened = generation;
+			return () => opened === generation && reload.canEdit(basic);
+		};
 		const visuals = div('uf-visuals');
 		const detail = detailPanel(show, () => choose(band), reload);
 		const rememberSignals = signalHistory(() => {
@@ -1505,23 +1526,36 @@ return view.extend({
 		function accept(data, requested, started) {
 			// rpcd returns settings and two empty arrays on a failed radio read.
 			// Keep a real zero-client snapshot distinct from this envelope.
-			const ok = data?.settings && !data.error && !data.radio_error &&
-				Array.isArray(data.radios) && Array.isArray(data.clients);
+			const cfg = data?.settings;
+			const received = !data?.error && typeof cfg?.enabled === 'boolean';
+			const ok = received && !data.radio_error && Array.isArray(data.radios) && Array.isArray(data.clients);
+			if (ok && tab !== 'device' && tab !== requested) return;
+			const configOK = received && (data.radio_error === true || (ok && Array.isArray(data.candidates))) &&
+				Array.isArray(data.networks) && data.networks.every(n => typeof n === 'string') &&
+				Array.isArray(cfg.sections) && cfg.sections.every(s => typeof s === 'string') &&
+				['wired_host','auto_provision'].every(k => typeof cfg[k] === 'boolean') &&
+				['inform_url','management_network','provision_network','firmware_version','wlan_id']
+					.every(k => typeof cfg[k] === 'string');
+			const fresh = configOK ? data : null;
+			const changed = !!management !== !!fresh || !!management?.radio_error !== !!fresh?.radio_error ||
+				JSON.stringify(management?.settings) !== JSON.stringify(fresh?.settings);
+			if (changed || (!ok && !stale)) generation++;
+			management = fresh;
 			latestMode = ok ? requested : null;
-			if (latest && !ok) {
-				if (stale) return;
+			if (!ok) {
+				const wasStale = stale;
+				if (!stale) rememberSignals([]);
 				stale = true;
-				// Keep the last local snapshot visible, but never enable edits for stale identities.
-				rememberSignals([]);
-			} else if (!ok) {
-				summary.update(null);
-				return;
+				if (!latest) { summary.update(management); return; }
+				if (wasStale) {
+					if (changed) summary.update(latest, true, sampledAt);
+					return;
+				}
 			} else {
-				latest = data;
+				latest = { ...data, clients: rememberSignals(data.clients) };
 				sampledAt = started;
 				stale = false;
 			}
-			if (!stale) latest = { ...latest, clients: rememberSignals(latest.radio_error ? [] : latest.clients) };
 			keepReadingPosition(detail, visuals, draw);
 		}
 		function reload(fresh) {
@@ -1530,7 +1564,6 @@ return view.extend({
 			if (!latest) summary.loading();
 			const requested = tab, started = Date.now();
 			inFlight = getStatus(requested === 'radios', requested === 'clients').catch(() => ({})).then(data => {
-				if (tab !== 'device' && tab !== requested) return;
 				accept(data, requested, started);
 			}).finally(() => {
 				inFlight = null;

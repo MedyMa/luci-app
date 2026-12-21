@@ -88,6 +88,31 @@ def trial(kind, mode):
 
 
 class LocalTelemetry(unittest.TestCase):
+    def test_receipt_clock_step(self):
+        # Age is sampled after the receipt read. A backwards step may
+        # invalidate even a receipt that was current when read.
+        with ExitStack() as stack:
+            for attr, value in dict(settings=cfg, ubus={}, network_interfaces={},
+                                    controller_route=None, provision_uplinks=({}, None),
+                                    state_for={'key': b'paired'}, wired_uplink={},
+                                    inform_mac=sta1, contact_record=None,
+                                    load_ports={}, interface=False).items():
+                stack.enter_context(patch.object(rpc, attr, return_value=value))
+            stack.enter_context(patch.object(rpc, 'StrictIdentity', None))
+            stack.enter_context(patch.object(rpc, 'local', side_effect=OSError()))
+            for now, stamp, age in [(1000,1001,None), (float('inf'),1000,None),
+                                    (float('nan'),1000,None), (1000,False,None),
+                                    (1000,0,None), (1000,None,None), (1000,1000,0),
+                                    (1120,1000,120), (1121,1000,121)]:
+                receipt = dict(mac=sta1, last_inform=stamp)
+                with self.subTest(now=now, stamp=stamp), \
+                        patch.object(rpc, 'inform_receipt', return_value=receipt), \
+                        patch.object(rpc.time, 'time', return_value=now):
+                    result = rpc.status()
+                    self.assertTrue(result['radio_error'])
+                    self.assertEqual(result.get('inform_age'), age)
+                    self.assertEqual('last_inform' in result, age is not None)
+
     def test_status(self):
         for path in ('A','B','C'):
             for mode in ('verified','zero','anonymous','mixed','duplicate',
