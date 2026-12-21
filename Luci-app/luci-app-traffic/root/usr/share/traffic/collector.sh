@@ -664,10 +664,11 @@ poll_ct() {
     CT_CONTIGUOUS=0
     WINDOW_OK=0
     CT_NEW_CPS=
+    CT_SOURCE_TICK=
     now=$(date +%s)
     mono=$(awk '{ printf "%.0f", $1*1000; exit }' "${TRAFFIC_PROC_UPTIME:-/proc/uptime}" 2>/dev/null)
     closed=${TRAFFIC_CT_CLOSED:-/proc/net/nf_conntrack_closed}
-    rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" "$STATE_DIR/conntrack.json.new"
+    rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" "$STATE_DIR/conntrack.json.new"
     if [ ! -r "$CT" ]; then
         printf '{"available":false,"coverage":"conntrack_unavailable","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new" &&
             mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
@@ -676,17 +677,18 @@ poll_ct() {
     set -- "$CT"
     [ ! -r "$closed" ] || set -- "$@" "$closed"
     if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
-        -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
+        -v sources="$STATE_DIR/flow.sources" -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
         -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
         -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
         -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") &&
        mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
         CT_CONTIGUOUS=1
+        CT_SOURCE_TICK=$mono
         WINDOW_OK=1
     else
         # Never classify a delta if the next scan will reuse its baseline.
         CT_NEW_CPS=
-        rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
+        rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
         printf '{"available":false,"coverage":"incomplete_snapshot","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new"
     fi
     if [ ! -f "$STATE_DIR/conntrack.json.new" ] || ! mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"; then
@@ -1310,6 +1312,7 @@ classify() {
     rm -f "$STATE_DIR/pins.new" "$STATE_DIR/ac.new"
     awk -v rules="$STATE_DIR/cx0.tsv" -v dns="$STATE_DIR/dnsmap.tsv" -v tot="$STATE_DIR/totals.tsv" \
         -v pins="$STATE_DIR/pins.tsv" -v nextpins="$STATE_DIR/pins.new" -v epoch="$STATE_DIR/epoch" \
+        -v sourcefile="$STATE_DIR/flow.sources" -v tick="${CT_SOURCE_TICK:-}" \
         -v active="$STATE_DIR/flow.state" -v detail="${WINDOW_FILE:-}" \
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
@@ -1444,6 +1447,16 @@ classify() {
         close(acfile)
     }
     {
+        # Read in lockstep including non-client rows. A stale, absent or
+        # malformed companion can only reduce proof, never change CT bytes.
+        proven=0
+        if (tick>0 && !exhausted) {
+            if ((getline rec < sourcefile)<=0) exhausted=1
+            else if (split(rec,credit,"\t")==8 && credit[1]==tick && credit[2]==$1 &&
+                     credit[3]==$2 && credit[4]==$3 && credit[3]<9007199254740992 && credit[4]<9007199254740992 &&
+                     credit[5]~/^[0-9]+$/ && credit[6]~/^[0-9]+$/ && credit[7]~/^[0-9]+$/ && credit[8]~/^[0-9]+$/ &&
+                     credit[5]+credit[7]<=$2+0 && credit[6]+credit[8]<=$3+0) proven=1
+        }
         split($1, k, "|")                 # family|proto|src|sport|dst|dport
         proto = k[2]; src = k[3]; dst = k[5]; port = k[6]
         u = $2 + 0; d = $3 + 0; t = u + d
@@ -1523,6 +1536,10 @@ classify() {
             if (!(wk in wu) && ++groups>2048) wk="-\t-\toverflow\t-\t\toverflow"
             window_up+=u; window_down+=d
             wu[wk]+=u; wd[wk]+=d
+            if (proven) {
+                swu[wk]+=credit[outbound?5:6]; swd[wk]+=credit[outbound?6:5]
+                ppu[wk]+=credit[outbound?7:8]; ppd[wk]+=credit[outbound?8:7]
+            }
         }
         # client-side throughput of this round, for the two-tier series; the
         # proxy tunnel is excluded because what it carries is already counted
@@ -1547,7 +1564,10 @@ classify() {
         printf "%.0f\n", rb_total + rb["local"] > rt
         printf "%.0f\t%.0f\t%.0f\t%.0f\n", m_c, m_g, k_b, k_o > st
         printf "%.0f\n%.0f\n", sd, su > smp
-        for (wk in wu) printf "%s\t%.0f\t%.0f\n", wk,wu[wk],wd[wk] > detail
+        for (wk in wu) {
+            extra=(wk in swu)?sprintf("\t%.0f\t%.0f\t%.0f\t%.0f",swu[wk],swd[wk],ppu[wk],ppd[wk]):""
+            printf "%s\t%.0f\t%.0f%s\n", wk,wu[wk],wd[wk],extra > detail
+        }
         if (detail!="") printf "#totals\t%.0f\t%.0f\n", window_up,window_down > detail
         for (z in ac) {
             if (ac[z] <= 0) continue

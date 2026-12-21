@@ -35,6 +35,112 @@ def owners():
     return result
 
 
+# Read the cumulative ledger only. No SER reads, flow-delta grants or RX
+# windows. The three snapshots have separate kernel locks, not a common cut.
+PPE_PATH = '/sys/kernel/debug/hnat/accounting'
+PPE_COUNTERS = ('mib_read', 'ct_written', 'bridge', 'discarded', 'unowned', 'prefill', 'no_ct')
+PPE_FIELDS = {k+'_'+unit for k in PPE_COUNTERS for unit in ('bytes', 'packets')}
+PPE_FIELDS.update(('unknown_loss_events', 'read_error', 'stale_owner_events', 'baseline_rejected'))
+PPE_FLAGS = {'paused', 'quarantine'}
+
+
+def ppe_sample():
+    with open('/proc/sys/kernel/random/boot_id') as stream:
+        boot = stream.read(64).strip()
+    start = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+    with open(PPE_PATH, encoding='ascii') as stream:
+        raw = stream.read(16385)
+    end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+    if (not boot or len(raw) > 16384 or not raw.startswith('experimental_enabled=1\n')
+            or not raw.endswith('\n') or end-start > 250 or
+            not any(line.startswith('poll_active_owned_slots_total=') and line.endswith(' poll_enabled=1')
+                    for line in raw.splitlines())):
+        raise ValueError('inactive or incomplete ledger')
+    rows = {str(i): {} for i in range(3)}
+    for line in raw.splitlines():
+        if not line.startswith('ppe='):
+            continue
+        fields = line.split()
+        row = rows[fields[0][4:]]
+        for pair in fields[1:]:
+            key, _, value = pair.partition('=')
+            if key in PPE_FIELDS or key in PPE_FLAGS:
+                if key in row or not value.isdecimal() or len(value)>20 or int(value) >= 1<<64:
+                    raise ValueError('bad counter')
+                row[key] = int(value)
+    for row in rows.values():
+        if row.keys() != PPE_FIELDS | PPE_FLAGS or any(row.pop(k) for k in PPE_FLAGS):
+            raise ValueError('incomplete PPE')
+        for unit in ('_bytes', '_packets'):
+            excluded = sum(row[k+unit] for k in ('unowned', 'prefill', 'no_ct'))
+            if (row['discarded'+unit] != excluded or
+                    row['ct_written'+unit] + row['bridge'+unit] + excluded > row['mib_read'+unit]):
+                raise ValueError('inconsistent ledger')
+    return dict(boot=boot, start=start, end=end, rows=rows)
+
+
+def ppe_interval(previous, current, tick, last_tick):
+    if not current or not previous or previous['boot'] != current['boot']:
+        return dict(coverage='unavailable')
+    if not (last_tick <= previous['start'] <= previous['end'] < tick <= current['start'] <= current['end']
+            and current['end']-tick <= 3000 and previous['end']-last_tick <= 3000):
+        return dict(coverage='unaligned')
+    # CT may be flushed *after* a read. The difference in cumulative
+    # remainders accounts for that handoff without inventing CPU bytes.
+    result = dict.fromkeys(PPE_FIELDS, 0)
+    engines = {}
+    if any(set(snapshot['rows']) != {'0','1','2'} for snapshot in (current, previous)):
+        return dict(coverage='unavailable')
+    for ppe, row in current['rows'].items():
+        old = previous['rows'][ppe]
+        change = {}
+        for key in PPE_FIELDS:
+            if any(type(v) is not int or not 0 <= v < 1 << 64 for v in (row[key], old[key])):
+                return dict(coverage='unavailable')
+            delta = row[key] - old[key]
+            if delta < 0:
+                return dict(coverage='reset')
+            change[key] = delta
+            result[key] += delta
+        # Equal and opposite handoffs on two PPEs can cancel in the total.
+        for unit in ('_bytes', '_packets'):
+            value = (change['mib_read'+unit] - change['ct_written'+unit]
+                     - change['bridge'+unit] - change['discarded'+unit])
+            if abs(value) >= 1 << 53:
+                return dict(coverage='overflow')
+            change['unsettled_change'+unit] = value
+        engines[ppe] = change
+    for unit in ('_bytes', '_packets'):
+        key = 'unsettled_change'+unit
+        result[key] = sum(change[key] for change in engines.values())
+    if max(abs(v) for v in result.values()) >= 1 << 53:
+        return dict(coverage='overflow')
+    limited = any(result[k] for k in ('unknown_loss_events','read_error','stale_owner_events',
+                                       'baseline_rejected','discarded_packets','discarded_bytes'))
+    return dict(coverage='limited' if limited else 'software_epochs',
+                start_mono_ms=previous['end'], end_mono_ms=current['end'],
+                interval_ms=current['end']-previous['end'], engines=engines, **result)
+
+
+def credits(fields, up, down):
+    if len(fields) == 4 and all(x.isdecimal() and len(x) <= 16 for x in fields):
+        su, sd, pu, pd = map(int, fields)
+        if su + pu <= up and sd + pd <= down:
+            return [su, sd, pu, pd]
+    return [0] * 4
+
+
+def combine(counts, added):
+    for i, value in enumerate(added):
+        counts[i] += value
+
+
+def sources(counts):
+    up, down, su, sd, pu, pd = counts
+    return dict(up=dict(software=su, ppe_written=pu, unknown=up-su-pu),
+                down=dict(software=sd, ppe_written=pd, unknown=down-sd-pd))
+
+
 def publish(mode, interval):
     status = read('conntrack.json', {})
     now = int(time.time())
@@ -57,7 +163,11 @@ def publish(mode, interval):
     if tick == last_tick and end == last_end:
         return
     current = owners()
-    save('window.state', dict(end=end, tick=tick, epoch=epoch, owners=current, paths=1))
+    try:
+        sample = ppe_sample()
+    except (OSError, ValueError, KeyError, AttributeError):
+        sample = None
+    save('window.state', dict(end=end, tick=tick, epoch=epoch, owners=current, paths=1, ppe=sample))
     if (last_end <= 0 or end <= last_end or duration <= 0 or duration > (2 * interval + 5) * 1000 or
             (not last_tick or tick - last_tick != duration) or
             abs(end - last_end - duration / 1000) > 2):
@@ -86,7 +196,10 @@ def publish(mode, interval):
         partial |= ledger['unknown_bytes'] > 0
     catalogue, names = unifi.load()
     groups = {}
-    omitted = [0, 0]
+    omitted = [0] * 6
+    proof = status.get('ct_sources', {})
+    enabled = (isinstance(proof, dict) and proof.get('schema') == 1 and
+               proof.get('coverage') in ('observed', 'partial'))
     expected = None
     with open('window.tsv') as stream:
         for i, line in enumerate(stream):
@@ -100,12 +213,13 @@ def publish(mode, interval):
                 continue
             if i > 2048 or len(line) > 1024:
                 raise ValueError('invalid attribution snapshot')
-            ip, proto, kind, label, site, evidence, up, down = line.rstrip('\n').split('\t')
+            ip, proto, kind, label, site, evidence, up, down, *tags = line.rstrip('\n').split('\t')
             if not up.isdecimal() or not down.isdecimal():
                 raise ValueError('invalid delta')
+            values = [int(up), int(down)]
+            values.extend(credits(tags if enabled else [], *values))
             if kind == 'overflow':
-                omitted[0] += int(up)
-                omitted[1] += int(down)
+                combine(omitted, values)
                 continue
             owner = current.get(address(ip))
             prior = old.get(address(ip))
@@ -118,22 +232,25 @@ def publish(mode, interval):
                 site, evidence = '', 'unconfirmed'
             site = hostname(site) if site else None
             protocol = label[:48] if kind == 'transport' else proto.upper()
-            key = hw, device, wifi, app, site, protocol, evidence
-            counts = groups.setdefault(key, [0, 0])
-            counts[0] += int(up)
-            counts[1] += int(down)
+            transport = proto.lower() if enabled and proto in ('tcp', 'udp', 'icmp', 'icmpv6', 'sctp', 'gre', 'udplite', 'dccp') else None
+            key = hw, device, wifi, app, site, protocol, evidence, transport
+            combine(groups.setdefault(key, [0] * 6), values)
     rows = []
-    for key, counts in sorted(groups.items(), key=lambda item: -sum(item[1])):
+    grouped = []
+    for key, counts in sorted(groups.items(), key=lambda item: -sum(item[1][:2])):
         if len(rows) == LIMIT:
-            omitted[0] += counts[0]
-            omitted[1] += counts[1]
+            combine(omitted, counts)
             continue
-        hw, device, wifi, app, site, proto, evidence = key
+        hw, device, wifi, app, site, proto, evidence, transport = key
+        grouped.append(counts)
         dpi, method = unifi.match(names, app)
         rows.append(dict(mac=hw, device=device, wifi=wifi, application=app, site=site,
                          dpi_id=dpi, dpi_match=method,
                          protocol=proto, evidence=evidence, up=counts[0], down=counts[1]))
+        if enabled:
+            rows[-1]['ip_protocol'] = transport
     if any(omitted):
+        grouped.append(omitted)
         partial = True
         rows.append(dict(evidence='overflow', up=omitted[0], down=omitted[1]))
     totals = {k: sum(row[k] for row in rows) for k in ('up', 'down')}
@@ -150,10 +267,43 @@ def publish(mode, interval):
         if totals['up'] + totals['down'] > ledger['client_bytes']:
             raise ValueError('gateway exceeds CT clients')
         obj['attribution'] = ledger
+    try:
+        obj['ppe'] = ppe_interval(previous.get('ppe'), sample, tick, last_tick)
+    except (KeyError, TypeError, ValueError):
+        obj['ppe'] = dict(coverage='unavailable')
+    if obj['ppe']['coverage'] not in ('software_epochs', 'unavailable'):
+        obj['coverage'] = 'limited'
+    # Keep the gateway subset distinct from the all-CT original/reply view.
+    # Never use a global PPE snapshot or a missing source as a client credit.
+    if enabled:
+        sums = [sum(column) for column in zip(*grouped)] if grouped else [0]*6
+        # A damaged companion cannot prove more bytes than the whole
+        # CT cut for either source. Leave the principal ledger intact.
+        try:
+            for index, key in ((2, 'software'), (4, 'ppe_written')):
+                limits = [proof[d][key] for d in ('orig', 'reply')]
+                if (any(type(v) is not int or v < 0 for v in limits) or
+                        sums[index]+sums[index+1] > sum(limits)):
+                    raise ValueError('invalid source subset')
+        except (TypeError, KeyError, ValueError):
+            for values in grouped + [sums]:
+                values[2:] = [0] * 4
+            proof = dict(coverage='partial')
+        for row, values in zip(rows, grouped):
+            row['ct_sources'] = sources(values)
+        obj['ct_sources'] = dict(schema=1, coverage='partial' if
+            proof['coverage'] == 'partial' or sum(sums[:2]) != sum(sums[2:]) else 'observed',
+            **sources(sums))
+    elif 'ct_sources' in status:
+        obj['ct_sources'] = dict(schema=1, coverage='unavailable')
     # Bound the UTF-8/JSON payload for rpcd without dropping any bytes.
     while len(json.dumps(obj, separators=(',', ':'))) > 55000:
         if rows[-1]['evidence'] != 'overflow':
             rows.append(dict(evidence='overflow', up=0, down=0))
+            grouped.append([0] * 6)
+        combine(grouped[-1], grouped.pop(-2))
+        if enabled:
+            rows[-1]['ct_sources'] = sources(grouped[-1])
         extra = rows.pop(-2)
         rows[-1]['up'] += extra['up']
         rows[-1]['down'] += extra['down']

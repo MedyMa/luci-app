@@ -164,17 +164,20 @@ and IPv6 addresses only when the MAC agrees. The underlying history retains
 address totals. A detected IP owner change invalidates associations for that
 address and suppresses the ambiguous name for the session.
 
-For each eligible batch the collector checks MCU readiness and reads all five
-cores with mtk-npu-usage, even when LuCI is closed. With the CX0 mirror
-interface available, the collector selects up to 32 eligible TCP/UDP tuples
-from the first 1,024 delta rows. One request uses the v5 cache for up to
-eight tuples or the v6 reducer for a larger batch. A driver without the
-v6 command can still process the first eight. The CPU verifies every
-match, source-address subtotal, protocol and rule sum in a v6 reply.
-Only verified protocol labels can be used as a fallback. Byte counters
-stay in the original conntrack ledger. When any of the five cores reaches
-95% utilization or a reading is missing or invalid, the CPU handles the
-classification. A mismatched batch disables new attempts until reboot.
+The CT lifetime ledger is the sole total. A source breakdown needs verified
+per-direction software and PPE writeback tags from the same connection.
+No source tags means unavailable. Global PPE readings are for reconciliation
+only. The bounded terminal cursor also remembers retired lifetimes to reject
+stale live replays, without suppressing other connections on the same tuple.
+
+Optional CX0 work requires a persistent root, this boot's successful recovery
+and separate operator approval. Traffic never generates an approval. Without
+one, ordinary software classification and accounting continue. Each eligible
+sample permits one bounded batch of up to 32 direction slots. The host checks
+all returned subtotals. Only ENOTTY permits the smaller legacy command.
+Peak load at 95% pauses work. Recovery requires all five cores below 90%.
+Uncertain exchanges leave a veto across restarts. Removing a veto requires
+independent recovery verification.
 No NPU firmware or forwarding mode is loaded or changed by Traffic.
 
 Flow state lives in `/tmp/traffic`. Once an hour the traffic of that hour is
