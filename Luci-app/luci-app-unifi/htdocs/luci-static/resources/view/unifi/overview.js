@@ -110,7 +110,7 @@ function connection(d) {
 	if (!d.paired) return [_('Awaiting adoption'), 'warn'];
 	if (d.adoption_recovery === 'requested') return [_('Retrying adoption'), 'warn'];
 	if (d.adoption_recovery === 'available') return [_('Inform returned HTTP %s').format(400), 'warn'];
-	if (d.inform_age != null && d.inform_age <= 120) return [_('Adopted · online'), 'ok'];
+	if (d.inform_age != null && d.inform_age <= 120) return [_('Inform response received'), 'ok'];
 	if (Number.isInteger(d.inform_error)) return [_('Inform returned HTTP %s').format(d.inform_error), 'warn'];
 	if (d.inform_error === 'reply') return [_('Invalid inform response'), 'warn'];
 	if (d.inform_error === 'transport') return [_('Inform connection failed'), 'warn'];
@@ -305,12 +305,12 @@ function summaryCard(reload, openSettings) {
 	return { node, loading() {
 		caption.textContent = _('Loading…');
 		metrics.setAttribute('aria-busy', 'true');
-	}, update(d) {
-		const message = d ? subtitle(d) : _('Unable to read the UniFi agent.');
+	}, update(d, stale, sampledAt) {
+		const message = d ? subtitle(d) + (stale ? ' · ' + _('Last successful local snapshot') + ' ' + new Date(sampledAt).toLocaleTimeString() : '') : _('Unable to read the UniFi agent.');
 		if (caption.textContent !== message) caption.textContent = message;
 		metrics.removeAttribute('aria-busy');
 		if (!d) return;
-		if (settings) settings.disabled = false;
+		if (settings) settings.disabled = stale === true;
 		const aps = d.radio_error || d.radios.some(r => r.incomplete_associations || r.up == null) ? [] : d.radios.flatMap(r => r.aps);
 		setMetric(total, d.total);
 		setMetric(speed, rate(d.uplink));
@@ -362,6 +362,10 @@ function confirmRecovery(d, reload) {
 	const cancel = btn(_('Cancel'), 'btn cbi-button', ui.hideModal);
 	const retry = btn(_('Retry adoption'), 'btn cbi-button cbi-button-apply', async () => {
 		if (retry.disabled) return;
+		if (!reload.canEdit()) {
+			error.textContent = _('Refresh to check the current adoption status.');
+			return;
+		}
 		retry.disabled = cancel.disabled = true;
 		try {
 			const reply = await recoverAdoption(d.settings.inform_url, d.mac);
@@ -407,6 +411,7 @@ function topology(d, stale, reload) {
 				? div('uf-actions', [chip(status, tone), btn(_('Retry adoption'), 'btn cbi-button', () => confirmRecovery(d, reload))])
 				: chip(status, tone)]),
 		graph,
+		E('small', {}, t(_('An inform response confirms the device connection, not controller acceptance of client statistics.'))),
 		...(d.settings.wired_host && d.settings.enabled ? [div('uf-host', [
 			icon('wire'), E('strong', {}, t(_('BPI-R4 wired client'))),
 			E('small', { dir: 'auto' }, t(hostState(d)))
@@ -687,12 +692,16 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 	const save = btn(apply ? _('Save and apply') : _('Save'),
 		apply ? 'btn cbi-button cbi-button-apply important' : 'btn cbi-button cbi-button-save', async () => {
 		if (save.disabled) return;
+		if (!reload.canEdit()) {
+			error.textContent = _('Client or settings changed. Close and refresh before retrying.');
+			return;
+		}
 		form.disabled = cancel.disabled = save.disabled = true;
 		error.textContent = '';
 		let progress;
 
 		// Only an explicit busy reply guarantees that this attempt wrote nothing.
-		async function send(request) {
+		async function send(request, readOnly = () => false) {
 			const timeout = (apply ? Math.max(minWait, Number(L.env.apply_rollback) || 90) : 30) * 1000;
 			const deadline = Date.now() + timeout;
 			progress = E('p', { role: 'status' });
@@ -707,6 +716,10 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 			const expired = new Promise((_, reject) => { timer = window.setTimeout(reject, timeout); });
 			try {
 				while (Date.now() < deadline) {
+					// A modal may outlive a failed poll. Only check progress of
+					// an already submitted operation while the snapshot is stale.
+					if (!readOnly() && !reload.canEdit())
+						throw new Error(_('Client or settings changed. Close and refresh before retrying.'));
 					let reply;
 					try { reply = await Promise.race([request(), expired]); }
 					catch (e) { throw new Error(_('R4 did not confirm the save. Reopen settings to check the current values.')); }
@@ -774,12 +787,12 @@ function editModel(links, reload) {
 	}, reload);
 }
 
-function modelCell(client, links, reload) {
+function modelCell(client, links, reload, stale) {
 	const discovered = client.model_source === 'mdns';
 	const product = discovered && macMiniModels.get(client.model);
 	const name = client.conflicting ? _('Conflicting models') : product || client.model || _('Not identified');
 	let primary = t(name);
-	if (L.hasViewPermission() !== false && links[0].model_revision &&
+	if (!stale && L.hasViewPermission() !== false && links[0].model_revision &&
 	    links.every(c => c.model_revision === links[0].model_revision)) {
 		primary = btn(name, 'uf-link', () => editModel(links, reload));
 		primary.title = _('Edit device model');
@@ -884,7 +897,7 @@ function clientGroups(clients) {
 	return groups.values();
 }
 
-function clientBody(group, links, columns, reload) {
+function clientBody(group, links, columns, reload, stale) {
 	const first = group[0];
 	const names = new Set(group.map(c => c.name).filter(Boolean));
 	// Per-link overrides can reveal a conflict. Display only the model accepted by the RPC.
@@ -907,7 +920,7 @@ function clientBody(group, links, columns, reload) {
 	const shared = links.length > 1 ? { rowspan: links.length } : {};
 	const deviceCells = [
 		E('th', { scope: links.length > 1 ? 'rowgroup' : 'row', ...shared }, [identity]),
-		E('td', { 'data-label': columns[1], ...shared }, modelCell(client, group, reload)),
+		E('td', { 'data-label': columns[1], ...shared }, modelCell(client, group, reload, stale)),
 		E('td', { 'data-label': columns[2], ...shared }, (showHint || addresses.length) ? [
 			...(showHint ? [E('div', { dir: 'ltr' }, t([...hints][0]))] : []),
 			...addresses.map(ip => E('div', { dir: 'ltr' }, t(ip)))
@@ -927,15 +940,16 @@ function clientBody(group, links, columns, reload) {
 	])));
 }
 
-function clientsPanel(d, band, reload) {
+function clientsPanel(d, band, reload, stale) {
 	const columns = [_('Client'), _('Device model'), _('IP address'), _('Radio link'),
 		_('Observed PHY / signal'), _('AP PHY rate'), _('AP traffic / retries')];
 	const bodies = [];
 	for (const group of clientGroups(d.clients)) {
 		const links = band ? group.filter(c => c.band === band) : group;
-		if (links.length) bodies.push(clientBody(group, links, columns, reload));
+		if (links.length) bodies.push(clientBody(group, links, columns, reload, stale));
 	}
 	const incomplete = d.radio_error || (band ? d.radios.find(r => r.band === band)?.clients == null : d.total == null);
+	const raw = d.clients.filter(c => c.raw_link === true && c.raw_verified === true && (!band || c.band === band));
 	const seen = d.radios.some(r => (!band || r.band === band) && r.links > 0) ||
 		d.clients.some(c => c.raw_link && (!band || c.band === band));
 	const empty = seen ? _('Wireless connections were detected, but their client identities are unverified.') :
@@ -945,7 +959,14 @@ function clientsPanel(d, band, reload) {
 	]) : E('p', { 'class': 'uf-empty' }, t(empty));
 	return div('', [d.identity_mode === 'driver_unavailable' ?
 		E('small', {}, t(_('The running driver or reporting package does not support verified client identities.'))) : null,
-		incomplete && bodies.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table].filter(Boolean));
+		incomplete && bodies.length ? E('small', {}, t(_('Some associations could not be verified.'))) : null, table,
+		...(!stale && raw.length ? [E('small', {}, t(_('Local radio observations only; client identity and traffic attribution are unverified.'))),
+			E('table', { 'class': 'uf-table' }, [E('thead', {}, [E('tr', {}, columns.slice(3, 6).map(col => E('th', { scope: 'col' }, t(col))))]),
+				E('tbody', {}, raw.map(c => E('tr', {}, [
+					E('td', { 'data-label': columns[3] }, [t(bands[c.band]), E('small', {}, t(c.ifname))]),
+					E('td', { 'data-label': columns[4] }, [t(sampledPhy({ ...c, mld_mac: null })), signalReading({ signal: c.signal })]),
+					E('td', { 'data-label': columns[5] }, linkRates({ ...c, mld_mac: null, rx: null, tx: null }))
+				])))])] : [])].filter(Boolean));
 }
 
 function detailPanel(change, clear, reload) {
@@ -978,7 +999,7 @@ function detailPanel(change, clear, reload) {
 		change(button.dataset.panel);
 	}
 
-	return { head, panel, update(d, tab, band) {
+	return { head, panel, update(d, tab, band, stale) {
 		const index = buttons.findIndex(button => button.dataset.panel === tab);
 		strip.style.setProperty('--uf-tab-index', index);
 		buttons.forEach((button, i) => {
@@ -991,7 +1012,7 @@ function detailPanel(change, clear, reload) {
 		filter.hidden = tab !== 'clients' || !band;
 		if (!filter.hidden) filter.textContent = bands[band] + ' ×';
 		const body = bodies[index];
-		const next = tab === 'device' ? devices(d) : tab === 'radios' ? radiosPanel(d) : clientsPanel(d, band, reload);
+		const next = tab === 'device' ? devices(d) : tab === 'radios' ? radiosPanel(d) : clientsPanel(d, band, reload, stale);
 		if (!body.firstElementChild?.isEqualNode(next)) body.replaceChildren(next);
 	} };
 }
@@ -1176,7 +1197,7 @@ async function showDirectWifi(back, reload) {
 				await applyDirect(JSON.stringify(change)).catch(() => ({ error: 'busy' }));
 			if (reply.state === 'working') { started = true; return { error: 'busy' }; }
 			return reply.state === 'done' ? { saved: true } : reply;
-		});
+		}, () => started);
 		if (!result.saved) {
 			request = (await getDirect()).request;
 			if (result.error === 'duplicate') return invalidField(ssid, errors.duplicate);
@@ -1443,18 +1464,19 @@ return view.extend({
 	render() {
 		const styles = loadStylesheet();
 		let band = null, tab = 'clients', latest = null, stale = false, inFlight = null;
-		let latestMode = null, detailQueued = false;
+		let latestMode = null, detailQueued = false, sampledAt = 0;
 		const summary = summaryCard(reload, () => showSettings(latest, reload));
 		const root = div('uf-page', [summary.node]);
+		reload.canEdit = () => root.isConnected && !!latest && !stale && L.hasViewPermission() !== false;
 		const visuals = div('uf-visuals');
 		const detail = detailPanel(show, () => choose(band), reload);
 		const rememberSignals = signalHistory(() => {
-			if (tab === 'clients' && root.isConnected) detail.update(latest, tab, band);
+			if (tab === 'clients' && root.isConnected) detail.update(latest, tab, band, stale);
 		});
 		function show(key) {
 			if (tab === key) return;
 			tab = key;
-			keepReadingPosition(detail, visuals, () => detail.update(latest, tab, band), true);
+			keepReadingPosition(detail, visuals, () => detail.update(latest, tab, band, stale), true);
 			if (key === 'device') reload();
 			else refreshDetails();
 		}
@@ -1469,7 +1491,7 @@ return view.extend({
 			else if (latestMode !== tab) reload();
 		}
 		function draw() {
-			summary.update(latest);
+			summary.update(latest, stale, sampledAt);
 			const graph = topology(latest, stale, reload);
 			if (root.contains(detail.panel)) {
 				visuals.firstElementChild.replaceWith(graph);
@@ -1478,33 +1500,38 @@ return view.extend({
 				visuals.replaceChildren(graph, distribution(latest, band, choose));
 				root.append(visuals, detail.panel);
 			}
-			detail.update(latest, tab, band);
+			detail.update(latest, tab, band, stale);
 		}
-		function accept(data) {
-			const failed = !data?.settings || data.error;
-			if (latest && failed) {
+		function accept(data, requested, started) {
+			// rpcd returns settings and two empty arrays on a failed radio read.
+			// Keep a real zero-client snapshot distinct from this envelope.
+			const ok = data?.settings && !data.error && !data.radio_error &&
+				Array.isArray(data.radios) && Array.isArray(data.clients);
+			latestMode = ok ? requested : null;
+			if (latest && !ok) {
 				if (stale) return;
 				stale = true;
-				latest = Object.assign({}, latest, { radio_error: true, radios: [], clients: [], total: null });
-			} else if (failed) {
+				// Keep the last local snapshot visible, but never enable edits for stale identities.
+				rememberSignals([]);
+			} else if (!ok) {
 				summary.update(null);
 				return;
 			} else {
 				latest = data;
+				sampledAt = started;
 				stale = false;
 			}
-			latest = { ...latest, clients: rememberSignals(latest.radio_error ? [] : latest.clients) };
+			if (!stale) latest = { ...latest, clients: rememberSignals(latest.radio_error ? [] : latest.clients) };
 			keepReadingPosition(detail, visuals, draw);
 		}
 		function reload(fresh) {
 			if (inFlight) return fresh === true ? inFlight.then(() => reload(true)) : inFlight;
 			loadStylesheet();
 			if (!latest) summary.loading();
-			const requested = tab;
+			const requested = tab, started = Date.now();
 			inFlight = getStatus(requested === 'radios', requested === 'clients').catch(() => ({})).then(data => {
 				if (tab !== 'device' && tab !== requested) return;
-				latestMode = data?.settings && !data.error ? requested : null;
-				accept(data);
+				accept(data, requested, started);
 			}).finally(() => {
 				inFlight = null;
 				const follow = detailQueued && tab !== 'device' && tab !== requested;

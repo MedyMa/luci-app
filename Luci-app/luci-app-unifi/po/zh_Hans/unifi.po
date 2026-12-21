@@ -718,3 +718,15 @@ msgstr "本链路 30 秒内的最近信号"
 
 msgid "Radio signal on this link"
 msgstr "本链路射频信号"
+
+msgid "Last successful local snapshot"
+msgstr "上次成功的本机快照"
+
+msgid "Inform response received"
+msgstr "已收到 Inform 回执"
+
+msgid "An inform response confirms the device connection, not controller acceptance of client statistics."
+msgstr "Inform 回执仅确认设备连接，不代表控制器已接收客户端统计。"
+
+msgid "Local radio observations only; client identity and traffic attribution are unverified."
+msgstr "仅本机射频观测；终端身份及流量归属未核实。"

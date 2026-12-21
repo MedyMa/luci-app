@@ -1,0 +1,100 @@
+"""Exercise real rpcd, telemetry and InformIdentity using isolated link observations."""
+from contextlib import ExitStack
+from copy import deepcopy
+from importlib.machinery import SourceFileLoader
+from importlib.util import spec_from_loader, module_from_spec
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+import sys
+
+# Put the matching be14-ucg/files on PYTHONPATH, as for test_radio_details.
+rpcpath=Path(__file__).resolve().parents[1]/'root/usr/libexec/rpcd/luci.unifi'
+sys.path.insert(0,str(rpcpath.parents[2]/'lib/be14-ucg'))
+loader=SourceFileLoader('localrpc',str(rpcpath))
+rpc=module_from_spec(spec_from_loader(loader.name,loader))
+loader.exec_module(rpc)
+import mlo_identity as ident
+import telemetry
+
+sta1='02:00:00:00:01:01'
+sta2='02:00:00:00:01:02'
+cfg=dict(inform_url='http://example.invalid/inform',enabled=False,wired_host=False,auto_provision=False,provision_network='wan',management_network='lan')
+radios={band:dict(name='wifi'+str(i),radio=band,up=i==1,applied_htmode='EHT80',live_htmode='EHT80') for i,band in enumerate(('ng','na','6e'))}
+
+def trial(kind, mode):
+    # Hold the station and BSSID fixed. C uses a mock catalogue match,
+    # which proves neither provisioning nor controller ingestion.
+    name='rai0'
+    net='lan' if kind=='A' else 'wan'
+    br='br-'+net
+    def station(m,rate):
+        return dict(mac=m,rx_wifi=7,tx_wifi=7,rx_rate=rate,tx_rate=0,rx_bytes=0,tx_bytes=440,signal=-65,ip='192.0.2.1',hostname='unscoped')
+    ss=[station(sta1,860000)]
+    if mode=='duplicate':ss.append(station(sta1,54000))
+    if mode=='mixed':ss.append(station(sta2,100000))
+    if mode=='zero':ss=[]
+    ap=dict(name=name,bssid='02:00:00:01:00:01',essid='test',radio='na',identity_network=net,sta_table=ss)
+    if mode=='missing':ap.pop('sta_table')
+    snap=dict(radios=radios,aps=[ap],bindings={},wlan_id='',other_ssids={},_be14_overview=True)
+    calls=[]
+    def census(ports):
+        calls.append(len(ports))
+        if mode=='loss' and len(calls)>1:return {}
+        result={}
+        for port in ports:
+            peers=ident.PeerRecords()
+            for sta in ss:
+                m=sta['mac']
+                role=0 if mode in ('anonymous','unstable') or m==sta2 else 1
+                peers[m]=(role,m if role else None,12+(len(calls)>1 and mode=='generation'),0)
+            result[port]=(5,(br,None),17+int(mode=='unstable' and len(calls)>1),peers)
+        return result
+    inst=ident.InformIdentity(census)
+    inst.remember([ap])
+    with ExitStack() as st:
+        for mod,attr,value in ((ident,'runtime_abi',1 if mode=='old' else 2),(ident,'_l3_evidence',({},{})),(telemetry,'interface_counters',{})):
+            st.enter_context(patch.object(mod,attr,return_value=value))
+        learned = {'na': {'test': 'fixture-only'}} if kind=='C' else {}
+        for attr,value in dict(settings=cfg,ubus={},state_for={'report_wlans':learned},network_interfaces={},controller_route=None,
+                          provision_uplinks=({},None),wired_uplink={},controller_bridge_error=None,
+                          local=deepcopy(snap),load_ports=inst.ports,save_ports=None,load_sources={},save_sources=None,
+                          StrictIdentity=inst,radio_signals={}).items():
+            st.enter_context(patch.object(rpc,attr,return_value=value))
+        # Exercise ownership paths with a local fixture. No controller record or ID is synthesized.
+        r=rpc.status()
+    row=next(x for x in r['radios'] if x['band']=='na')
+    assert row['aps'][0]['matched']==(kind=='C')
+    assert 'id' not in row['aps'][0]
+    rows=r['clients']
+    if mode=='zero':
+        assert r['total']==row.get('links')==0 and not rows
+    elif mode in ('missing','loss','duplicate','generation','unstable'):
+        assert not rows and r['total'] is None and row.get('links') is None,(mode,r)
+    elif mode=='old':
+        assert r['total'] is None and len(rows)==1 and rows[0]['raw_verified'] is False
+    else:
+        assert len(calls)==2
+        if mode in ('anonymous','mixed'):
+            a,=[c for c in rows if c.get('raw_link')]
+            assert a['raw_verified'] and a['rx_rate']==(100000 if mode=='mixed' else 860000)
+            assert not set(a)&{'tx_rate','rx','tx','ip','mld_mac','name','model','hostname','model_revision'}
+            assert row['links']==len(ss) and r['total'] is None
+        if mode in ('verified','mixed'):
+            a,=[c for c in rows if not c.get('raw_link')]
+            assert a['rx_rate']==860000 and a.get('tx_rate') is None and not a.get('ip') and not a.get('name')
+            if mode=='verified':
+                assert r['total']==1 and row.get('links')==1 and a.get('rx')==0
+
+
+class LocalTelemetry(unittest.TestCase):
+    def test_status(self):
+        for path in ('A','B','C'):
+            for mode in ('verified','zero','anonymous','mixed','duplicate',
+                         'loss','unstable','generation','missing','old'):
+                with self.subTest(path=path, mode=mode):
+                    trial(path, mode)
+
+
+if __name__=='__main__':
+    unittest.main()

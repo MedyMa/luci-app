@@ -68,6 +68,23 @@ def sampled_rate_issues(station):
     return out
 
 
+def local_link_samples(stations):
+    """Return only singly observed link rows; never choose among duplicates."""
+    unique, repeated = {}, set()
+    for station in stations:
+        link = station.get("mac")
+        if link in unique:
+            repeated.add(link)
+        unique[link] = station
+    return {link: row for link, row in unique.items() if link not in repeated}
+
+
+def local_raw_rates(station):
+    # Per-link PHY observations only, not owner or traffic evidence.
+    return {field: value for field in ("rx_rate", "tx_rate")
+            if type(value := station.get(field)) is int and 0 < value <= 0x7fffffff}
+
+
 def sampled_widths(station):
     # These fields describe the observed link in one direction, not its owner or the AP.
     return {k: station[k] for k in ("rx_width_mhz", "rx_width_layout", "tx_width_mhz", "tx_width_layout",
@@ -281,19 +298,35 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
                             multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
                             rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
             row["aps"].append(item)
-            live_stations = {s["mac"]: s for s in local_ap.get("sta_table", [])}
-            # A stable driver census may confirm every link on this BSS even
-            # when finish() withheld the station list for lack of owner proof.
-            # Expose only radio measurements from those rows, locally.
-            if ("sta_table" not in ap and item.get("links") == len(live_stations)
-                    and live_stations):
+            raw_stations = local_ap.get("sta_table", [])
+            live_stations = local_link_samples(raw_stations)
+            # A stable driver census can confirm physical links without owner proof.
+            # Keep these samples separate from identities and traffic hints.
+            reported_links = {raw_rows[id(s)] for s in ap.get("sta_table", ())} if identity is not None else set()
+            if item.get("links") == len(raw_stations) == len(live_stations):
                 for link, sta in live_stations.items():
-                    out["clients"].append(dict(raw_link=True, mac=link, band=band, ssid=ap["essid"],
+                    if link in reported_links:
+                        continue
+                    out["clients"].append(dict(raw_link=True, raw_verified=True, mac=link, band=band, ssid=ap["essid"],
                         ifname=ap["name"], rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"),
-                        signal=sta.get("signal"), **sampled_widths(sta)))
+                        signal=sta.get("signal"), **local_raw_rates(sta), **sampled_widths(sta)))
             for reported in ap.get("sta_table", []):
                 link = raw_rows[id(reported)]
-                sta = live_stations[link]
+                sta = live_stations.get(link)
+                if sta is None:
+                    # No stable sample: never choose a duplicate by traversal order.
+                    continue
+                if identity is None:
+                    # Preserve old diagnostic RPC fields as explicitly unverified.
+                    # The overview does not display them as current verified links.
+                    sample = dict(raw_link=True, raw_verified=False, mac=link, band=band,
+                                  ssid=ap["essid"], ifname=ap["name"],
+                                  rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"),
+                                  signal=sta.get("signal"), **sampled_widths(sta))
+                    if radio_details or client_details:
+                        sample["tx_retries"] = reported.get("tx_retries", retries.get((ap["name"], link)))
+                    out["clients"].append(sample)
+                    continue
                 identity_key = reported["mac"]
                 edit = getattr(identity, "model_edits", {}).get(identity_key)
                 out["clients"].append(dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
@@ -307,9 +340,7 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
                     **sampled_rate_issues(sta),
                     rx=reported.get("rx_bytes"), tx=reported.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"],
                     **sampled_widths(sta)))
-                if identity is None:
-                    out["clients"][-1]["raw_link"] = True
-                elif identity_key != link or (ap["name"], link) in identity.mld_links:
+                if identity_key != link or (ap["name"], link) in identity.mld_links:
                     out["clients"][-1]["mld_mac"] = identity_key
                 if edit and sta.get("signal") is None and (ap["name"], link) in signals:
                     out["clients"][-1]["radio_signal"] = signals[ap["name"], link]
