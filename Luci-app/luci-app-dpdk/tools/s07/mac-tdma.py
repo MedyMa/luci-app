@@ -156,7 +156,26 @@ def read_receipt(trigger,token):
         raise ValueError('R4 窗口未确认')
     return head,progress,raw
 
+def replay(path):
+    def unique(pairs):
+        if len(dict(pairs))!=len(pairs):
+            raise ValueError('重复字段')
+        return dict(pairs)
+    with open(path,encoding='utf8') as f:
+        e=json.load(f,object_pairs_hook=unique)
+    if not isinstance(e['ack'],dict) or not e['request']:
+        raise ValueError('缺少独立窗口请求')
+    return finish(e['sender'],e['receiver'],json.dumps(e['seal']),
+                  head=e['ack'],request=e['request'],progress=e['progress'])
+
+
 def main():
+    if sys.argv[1:2]==['--replay']:
+        if len(sys.argv)!=3:raise ValueError('需要一份 evidence.json')
+        result=replay(sys.argv[2])
+        print(json.dumps(result))
+        if not result['train_matches']:raise SystemExit(2)
+        return
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('client',type=private,help='Mac 5 GHz IPv4')
     parser.add_argument('router',type=private,help='R4 LAN IPv4')
@@ -189,6 +208,11 @@ def main():
     out=Path('return');out.mkdir(mode=0o700,exist_ok=True)
     if out.is_symlink():raise ValueError('输出目录不可用')
     dest=out/('tdma-up-%d.json'%time.time_ns())
+    # Keep independent inputs for offline replay, including negative results.
+    evidence=dest.with_suffix('.evidence.json')
+    with evidence.open('x') as f:
+        json.dump(dict(sender=sent,receiver=seen,ack=head,progress=progress,
+                       request=request,seal=json.loads(raw)),f,indent=2)
     with dest.open('x') as f:json.dump(result,f,indent=2)
     print(dest,json.dumps(result))
 if __name__=='__main__':

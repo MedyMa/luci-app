@@ -46,6 +46,11 @@ def set_state(value):
 
 
 def healthy(rpc, session=None):
+    # Older providers default to a mean/Core0 guard. Check every RX core
+    # at session entry and on both sides of the one observation request.
+    check(callable(rpc.get('load_sample')), 'missing per-core load provider')
+    _,peak=rpc['load_sample'](all_cores=True)
+    check(type(peak) is int and 0 <= peak < 95000,'NPU peak unknown or high')
     mode,pid = rpc['service']()
     r = rpc['current_sample'](pid) if mode == 'monitor' else None
     check(r and r['source'] in ('lan','wan') and 0 <= r['age_ms'] < 5000,
@@ -54,7 +59,7 @@ def healthy(rpc, session=None):
     cur = stats.get('ps_session')
     load = stats.get('npu_milli')
     rx = stats.get('tdma_rx') or {}
-    check(cur and (session is None or session == cur) and
+    check(stats.get('reduced') is False and cur and (session is None or session == cur) and
           type(load) is int and 0 <= load < 95000 and rx.get('generation') and
           rx.get('stride',1) == 1 and stats.get('rx_observer') in ('idle','sampled')
           and not rpc['pair_active']() and not rpc['dma_reserved'](),
@@ -75,6 +80,9 @@ def selector(src):
 
 
 def ordinary(state):
+    check(all(type(state.get(k)) is int for k in
+              ('backend','armed','owned','fault','split','restore','bound','error'))
+          and not state['error'], 'unknown or failed backend')
     check(state['backend']==1 and not any(state[k] for k in
           ('armed','owned','fault','split','restore','bound')), 'split not idle')
 
@@ -98,8 +106,6 @@ def router(src, passive=False):
     with open('/var/lock/wdma-tdma-mcast.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         session=healthy(rpc)
-        now=rpc['live_load']()
-        check(type(now) is int and 0 <= now < 95000,'NPU load unknown or high')
         if not passive:
             check(rpc['probe_gate'](rpc['current_sample'](rpc['service']()[1]),rpc['ppe_snapshot']())=='ready',
                   'PPE unavailable, busy, quarantined or high load')
@@ -230,18 +236,29 @@ def receive(local,src,role):
         sock.bind((GROUP,DPORT))
         sock.setsockopt(socket.IPPROTO_IP,socket.IP_ADD_MEMBERSHIP,
                         socket.inet_aton(GROUP)+socket.inet_aton(local))
+        start=time.monotonic_ns()
+        count=0
+        last=start
         end=time.monotonic()+50
         while time.monotonic()<end:
             sock.settimeout(max(.01,end-time.monotonic()))
             try:
                 data,peer=sock.recvfrom(2048)
             except socket.timeout:
-                return
+                continue
             if peer!=(src,SPORT) or data==b'WARM'+bytes(60):
                 continue
             item=train.decode(data)
             check(item,'malformed datagram on controlled flow')
+            last=time.monotonic_ns()
+            count+=1
             emit(dict(train.receipt(*item,data,'rx'),source=src,local=local,role=role))
+
+        # An ordered prefix is insufficient if the listener died before
+        # a late duplicate could be observed.
+        finish=time.monotonic_ns()
+        emit(dict(state='closed',source=src,local=local,role=role,count=count,
+                  elapsed_ms=(finish-start)//1000000,quiet_ms=(finish-last)//1000000))
 
 
 def compare(sent,sfp,lan,report):
@@ -271,7 +288,7 @@ def compare(sent,sfp,lan,report):
           'missing or inconsistent multicast copy totals')
     check(train.ring_status(row)=='correlated', 'missing, expired or inconsistent ASM ring receipt')
     def ordered(rows,side):
-        return len(rows)==32 and all(type(r.get('seq')) is int and
+        return len(rows)==32 and all(all(type(r.get(k)) is int for k in ('seq','size','token')) and
             {k:r.get(k) for k in ('token','seq','side','size','sha256')}==
             train.receipt(token,i,train.packet(token,i),side) for i,r in enumerate(rows))
     check(ordered(sent,'tx'),'incorrect sender sequence')
@@ -280,6 +297,7 @@ def compare(sent,sfp,lan,report):
     if sfp is None:
         check(row.get('mode')=='stock' and 'released' not in row, 'split result in stock test')
         stock_binding(row['before'],src)
+        stock_binding(row['after'],src)
         check(row['before']==row['after'], 'stock binding changed')
         targets=[('wired',lan)]
     else:
@@ -295,15 +313,22 @@ def compare(sent,sfp,lan,report):
         local=address(rows[0]['local'])
         check(local not in seen,'receiver reused')
         seen.add(local)
-        check(ordered(rows,'rx'),role+' order, count or payload mismatch')
+        close=rows[-1]
+        check(close.get('state')=='closed' and type(close.get('count')) is int and
+              close['count']==32 and type(close.get('elapsed_ms')) is int and
+              close['elapsed_ms']>=50000 and type(close.get('quiet_ms')) is int and
+              500<=close['quiet_ms']<=close['elapsed_ms'], 'missing full listener interval')
+        check(ordered(rows[:-1],'rx'),role+' order, count or payload mismatch')
     if sfp is None:
         return dict(scope='stock ASM reception',source=src,wired=32,tdma=32,
                     generation=row['generation'],rings=rings,wdma=row['before']['ingress'],
                     ppe=row['before']['engine'],split_verified=False,
+                    token=token,request_id=ack['request_id'],binding=row['before']['binding'],
+                    receiver=local,ordered=True,hardware_fork_verified=False,
                     unicast_verified=False)
     return dict(scope='one ASM train',source=src,wdma=row['before']['sp'],
                 ppe=row['before']['ppe'],direct_gdm=3 if row['before']['mask']==0x88000 else 2,
-                sfp=32,lan=32,tdma=32,released=True,unicast_verified=False)
+                sfp=32,lan=32,tdma=32,released=True,hardware_fork_verified=False,unicast_verified=False)
 
 
 if __name__=='__main__':
@@ -333,9 +358,12 @@ if __name__=='__main__':
         elif args.cmd=='receive':
             receive(args.local,args.source,args.role)
         else:
+            def unique(pairs):
+                check(len(dict(pairs))==len(pairs),'duplicate JSON key')
+                return dict(pairs)
             def read(path):
                 with open(path,encoding='utf8') as f:
-                    return [json.loads(line) for line in f]
+                    return [json.loads(line,object_pairs_hook=unique) for line in f]
             files=[read(x) for x in args.files]
             if args.cmd=='compare-stock':
                 files.insert(1, None)

@@ -118,14 +118,34 @@ t.update(asm_source=asm.selector(src), mode='stock')
 t['window']['asm_copy'] = t['window'].pop('unicast_copy')
 assert seq.ring_status(t) == 'mismatch'
 t['window']['train_rings'][3] = t['asm_source']
-binding = dict(backend=1, armed=0, owned=0, fault=0, split=0, restore=0, bound=0,
+binding = dict(error=0, backend=1, armed=0, owned=0, fault=0, split=0, restore=0, bound=0,
                stock=1, members=1, ingress=8, target=10, sender=0xc0a81408, engine=0,
                index=1, binding=1, mdb=1, epoch=1)
 t.update(before=binding, after=binding)
 sent = [dict(x, source=src) for x in tx]
 seen = [dict(x, source=src, local='192.168.20.9', role='wired') for x in rx]
+seen.append(dict(state='closed',source=src,local='192.168.20.9',role='wired',count=32,elapsed_ms=50000,quiet_ms=500))
 result = asm.compare(sent, None, seen, [ack, progress, t])
 assert not result['unicast_verified'] and not result['split_verified']
+assert result['ordered'] and not result['hardware_fork_verified']
+for bad in (seen[:-1], seen[:-1]+[seen[0],seen[-1]], seen[1:], seen[::-1],
+            seen[:-1]+[dict(seen[-1],elapsed_ms=49999)],
+            seen[:-1]+[dict(seen[-1],quiet_ms=499)],
+            [dict(seen[0],seq=False)]+seen[1:],
+            [dict(seen[0],sha256='0'*64)]+seen[1:]):
+    try:
+        asm.compare(sent,None,bad,[ack,progress,t])
+    except ValueError:
+        continue
+    raise AssertionError('invalid receiver passed')
+for change in (dict(binding=2),dict(error=1),dict(backend=True),dict(armed=False),
+               dict(target=11),dict(members=2),dict(mdb=2)):
+    try:
+        asm.compare(sent,None,seen,[ack,progress,dict(t,after=dict(binding,**change))])
+    except ValueError:
+        continue
+    raise AssertionError(change)
+print('PASS stock listener completion, duplicate, order, payload, ownership and binding changes')
 t['window']['train_rings'][3] ^= 1
 try:
     asm.compare(sent, None, seen, [ack, progress, t])
@@ -134,3 +154,71 @@ except ValueError:
 else:
     raise AssertionError('wrong multicast source accepted')
 print('PASS S07 ring correlation, age, legacy, endpoints and independent ASM source')
+
+# Replay the actual CLI with no network or device dependency.
+import subprocess
+import tempfile
+with tempfile.TemporaryDirectory() as work:
+    path=Path(work)/'upload.json'
+    evidence=dict(sender=tx,receiver=rx,ack=ack,progress=progress,
+                  request=ack['request_id'],seal=row)
+    for code,change in [(0,{}),(2,dict(receiver=[])),(2,dict(receiver=rx[::-1])),
+                        (2,dict(receiver=rx+[rx[-1]])),(2,dict(request='3'*32)),
+                        (2,dict(progress=None)),(2,dict(seal=dict(row,window={}))),
+                        (1,dict(sender=tx[:-1]))]:
+        path.write_text(json.dumps(dict(evidence,**change)))
+        proc=subprocess.run([sys.executable,'-B',ROOT/'tools/s07/mac-tdma.py','--replay',path],
+                            text=True,capture_output=True)
+        assert proc.returncode==code,(proc.returncode,proc.stderr)
+        if code!=1:
+            result=json.loads(proc.stdout)
+            assert result['train_matches']==(code==0) and not result['hardware_fork_verified']
+print('PASS offline unicast CLI replay including loss, duplicate, order, mixed window and missing ring receipt')
+
+# Exercise receive() through the timeout, without binding a real socket.
+from unittest.mock import patch
+import socket
+clock=[0]
+packets=[(seq.packet(token,i),(src,asm.SPORT)) for i in range(32)]
+def read_datagram(size):
+    if packets:
+        clock[0]+=0.005
+        return packets.pop(0)
+    clock[0]=50
+    raise socket.timeout
+records=[]
+with patch('socket.socket') as make, patch.object(asm,'emit',records.append), \
+     patch.object(asm.time,'monotonic',lambda:clock[0]), \
+     patch.object(asm.time,'monotonic_ns',lambda:int(clock[0]*10**9)):
+    make.return_value.__enter__.return_value.recvfrom.side_effect=read_datagram
+    asm.receive('192.168.20.9',src,'wired')
+assert records[:-1]==seen[:-1] and records[-1]['count']==32
+assert records[-1]['elapsed_ms']==50000 and records[-1]['quiet_ms']>=49839
+print('PASS actual multicast listener with synthetic socket and monotonic clock')
+
+stats=dict(ps_session='test',npu_milli=19000,rx_observer='sampled',
+           tdma_rx=dict(generation=1,stride=1),reduced=False,limited=False)
+peak=94999
+def reading(*,all_cores):
+    assert all_cores is True
+    return 19000,peak
+service=dict(load_sample=reading,service=lambda:('monitor',1),pair_active=lambda:False,dma_reserved=lambda:False,
+             current_sample=lambda pid:dict(source='lan',age_ms=1,stats=stats))
+assert asm.healthy(service)=='test'
+for flag in (True, None, 0):
+    stats['reduced']=flag
+    try:
+        asm.healthy(service)
+    except ValueError:
+        continue
+    raise AssertionError('unconfirmed load guard accepted')
+print('PASS stock ASM rejects throttled and missing load guards')
+
+stats['reduced']=False
+for peak in (95000,100000,None,True,-1):
+    try:
+        asm.healthy(service)
+    except ValueError:
+        continue
+    raise AssertionError('unsafe core peak accepted')
+print('PASS stock ASM requests all cores and rejects high or unknown peaks')
