@@ -129,7 +129,7 @@ def request_for(src, passive, listeners, salt):
     return nonce(hashlib.sha256(key.encode('ascii')).hexdigest()[:32])
 
 
-def router(src, passive, listeners):
+def router(src, passive, listeners, *, on_seal=None):
     check(os.geteuid()==0, 'root required')
     rpc=runpy.run_path(RPC)['train_request'].__globals__
     if 'read_train_rings' not in rpc or 'asm_source' not in rpc['train_request'].__code__.co_varnames:
@@ -165,6 +165,8 @@ def router(src, passive, listeners):
             healthy(rpc,session)
             result=rpc['train_request'](asm_source=selector(src))
             check(result.get('asm_source')==selector(src),'not an ASM observation')
+            if on_seal is not None:
+                result['cooperation']=on_seal(result)
             healthy(rpc,session)
             end=get_state()
             stock_binding(end,src)
@@ -197,6 +199,8 @@ def router(src, passive, listeners):
             # 1:1 window has opened and a fresh load check has succeeded.
             result=rpc['train_request'](asm_source=selector(src))
             check(result.get('asm_source')==selector(src),'not an ASM observation')
+            if on_seal is not None:
+                result['cooperation']=on_seal(result)
             healthy(rpc,session)
             end=get_state()
             plan(end,src)
@@ -210,6 +214,13 @@ def router(src, passive, listeners):
                 if not any(final[k] for k in ('armed','owned','split','restore')):
                     break
                 time.sleep(.05)
+        if on_seal is not None:
+            # Keep the final hardware-provider readback alongside the
+            # cooperative receipt. Never credit a different session.
+            ordinary(final)
+            check(final['epoch'] == state['epoch'], 'cleanup session changed')
+            result['cleanup'] = {k:final[k] for k in
+                ('backend','armed','owned','split','restore','bound','error','fault','epoch')}
         emit(dict(result, before=state, after=end, released=True, listener_salt=salt))
 
 
