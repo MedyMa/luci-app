@@ -17,7 +17,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r38' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r58' });
 		stylesheetReady = new Promise(resolve => {
 			const timer = setTimeout(() => {
 				link.onload = link.onerror = null;
@@ -626,15 +626,19 @@ function settingsHelp(id, title, notes) {
 		trigger.setAttribute('aria-expanded', 'true');
 		if (!preview) return;
 		body.dataset.preview = '';
+		// Narrow fields stack the input below the label. Use the inline help slot.
+		const field = trigger.closest('.uf-field');
+		if (field && window.matchMedia('(max-width: 700px)').matches) return;
 		// Measure in the scrollable area so the balloon avoids both the footer and clipped edges.
 		body.dataset.side = 'below';
 		const bounds = trigger.closest('.uf-settings-content, .uf-direct-form').getBoundingClientRect();
 		const anchor = trigger.getBoundingClientRect(), host = body.offsetParent;
 		const origin = host.getBoundingClientRect(), box = body.getBoundingClientRect();
-		let top = anchor.bottom + 3;
+		const row = field ? field.getBoundingClientRect() : anchor;
+		let top = row.bottom + 4;
 		if (top + box.height > bounds.bottom - 4) {
-			if (anchor.top - 3 - box.height < bounds.top + 4) { delete body.dataset.side; return; }
-			top = anchor.top - 3 - box.height;
+			if (row.top - 4 - box.height < bounds.top + 4) { delete body.dataset.side; return; }
+			top = row.top - 4 - box.height;
 			body.dataset.side = 'above';
 		}
 		const left = Math.max(0, Math.min(anchor.left - origin.left, host.clientWidth - box.width));
