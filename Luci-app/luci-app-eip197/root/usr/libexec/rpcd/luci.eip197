@@ -20,7 +20,7 @@ MODULE = '/lib/modules/' + os.uname().release + '/crypto-eip-inline.ko'
 POLICY = '/var/run/mtk-trojan-tx'
 TLS_STAT = '/proc/net/tls_stat'
 TX_MODES = ('native', 'batch', 'ktls', 'eip')
-METHODS = {'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
+METHODS = {'core': {}, 'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
 FIRMWARE = {
     'firmware_eip207_ifpp.bin': 'b7eb80a457997fb0a99772a97515f2d79e41898deaed1a2467544ec620794fa0',
     'firmware_eip207_ipue.bin': '4ee08782f2f5c92eb40ed5d4b7ad3f2a5bae8b1ee913de52d12e9d1465d66e52',
@@ -308,40 +308,125 @@ def clear_guard():
         sync_etc()
 
 
-def supports_policy(path, seen):
-    # The policy reader and its kTLS success message are part of the MTK
-    # implementation, not upstream sing-box. This is not a signature check.
-    markers = (POLICY.encode(), b'Trojan kTLS TX active')
-    overlap = max(map(len, markers)) - 1
+# Static markers describe the selected executable, never live offload.
+CORE_TX = (POLICY.encode(), b'Trojan kTLS TX active')
+CORE_RX = {b'Trojan kTLS RX active': 'tcp', b'MTK-WS-RX/2': 'ws', b'MTK-GRPCLite-RX/1': 'grpc'}
+CORE_LIMIT = 192 << 20
+
+
+def core_identity(st):
+    if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111 or not 0 < st.st_size <= CORE_LIMIT:
+        raise ValueError
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def missing_markers(f, size, readers, deadline=None):
+    if f.read(4) != b'\x7fELF':
+        raise ValueError
+    wanted = CORE_TX + tuple(readers)
+    overlap = max(map(len, wanted)) - 1
+    tail = b''
+    remaining = size - 4
+    while remaining > 0 and wanted:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError
+        chunk = f.read(min(remaining, 256 << 10))
+        if not chunk:
+            raise ValueError
+        remaining -= len(chunk)
+        chunk = tail + chunk
+        wanted = tuple(m for m in wanted if m not in chunk)
+        tail = chunk[-overlap:]
+    return wanted
+
+
+def supports_policy(path, seen, missing=None):
     try:
         with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111 or not 0 < st.st_size <= 192 << 20:
-                return False
-            identity = (st.st_dev, st.st_ino)
-            if identity in seen:
+            dev, ino, size, _ = core_identity(os.fstat(f.fileno()))
+            if (dev, ino) in seen:
                 return True
-            if f.read(4) != b'\x7fELF':
+            absent = missing_markers(f, size, CORE_RX if missing is not None else ())
+            if any(m in absent for m in CORE_TX):
                 return False
-            tail = b''
-            remaining = st.st_size - 4
-            while remaining > 0:
-                chunk = f.read(min(remaining, 256 << 10))
-                if not chunk:
-                    return False
-                remaining -= len(chunk)
-                chunk = tail + chunk
-                markers = tuple(m for m in markers if m not in chunk)
-                if not markers:
-                    seen.add(identity)
-                    return True
-                tail = chunk[-overlap:]
-    except OSError:
-        pass
-    return False
+            if missing is not None:
+                missing.update(CORE_RX[m] for m in absent)
+            seen.add((dev, ino))
+            return True
+    except (OSError, ValueError):
+        return False
 
 
-def compatible_core():
+def core_images():
+    # Prefer the binaries in memory over an on-disk upgrade. Never accept a
+    # caller-selected path or expose paths, command lines or process IDs.
+    paths = []
+    with os.scandir('/proc') as entries:
+        count = 0
+        for ent in entries:
+            if not ent.name.isdecimal():
+                continue
+            count += 1
+            if count > 512:
+                raise OverflowError
+            name = read(ent.path + '/comm', 128)
+            if name in (b'sing-box\n', b'singbox\n'):
+                paths.append(ent.path + '/exe')
+            elif not name and os.path.exists(ent.path):
+                raise OSError
+    source = 'running' if paths else 'installed'
+    if not paths:
+        paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
+    images = {}
+    for path in paths:
+        images.setdefault(core_identity(os.stat(path)), path)
+    return source, images
+
+
+def check_core():
+    # Explicit read only. Bound total work and keep this lock independent
+    # of the driver's policy lock. Do not retain scan results on the router.
+    try:
+        with open(__file__, 'rb') as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + 2
+            source, images = core_images()
+            if not images:
+                return dict(ok=False, error='absent')
+            if len(images) > 4 or sum(k[2] for k in images) > CORE_LIMIT:
+                raise OverflowError
+            # Keep r19's tcp (policy + TX) for older pages. A TX marker in
+            # one executable and RX in another must never make a pair.
+            hits = dict(tcp=0, tcp_duplex=0, ws=0, grpc=0)
+            for identity, path in images.items():
+                with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+                    if core_identity(os.fstat(f.fileno())) != identity:
+                        return dict(ok=False, error='changed')
+                    absent = missing_markers(f, identity[2], CORE_RX, deadline)
+                    tx_ok = not any(m in absent for m in CORE_TX)
+                    hits['tcp'] += tx_ok
+                    for marker, key in CORE_RX.items():
+                        if key == 'tcp':
+                            hits['tcp_duplex'] += tx_ok and marker not in absent
+                        else:
+                            hits[key] += marker not in absent
+            current, after = core_images()
+            if source != current or images.keys() != after.keys():
+                return dict(ok=False, error='changed')
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            return dict(ok=True, source=source, total=len(images), hits=hits)
+    except BlockingIOError:
+        return dict(ok=False, error='busy')
+    except TimeoutError:
+        return dict(ok=False, error='timeout')
+    except OverflowError:
+        return dict(ok=False, error='limit')
+    except (OSError, ValueError):
+        return dict(ok=False, error='unavailable')
+
+
+def compatible_core(missing=None):
     # Only on policy changes, never on a poll. A newly installed binary
     # cannot vouch for an older process still serving connections.
     paths = [name[:-4] + 'exe' for name in glob.glob('/proc/[0-9]*/comm')
@@ -349,10 +434,10 @@ def compatible_core():
     if not paths:
         paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
     seen = set()
-    return bool(paths) and all(supports_policy(path, seen) for path in paths)
+    return bool(paths) and all(supports_policy(path, seen, missing) for path in paths)
 
 
-def tx(mode, boot=False):
+def tx(mode, boot=False, missing=None):
     if mode in ('ktls', 'eip'):
         state = status(diagnostics=False)
         if 'tx_sw' not in state:
@@ -360,7 +445,7 @@ def tx(mode, boot=False):
         if mode == 'eip' and (state.get('tls_registered') != '1' or
                               state.get('mode') != 'auto' or state['state'] != 'ready'):
             return 'health'
-    if mode != 'native' and not compatible_core():
+    if mode != 'native' and not compatible_core(missing if mode == 'eip' else None):
         return 'core'
     previous = status(diagnostics=False)['tx_mode']
     if previous != mode:
@@ -400,7 +485,7 @@ def restore():
     return error or tx_error
 
 
-def run_locked(action, data):
+def run_locked(action, data, missing=None):
     with open(LOCK, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'restore':
@@ -408,7 +493,7 @@ def run_locked(action, data):
         if action == 'tx':
             if set(data) != {'mode'} or data['mode'] not in TX_MODES:
                 return 'invalid'
-            return tx(data['mode'])
+            return tx(data['mode'], missing=missing)
         if set(data) != {'mode', 'load'} or type(data['load']) is not bool or data['mode'] not in ('cpu', 'auto'):
             return 'invalid'
         if data['load'] and data['mode'] != 'auto':
@@ -486,6 +571,8 @@ def diagnostic_status(include_history):
 def main():
     if sys.argv[1:] == ['list']:
         return METHODS
+    if sys.argv[1:] == ['call', 'core']:
+        return check_core()
     if sys.argv[1:] == ['call', 'status']:
         try:
             args = {} if sys.stdin.isatty() else json.loads(sys.stdin.buffer.readline(1024) or b'{}')
@@ -500,7 +587,10 @@ def main():
         if not isinstance(data, dict):
             raise ValueError
         data.pop('ubus_rpc_session', None)
-        error = run_locked(sys.argv[2], data)
+        missing = set()
+        error = run_locked(sys.argv[2], data, missing)
+        if not error and missing:
+            return dict(ok=True, error='', missing_rx=sorted(missing))
     except BlockingIOError:
         error = 'busy'
     except subprocess.TimeoutExpired:

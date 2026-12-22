@@ -1,6 +1,6 @@
 .ei-page{
 	--warn:#a3450a;--bg:#fff;--ink:#18212d;--muted:#5d6877;--line:#dce2e9;--blue:#176ada;--green:#08795d;--field:#f7f8fa;
-	display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:16px;width:100%;min-width:0;max-width:1360px;margin:auto;
+	display:grid;grid-template-columns:minmax(0,1.18fr) minmax(0,1fr);gap:14px;width:100%;min-width:0;max-width:1360px;margin:auto;
 	box-sizing:border-box;container:ei / inline-size;font:400 14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;
 	color:var(--ink);font-variant-numeric:tabular-nums
 }
@@ -18,8 +18,8 @@
 .ei-page h3{width:auto;font-size:15px;font-weight:650}
 .ei-page small{color:var(--muted);font-size:12px}
 .ei-page :is(.ei-overview,.ei-card){border:1px solid var(--line);background:var(--bg);border-radius:15px}
-.ei-page .ei-overview{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:16px 20px}
-.ei-page .ei-card{padding:18px 20px}
+.ei-page .ei-overview{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 18px}
+.ei-page .ei-card{padding:16px 18px}
 .ei-page :is(.ei-row,.ei-id,.ei-controls,.ei-head-state){display:flex;align-items:center;gap:10px}
 .ei-page .ei-row{justify-content:space-between}
 .ei-page .ei-id{gap:9px}
@@ -31,9 +31,16 @@
 .ei-page .ei-info-state{color:var(--blue)}
 .ei-page .ei-warn{color:var(--warn)}
 .ei-page :is(.ei-on,.ei-info-state,.ei-warn){background:color-mix(in srgb,currentColor 12%,var(--bg))}
-.ei-page .ei-card-head{margin-bottom:12px}
-.ei-page .ei-tx .ei-head-state>span{color:var(--muted);font-size:12px}
-.ei-page .ei-setting+.ei-setting{border-top:1px solid var(--line);margin-top:17px;padding-top:16px}
+.ei-page .ei-card-head{margin-bottom:9px;flex-wrap:wrap}
+.ei-page .ei-title{position:relative;display:flex;align-items:center;gap:4px}
+.ei-page .ei-title .ei-info{position:static}
+.ei-page .ei-title .ei-tip:not([popover]){left:0;right:auto;width:min(17rem,calc(100cqw - 42px))}
+.ei-page .ei-inspect{height:28px;padding:0 5px;background:transparent;color:var(--blue);font-size:12px}
+.ei-page .ei-inspect:hover:not(:disabled){background:var(--field)}
+.ei-page .ei-policy-state{display:flex;flex-wrap:wrap;gap:3px 14px;margin-top:6px}
+.ei-page .ei-setting p:empty,.ei-page .ei-tx p:has(small:empty){display:none}
+.ei-page .ei-speed{display:flex;flex-direction:column}
+.ei-page .ei-setting+.ei-setting{border-top:1px solid var(--line);margin-top:13px;padding-top:12px}
 .ei-page :is(select,button){height:38px;padding:0 11px;border-radius:8px;margin:0;font:inherit;font-size:13px;border:1px solid var(--line);background:var(--field);color:var(--ink);cursor:pointer}
 .ei-page select{flex:1 1 140px;appearance:auto;width:100%}
 .ei-page button{background:#226bd0;color:#fff;border:0;font-weight:600;white-space:nowrap}
@@ -42,10 +49,10 @@
 .ei-page .ei-rates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;color:var(--blue);margin:0 0 10px}
 .ei-page .ei-rates>div+div{color:var(--green)}
 .ei-page .ei-rates b{display:block;font-size:clamp(18px,2vw,25px);letter-spacing:-.02em}
-.ei-page .ei-graph{display:grid;place-items:center;height:110px;color:var(--muted);font-size:12px;background:repeating-linear-gradient(var(--line) 0 1px,transparent 1px 33.333%);border-bottom:1px solid var(--line);margin-bottom:6px}
-.ei-page .ei-graph.ei-empty{height:48px;background:none;border:1px dashed var(--line);border-radius:9px}
+.ei-page .ei-graph{display:grid;place-items:center;height:110px;flex:1 0 auto;color:var(--muted);font-size:12px;background:repeating-linear-gradient(var(--line) 0 1px,transparent 1px 33.333%);border-bottom:1px solid var(--line);margin-bottom:6px}
+.ei-page .ei-graph.ei-empty{height:64px;background:var(--field);border-radius:9px;margin-bottom:0}
 .ei-page .ei-graph.ei-empty+.ei-axis{display:none}
-.ei-page .ei-graph svg{width:100%;height:110px;fill:none;stroke:var(--blue);stroke-width:2;stroke-linecap:round}
+.ei-page .ei-graph svg{width:100%;height:100%;fill:none;stroke:var(--blue);stroke-width:2;stroke-linecap:round}
 .ei-page .ei-dec{stroke:var(--green)}
 .ei-page .ei-info{position:relative;display:inline-flex}
 .ei-page summary{cursor:pointer}
@@ -59,15 +66,30 @@
 .ei-page .ei-details>summary::-webkit-details-marker{display:none}
 .ei-page .ei-details>summary:after{content:'›';margin-left:auto;color:var(--muted);font-size:20px;line-height:1;transform:rotate(90deg)}
 .ei-page .ei-details[open]>summary:after{transform:rotate(-90deg)}
-.ei-page .ei-diagnostics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;border-top:1px solid var(--line);padding:16px 20px}
-.ei-page .ei-diagnostic h3{margin-bottom:7px}
-.ei-page .ei-diagnostic .ei-row{border-top:1px solid var(--line);padding:6px 0;font-size:12px}
-.ei-page .ei-diagnostic .ei-row>span{color:var(--muted)}
-.ei-page .ei-diagnostic .ei-row>b{text-align:right}
+.ei-page .ei-details[open]>summary{border-bottom:1px solid var(--line)}
+.ei-page .ei-details [hidden]{display:none!important}
+.ei-page .ei-diagnostics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:16px 0}
+.ei-page .ei-diagnostic{padding:0 18px}
+.ei-page .ei-diagnostic+.ei-diagnostic{border-inline-start:1px solid var(--line)}
+.ei-page .ei-diagnostic h3{font-size:14px;margin-bottom:7px;display:flex;align-items:center;gap:8px}
+.ei-page .ei-diagnostic h3::before{content:"";width:3px;height:13px;border-radius:2px;background:var(--muted)}
+.ei-page .ei-diagnostic:first-child h3::before{background:var(--blue)}
+.ei-page .ei-diagnostic:nth-child(2) h3::before{background:var(--green)}
+.ei-page .ei-details .ei-row{flex-wrap:wrap;gap:2px 10px}
+.ei-page .ei-details .ei-row>b{margin-inline-start:auto;text-align:right;font-weight:600}
+.ei-page .ei-diagnostic .ei-row{padding:5px 0;font-size:13px}
+.ei-page .ei-diagnostic .ei-row:last-child{padding-bottom:0}
+.ei-page .ei-diagnostic .ei-row>span{color:var(--muted);flex:none}
+.ei-page .ei-diagnostic-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px;padding:10px 18px;background:var(--field);color:var(--muted);font-size:12px;border-radius:0 0 14px 14px}
+.ei-page .ei-sessions b{color:var(--ink)}
 .ei-page :is(summary,button,select):focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 @container ei (max-width:750px){
 	.ei-page>.ei-card{grid-column:1/-1}
-	.ei-page .ei-diagnostics{grid-template-columns:minmax(0,1fr)}
+	.ei-page .ei-diagnostics{grid-template-columns:minmax(0,1fr);padding:0 14px}
+	.ei-page .ei-diagnostic{padding:12px 0}
+	.ei-page .ei-diagnostic+.ei-diagnostic{border-inline-start:0;border-top:1px solid var(--line)}
+	.ei-page .ei-diagnostic .ei-row{padding:3px 0}
+	.ei-page .ei-details>summary,.ei-page .ei-diagnostic-foot{padding-inline:14px}
 }
 @container ei (max-width:390px){
 	.ei-page :is(.ei-card:not(.ei-details),.ei-overview){padding:13px}
@@ -75,6 +97,8 @@
 	.ei-page .ei-controls>button{flex:1 0 auto}
 	.ei-page .ei-id{gap:7px}
 	.ei-page .ei-overview,.ei-page .ei-head-state{gap:5px}
+	.ei-page .ei-card-head{gap:4px}
+	.ei-page .ei-inspect{padding-inline:2px}
 	.ei-page .ei-pill{padding:4px 8px}
 	.ei-page .ei-chip{width:34px;height:34px}
 }
@@ -87,10 +111,14 @@
 
 .ei-page .ei-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;margin-top:10px}
 .ei-page .ei-setting>small{display:block;margin-top:6px}
-.ei-page .ei-explain{margin:0 20px 8px;color:var(--muted);font-size:12px}
 .ei-page .ei-snapshot{margin-top:10px;font-size:12px;color:var(--muted)}
 .ei-page .ei-snapshot>summary{color:var(--warn)}
 .ei-page .ei-snapshot>div{white-space:pre-line;max-height:15rem;overflow:auto}
 .ei-page .ei-snapshot[hidden]{display:none!important}
-.ei-page .ei-card-head{flex-wrap:wrap}
-.ei-page .ei-card-head .ei-head-state{flex-shrink:1}
+
+/* The core report is only attached to LuCI's dialog after a manual check. */
+.ei-core-dialog .ei-core-results{margin:12px 0}
+.ei-core-dialog .ei-core-line{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #8993a633}
+.ei-core-dialog .ei-core-line b{font-weight:600}
+.ei-core-dialog .ei-found{color:#15906c}
+.ei-core-dialog .ei-missing{color:#c27527}
