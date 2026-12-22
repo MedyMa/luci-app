@@ -203,10 +203,6 @@ msgid "Running"
 msgstr "运行中"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
-msgid "Running, no traffic measured yet"
-msgstr "运行中，尚未统计到流量"
-
-#: htdocs/luci-static/resources/view/traffic/overview.js
 msgid "Collector has not produced a snapshot yet"
 msgstr "采集器尚未生成快照"
 
@@ -324,14 +320,13 @@ msgstr "已开启流量卸载：记账层只能看到转发流量的一部分，
 msgid "Attributed traffic"
 msgstr "已归属流量"
 
-# 热门客户端是本次运行的累计值，而旁边的字节列可能只覆盖所选范围，两个窗口不同。
 #: htdocs/luci-static/resources/view/traffic/overview.js
 msgid "Top client (this session)"
 msgstr "热门客户端（本次运行）"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
-msgid "the busiest client of each application is recorded for the current run, while the byte columns can cover the selected range"
-msgstr "每个应用的热门客户端记录的是本次运行的累计值，而字节列可能只覆盖所选时间范围，两者不是同一个统计窗口"
+msgid "The total uses the selected range. Each application shows its highest archived client reading."
+msgstr "合计行按所选时段统计，各应用显示小时归档中流量最高的客户端。"
 
 # 合计行的热门客户端属于该行自己的窗口：会话视图看本次运行，范围视图看归档的客户端行。
 #: htdocs/luci-static/resources/view/traffic/overview.js
@@ -862,30 +857,3 @@ msgstr "客户端统计不完整"
 
 msgid "Client data unavailable"
 msgstr "客户端数据暂不可用"
-
-msgid "Client traffic by path"
-msgstr "客户端软硬分账"
-
-msgid "Latest CT interval"
-msgstr "最近一次连接跟踪采样"
-
-msgid "No verified CT source breakdown for this interval."
-msgstr "本次采样暂无可核实的分账数据。"
-
-msgid "Partial coverage"
-msgstr "部分覆盖"
-
-msgid "CT total"
-msgstr "连接跟踪合计"
-
-msgid "Software path"
-msgstr "软件路径"
-
-msgid "PPE written to CT"
-msgstr "PPE 已回写"
-
-msgid "Unattributed path"
-msgstr "来源未知"
-
-msgid "Client gateway traffic only. PPE is included in CT. WAN is counted separately."
-msgstr "仅统计客户端经过网关的流量，已含 PPE 回写。WAN 流量独立计量。"

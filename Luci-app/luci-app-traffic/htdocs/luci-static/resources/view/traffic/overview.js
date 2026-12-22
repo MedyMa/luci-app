@@ -6,7 +6,6 @@
 
 var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
 var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus', reject: true, nobatch: true });
-var callPathTotals = rpc.declare({ object: 'luci.traffic', method: 'getPathTotals', reject: true, nobatch: true });
 var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary', reject: true, nobatch: true });
 var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', reject: true, nobatch: true, params: [ 'hours', 'cursor', 'offset' ] });
 var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', reject: true, nobatch: true, params: [ 'range' ] });
@@ -624,80 +623,6 @@ function hardwareNote(card, title, state) {
 	card.style.display = '';
 }
 
-// A gateway window is a subset of CT. Never add the global PPE diagnostic
-// (a different clock and scope) to a client, application or WAN total.
-function sourceWindow(w) {
-	if (!w || w.schema !== 1 || !['observed', 'partial'].includes(w.coverage) ||
-	    !counter(w.interval_ms) || !w.interval_ms || !counter(w.end) || !w.end ||
-	    w.end > 8640000000000 || !counter(w.remaining_ms) || !counter(w.up + w.down))
-		return false;
-	return ['up', 'down'].every(function(dir) {
-		var p = w[dir + '_sources'];
-		return p && counter(w[dir]) && counter(p.software) && counter(p.ppe_written) &&
-			counter(p.unknown) && (w.coverage !== 'observed' || !p.unknown) &&
-			p.software + p.ppe_written + p.unknown === w[dir];
-	});
-}
-
-function sourceCard() {
-	var body = el('div'), card = el('details', { 'class': 'tf-card tf-tops-card tf-ct' }, [
-		el('summary', { 'class': 'tf-tops-head' }, [
-			el('span', { 'class': 'tf-tops-title' }, [ _('Client traffic by path') ]),
-			el('span', { 'class': 'tf-tops-subtitle' }, [ _('Latest CT interval') ])
-		]), body
-	]);
-	var generation = 0, busy = false, expiry;
-	function clearSample() {
-		body.textContent = _('No verified CT source breakdown for this interval.');
-	}
-	function reset() {
-		generation++;
-		clearTimeout(expiry);
-		busy = false;
-		body.textContent = _('Loading…');
-	}
-	function read() {
-		if (!card.open || document.hidden || !card.isConnected || busy) return;
-		var id = generation, started = performance.now();
-		busy = true;
-		return timed(callPathTotals).catch(function() { return null; }).then(function(w) {
-			if (id !== generation || !card.isConnected) return;
-			busy = false;
-			clearTimeout(expiry);
-			var left = sourceWindow(w) ? w.remaining_ms - (performance.now() - started) : 0;
-			if (left <= 0) return clearSample();
-			expiry = setTimeout(clearSample, left);
-			var up = w.up_sources, down = w.down_sources;
-			function metric(label, up, down) {
-				return el('div', { 'class': 'tf-tops-metric' }, [
-					el('span', { 'class': 'tf-tops-label' }, [ label ]),
-					el('b', { 'class': 'tf-tops-value' }, [ fmtBytes(up + down) ]),
-					el('small', { 'class': 'tf-tops-note' }, [ '↑ ' + fmtBytes(up) + '  ↓ ' + fmtBytes(down) ])
-				]);
-			}
-			var note = lastSeen(w.end * 1000) + ' · ' + (w.interval_ms / 1000).toFixed(1) + ' s';
-			if (w.coverage === 'partial') note += ' · ' + _('Partial coverage');
-			dom.content(body, [
-				el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
-					metric(_('CT total'), w.up, w.down),
-					metric(_('Software path'), up.software, down.software),
-					metric(_('PPE written to CT'), up.ppe_written, down.ppe_written),
-					metric(_('Unattributed path'), up.unknown, down.unknown)
-				]),
-				el('small', { 'class': 'tf-tops-note' }, [ note + ' · ' + _('Client gateway traffic only. PPE is included in CT. WAN is counted separately.') ])
-			]);
-		});
-	}
-	// No additional RPC on first paint or while the breakdown is closed.
-	card.addEventListener('toggle', function() { reset(); read(); });
-	document.addEventListener('visibilitychange', function visible() {
-		if (!card.isConnected) return document.removeEventListener('visibilitychange', visible);
-		reset(); read();
-	});
-	poll.add(read, 10);
-	return card;
-}
-
 function hardwareCard(title) {
 	var card = el('details', { 'class': 'tf-card tf-tops-card' });
 	card.open = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 52rem)').matches);
@@ -1026,11 +951,7 @@ function makeRow(name, bucket, child, grouped) {
 		total: el('td', { 'class': 'tf-num tf-total' }),
 		down:  el('td', { 'class': 'tf-num tf-down' }),
 		up:    el('td', { 'class': 'tf-num tf-up' }),
-		/* the cell says which window its figure belongs to: the recorded top
-		 * client is a current-run reading, the byte columns beside it may cover
-		 * the selected range */
-		top:   el('td', { 'class': 'tf-top',
-			'title': _('the busiest client of each application is recorded for the current run, while the byte columns can cover the selected range') }),
+		top:   el('td', { 'class': 'tf-top' }),
 		clients: el('td', { 'class': 'tf-num' })
 	};
 	var tr = el('tr', { 'class': (bucket ? 'tf-isbucket ' : '') +
@@ -1060,12 +981,7 @@ function updateRow(row, a, total, topScope) {
 	var topText = '—';
 	if (a.top) {
 		var tb = a.top_bytes || 0;
-		/* The recorded top client is a current-run figure while this row's own
-		 * bytes can cover the selected range (the archive stores the session
-		 * counters a range view cannot reconcile).  A ratio taken across the two
-		 * windows is not a share, so above 100% it is left off rather than
-		 * printed - 2458.0% in a 总量 column beside "30 MiB" is what it looked
-		 * like on a real page. */
+		// Hourly leaders cannot establish a client's share of the whole range.
 		topText = clientName(a.top) + (topScope === 'range' ? '' :
 			' ' + fmtBytes(tb) + (!a.limited && a.bytes && tb <= a.bytes
 				? ' (' + (100 * tb / a.bytes).toFixed(1) + '%)' : ''));
@@ -1419,7 +1335,6 @@ return view.extend({
 			statCard,
 			this.topsCardEl,
 			this.mirrorCard,
-			sourceCard(),
 
 			/* The composition sits above the table rather than beside it: the two
 			 * were a flexible two-column row, and below the tablet breakpoint that
@@ -1463,16 +1378,7 @@ return view.extend({
 						el('th', { 'class': 'tf-num' }, [ _('Total traffic') ]),
 						el('th', { 'class': 'tf-num' }, [ _('Received') ]),
 						el('th', { 'class': 'tf-num' }, [ _('Sent') ]),
-						/* The per-application client figure is recorded for the
-						 * current run - the archive keeps the correlation it was
-						 * built from, which is the session counters - while the
-						 * byte columns beside it can cover the selected range.  The
-						 * column says which window it belongs to, because a
-						 * percentage taken across the two is what printed 114.7%
-						 * and 2458% on a real page. */
-						el('th', { 'class': 'tf-top-h',
-							'title': _('the busiest client of each application is recorded for the current run, while the byte columns can cover the selected range') },
-							[ _('Top client (this session)') ]),
+						this.topHead = el('th', { 'class': 'tf-top-h' }, [ _('Top client') ]),
 						this.clientsHead = el('th', { 'class': 'tf-num' }, [ _('Client count') ])
 					]) ]),
 					this.rowsEl
@@ -1844,7 +1750,7 @@ return view.extend({
 		this.archiveEmpty = false;
 		this.lastSig = null;
 		this.lastDrawStats = this.lastDrawItems = null;
-		this.sumBits = this.lastItems = [];
+		this.sumBits = [];
 		this.drawDiag([]);
 		this.listCardEl.hidden = this.donutCardEl.hidden = true;
 		setText(this.totalEl, '—');
@@ -1905,7 +1811,7 @@ return view.extend({
 		if (!pts.length) {
 			var empty = el('div', { 'class': 'tf-chart-empty' }, [ _('No samples yet') ]);
 			this.chartEl.appendChild(empty);
-			this.chartNote.textContent = meta.label + ' · ' + iv + 's';
+			this.chartNote.textContent = _(meta.label) + ' · ' + iv + 's';
 			return;
 		}
 
@@ -1952,7 +1858,7 @@ return view.extend({
 			if (s.client_coverage === 'limited') notes.push(_('Client coverage limited'));
 			else if (s.client_coverage === 'unavailable') notes.push(_('Client data unavailable'));
 		}
-		else if (s) this.drawStatus(s, this.lastItems || []);
+		else if (s) this.drawStatus(s);
 		else this.renderStrip();
 		if (this.summaryState && notes.indexOf(this.summaryState) < 0)
 			notes.push(this.historyAt ? _('State') + ' · ' + this.summaryState : this.summaryState);
@@ -2144,7 +2050,7 @@ return view.extend({
 	 * collector.  Without it an empty page is a dead end: the reader cannot tell
 	 * "no traffic yet" from "the service is not running" or "the query log path
 	 * is wrong". */
-	drawStatus: function(s, items, sessionScope) {
+	drawStatus: function(s) {
 		var now = Math.floor(Date.now() / 1000);
 		var at = Number(s.collected_at) || 0;
 		var age = at ? (now - at) : -1;
@@ -2162,9 +2068,6 @@ return view.extend({
 		else if (iv && age > iv * 3 + 15) {
 			state = _('Snapshot is stale') + ' (' + age + 's)';
 			warn = true;
-		}
-		else if (!items.length) {
-			state = _('Running, no traffic measured yet');
 		}
 		else {
 			state = _('Running');
@@ -2318,14 +2221,12 @@ return view.extend({
 			};
 		}).filter(hasTraffic);
 
-		this.lastItems = items;
-
 		/* The status strip is drawn before the early return below, on purpose.
 		 * Its whole job is to say when the snapshot stopped arriving, and the
 		 * signature does not change while the collector is stuck - so skipping
 		 * it would mean the page never gets to say "stale", and a dead collector
 		 * would look exactly like a quiet network. */
-		this.drawStatus(s, items, true);
+		this.drawStatus(s);
 
 		/* The collector writes a snapshot every interval while the page polls
 		 * twice as often, so half the refreshes have nothing new in them: skip
@@ -2482,8 +2383,6 @@ return view.extend({
 			return agg[k];
 		}).filter(hasTraffic)
 		  .sort(function(a, b) { return b.bytes - a.bytes; });
-		/* the status strip is drawn by refresh() from these, in either mode */
-		this.lastItems = items;
 
 		var total = items.reduce(function(s, a) { return s + a.bytes; }, 0);
 		var gd = items.reduce(function(s, a) { return s + a.down; }, 0);
@@ -2589,6 +2488,12 @@ return view.extend({
 	draw: function(items, stats) {
 		this.lastDrawItems = items;
 		this.lastDrawStats = stats;
+		if (this.topHead) {
+			setText(this.topHead, stats.topScope === 'range' ? _('Top client') : _('Top client (this session)'));
+			this.topHead.setAttribute('title', stats.topScope === 'range'
+				? _('The total uses the selected range. Each application shows its highest archived client reading.')
+				: _('Top client (this session)'));
+		}
 		if (this.clientsHead) {
 			setText(this.clientsHead, stats.topScope === 'range' ? _('Peak clients/hour') : _('Client count'));
 			this.clientsHead.setAttribute('title', stats.topScope === 'range'
@@ -2752,11 +2657,6 @@ return view.extend({
 		setText(this.grandRow.cells.down, fmtBytes(stats.down));
 		setText(this.grandRow.cells.up, fmtBytes(stats.up));
 		setText(this.grandRow.cells.top, stats.topText || '—');
-		/* The grand row's client belongs to the window the row itself describes -
-		 * the current run in the session view, the selected range in a ranged one
-		 * (the archived client rows) - while the per-application cells above it
-		 * are always the current run.  The column says which one, and so does the
-		 * cell, so neither window is read as the other. */
 		this.grandRow.cells.top.setAttribute('title', stats.topScope === 'range'
 			? _('the busiest client of the selected range, from the archived client rows')
 			: _('the busiest client overall, for the current run'));
@@ -2826,11 +2726,15 @@ return view.extend({
 		}
 
 		if (this.listCardEl) this.listCardEl.hidden = false;
-		if (!apps.length && !this.emptyRow) {
-			this.emptyRow = el('tr', {}, [ el('td', { 'colspan': 6, 'class': 'tf-empty' }, [ _('No traffic recorded yet.') ]) ]);
-			this.rowsEl.appendChild(this.emptyRow);
+		// An empty application list can still have a nonzero WAN total.
+		if (!apps.length && total === 0) {
+			if (!this.emptyRow) {
+				this.emptyRow = el('tr', {}, [ el('td', { 'colspan': 6, 'class': 'tf-empty' }) ]);
+				this.rowsEl.appendChild(this.emptyRow);
+			}
+			setText(this.emptyRow.firstChild, exact ? _('No traffic recorded yet.') : _('No samples yet'));
 		}
-		else if (apps.length && this.emptyRow) {
+		else if (this.emptyRow) {
 			if (this.emptyRow.parentNode) this.emptyRow.parentNode.removeChild(this.emptyRow);
 			this.emptyRow = null;
 		}
@@ -2846,10 +2750,7 @@ return view.extend({
 		 * application, so it carries no icon: it lines up with 所有流量 instead,
 		 * the other row that is about the total rather than about one app.
 		 *
-		 * Its 下载/上传 split is derived from the total's so that all three byte
-		 * columns reconcile exactly.  The split itself is not something the
-		 * accounting knows - these are the bytes that were never attributed - and
-		 * a dash in the two columns would have been honest but left them short. */
+		 * Only split it by direction when both differences reconcile. */
 		if (unattrBytes > 0) {
 			if (!this.unattrRow) {
 				var uc = {
@@ -2869,17 +2770,14 @@ return view.extend({
 					cells: uc
 				};
 			}
-			var uDown = Math.max(stats.down - shareDown, 0);
-			var uUp = Math.max(stats.up - shareUp, 0);
-			/* the two remainders are the total's remainder whenever the attributed
-			 * sum sits inside the total, which is what it does by construction;
-			 * the clamp above is what could stop them adding up, and the row must
-			 * not contradict its own total cell, so 上传 carries that difference */
-			if (uDown + uUp !== unattrBytes) uUp = Math.max(unattrBytes - uDown, 0);
+			var uDown = stats.down - shareDown, uUp = stats.up - shareUp;
+			// WAN and attributed samples can straddle a window boundary.
+			// Never move a discrepancy from one direction to the other.
+			var balanced = counter(uDown) && counter(uUp) && uDown + uUp === unattrBytes;
 			setText(this.unattrRow.cells.total, fmtBytes(unattrBytes) + ' (' +
 				shareLabel(unattrBytes, total) + ')');
-			setText(this.unattrRow.cells.down, fmtBytes(uDown));
-			setText(this.unattrRow.cells.up, fmtBytes(uUp));
+			setText(this.unattrRow.cells.down, balanced ? fmtBytes(uDown) : '—');
+			setText(this.unattrRow.cells.up, balanced ? fmtBytes(uUp) : '—');
 			setText(this.unattrRow.cells.top, '—');
 			setText(this.unattrRow.cells.clients, '—');
 			var firstApp = order.length ? self.rowCache[order[0]].tr : null;
@@ -3202,7 +3100,7 @@ function injectCss() {
 
 		/* Status, four core readings, and two rows of auxiliary information. */
 		'.tf-page .tf-stat-card{padding:.95rem 1.2rem;}',
-		'.tf-page .tf-stat-strip{display:flex;flex-wrap:wrap;align-items:center;gap:32px;}',
+		'.tf-page .tf-stat-strip{display:flex;flex-wrap:wrap;align-items:center;gap:16px;}',
 		'.tf-page .tf-stat-state{position:relative;flex:0 0 144px;padding-right:1.2rem;}',
 		'.tf-page .tf-stat-state:after,.tf-page .tf-stat-meta:before{content:"";position:absolute;top:0;bottom:0;width:1px;',
 		'background:var(--tf-line);opacity:.45;pointer-events:none;}',
@@ -3212,7 +3110,6 @@ function injectCss() {
 		'.tf-page .tf-stat-cap{font-size:.75rem;color:var(--tf-dim);}',
 		'.tf-page .tf-stat-val{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}',
 		'.tf-page .tf-stat-state .tf-stat-cap{display:none;}',
-		'.tf-page .tf-stat-state .tf-stat,.tf-page .tf-stat-refresh{position:relative;top:-.5rem;}',
 		'.tf-page .tf-stat-state .tf-stat-val{display:inline-flex;align-items:center;align-self:flex-start;gap:.45rem;',
 		'background:rgba(38,194,129,.11);border-radius:999px;padding:.3rem .7rem;font-size:1rem;white-space:normal;}',
 		'.tf-page .tf-stat-state .tf-stat-val:before{content:"";display:inline-block;width:.5rem;height:.5rem;flex:none;',
@@ -3223,8 +3120,8 @@ function injectCss() {
 		'.tf-page .tf-stat-metrics{display:grid;grid-template-columns:repeat(4,120px);gap:28px;text-align:center;flex:1 0 564px;}',
 		'.tf-page .tf-stat-metrics .tf-stat{align-items:center;}',
 		'.tf-page .tf-stat-metrics .tf-stat-val{font-size:1.55rem;font-weight:700;line-height:1.2;}',
-		'.tf-page .tf-stat-meta{position:relative;display:grid;grid-template-columns:32px 70px 78px 92px minmax(max-content,1fr);gap:.35rem 10px;',
-		'padding-left:1.15rem;align-items:baseline;flex:0 0 456px;margin-left:auto;}',
+		'.tf-page .tf-stat-meta{position:relative;display:grid;grid-template-columns:32px 62px 74px 84px minmax(max-content,1fr);gap:.35rem 10px;',
+		'padding-left:1.15rem;align-items:baseline;flex:0 0 408px;margin-left:auto;}',
 		'.tf-page .tf-stat-meta .tf-stat{display:contents;}',
 		'.tf-page .tf-stat-meta .tf-stat-cap{font-size:.75rem;white-space:nowrap;}',
 		'.tf-page .tf-stat-meta .tf-stat-val{font-size:.7rem;}',
