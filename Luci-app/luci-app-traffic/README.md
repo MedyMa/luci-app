@@ -209,7 +209,7 @@ device and prefix are detected automatically. The package requires
 
 ## Versioning
 
-Package revisions increment `PKG_RELEASE` within the 2.0.0 line. The build
+Package revisions increment `PKG_RELEASE` within the 2.0.1 line. The build
 injects the complete version into the collector and the status strip.
 
 ## Configuration
@@ -221,13 +221,13 @@ injects the complete version into the collector and the status strip.
 | `identification` | `auto` | `auto`, `adguard` or `independent` |
 | `querylog` | auto | AdGuard Home's `querylog.json` |
 | `dnsmasq_log` | auto | dnsmasq's query log, automatic mode only |
-| `lan4` / `lan6` | auto | IPv4 text prefix and IPv6 CIDRs (space-separated). Legacy manual IPv6 hextet prefixes remain supported. |
+| `lan4` / `lan6` | auto | Auto uses all valid LAN address prefixes. Manual lists accept space-separated IPv4 or IPv6 CIDRs and legacy text prefixes. |
 | `self` | auto | the box's own LAN addresses (space-separated); their flows are tunnel traffic, not a client |
 | `accounting` | `auto` | per-host nftables counters for the client totals; `0` falls back to conntrack alone |
 | `appmap` | `/etc/traffic/apps.tsv` | the application catalogue |
 | `retention_days` | `7` | how much hourly history to keep |
-| `top_apps` / `top_clients` | `50` / `20` | how many entries the snapshot carries |
-| `resolve_interval` | `30` | minimum seconds between catalogue reads (see below) |
+| `top_apps` / `top_clients` | `300` / `20` | how many entries the snapshot carries |
+| `resolve_interval` | `30` | batch interval for new names without matching traffic |
 | `dnsmap_max` | `50000` | upper bound on the `(client, host, ip)` map |
 | `purge_size_mb` | `100` | history is dropped when the data directory passes this size (see below) |
 
@@ -318,11 +318,15 @@ host names, 400 applications):
 | `write_summary` | small | the heaviest N are selected inside awk, so no `sort`/`head` pipeline is spawned |
 | `resolve_names` | rare | reads the 786 KB catalogue only for host names never seen before |
 
-The catalogue is the one genuinely large thing, and it is read **once per new
-host name**, never per poll. Host names it has seen wait out `resolve_interval`
-(30 s) before a second look — except while the page is open, when the page calls
-`resolveNow` and the collector drops the wait, so a name that just appeared is
-resolved within a poll. Nobody watching, no cost.
+Uncached names matching measured traffic can trigger one catalogue lookup
+per batch, even with the page closed. Other new names wait for the next
+`resolve_interval` or an explicit `resolveNow` request. Unresolved names
+fall back to the available protocol evidence.
+
+For dual-stack clients, a DNS observation can follow a client between IPv4
+and IPv6 only when two consecutive LAN neighbour snapshots agree on the
+same MAC and the DNS answer is still valid. Leases alone do not establish
+this link. Ambiguous names do not receive site-level attribution.
 
 **On the page**, the DOM is updated rather than rebuilt. A refresh reuses the
 row it already has for each application and only writes the cells whose text

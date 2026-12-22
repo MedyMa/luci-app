@@ -55,10 +55,11 @@ mono=$live_ms
 # that the meter is timed against.  publish_live_env writes each key exactly
 # once.  SELF holds a space-separated address list, and it survives because the
 # separator below is `=` alone.
-LAN4=; LAN6=; VETO6=; SELF=; SOURCE=; TABLE=; WAN_IF=
+LAN4=; VETO4=; LAN6=; VETO6=; SELF=; SOURCE=; TABLE=; WAN_IF=
 while IFS='=' read -r key value; do
 	case "$key" in
 	LAN4)   LAN4=$value ;;
+	VETO4)  VETO4=$value ;;
 	LAN6)   LAN6=$value ;;
 	VETO6)  VETO6=$value ;;
 	SELF)   SELF=$value ;;
@@ -131,11 +132,13 @@ nft_sum() { # nft_sum <chain>
 	# A failed/partial read is unavailable, not a new counter value of zero.
 	# Keep the old baseline so recovery spans the whole missed interval.
 	snapshot=$(timeout 2 nft list chain $TABLE "$1" 2>/dev/null) || return 1
-	printf '%s\n' "$snapshot" | awk -v lan6="$LAN6" -v veto6="$VETO6" -v own=" $SELF " "$(cat "$SELF_DIR/lan6.awk")"'
+	printf '%s\n' "$snapshot" | awk -v lan4="$LAN4" -v veto4="$VETO4" -v lan6="$LAN6" -v veto6="$VETO6" -v own=" $SELF " "$(cat "$SELF_DIR/lan6.awk")"'
 		{
 			for (i = 1; i <= NF; i++) {
-				if (($i=="saddr" || $i=="daddr") && index($(i+1),":") &&
-				    (!lan($(i+1)) || index(own," " full6($(i+1)) " "))) next
+				if ($i=="saddr" || $i=="daddr") {
+					a=index($(i+1),":") ? full6($(i+1)) : $(i+1)
+					if (!lan(a) || index(own," " a " ")) next
+				}
 				if ($i=="bytes") s += $(i+1)
 			}
 		}
@@ -170,7 +173,7 @@ sample_ct() {
 	# pure fiction on a busy router.  The first sample only writes the baseline.
 	[ -s "$STATE" ] || first=1
 	cur=$(awk -v state="$STATE" -v newst="$STATE_DIR/live.flows.new" \
-	    -v lan4="$LAN4" -v lan6="$LAN6" -v veto6="$VETO6" -v selfip="$SELF" "$(cat "$SELF_DIR/lan6.awk")"'
+	    -v lan4="$LAN4" -v veto4="$VETO4" -v lan6="$LAN6" -v veto6="$VETO6" -v selfip="$SELF" "$(cat "$SELF_DIR/lan6.awk")"'
 	BEGIN {
 		n = split(selfip, sp, " ")
 		for (i = 1; i <= n; i++) if (sp[i] != "") isself[sp[i]] = 1
@@ -204,7 +207,7 @@ sample_ct() {
 		# without it continue to supply the original resettable counters.
 		if (nt == 2 && !badtotal) { b1 = tb1; b2 = tb2 }
 		# a flow between two LAN hosts is not internet traffic
-		if (conflict6(src) || conflict6(dst) || (lan(src) && lan(dst))) next
+		if (conflict(src) || conflict(dst) || (lan(src) && lan(dst))) next
 		# direction: the bytes a client sent are up, what it received is down.
 		# The second bytes= is the reply direction, so it belongs to the other
 		# side.  A flow whose client end is the router address itself is not
@@ -269,12 +272,12 @@ elif [ "${TRAFFIC_LIVE_WAN_ONLY:-1}" = 1 ]; then
 else
 	# An address-set change can bring back old rule totals. Rebase the
 	# optional CLI fallback only, never reset the WAN counter history.
-	scope="$SOURCE|$LAN6|$SELF|$VETO6"
+	scope="$SOURCE|$LAN4|$VETO4|$LAN6|$SELF|$VETO6"
 	if [ "$scope" != "$(cat "$STATE_DIR/live.scope" 2>/dev/null)" ]; then
 		rm -f "$STATE" "$CUR"
 		printf '%s\n' "$scope" > "$STATE_DIR/live.scope"
 	fi
-	if [ "$VETO6" = all ]; then
+	if [ "$VETO4" = all ] || [ "$VETO6" = all ]; then
 		# The CLI aggregate has no partial-coverage flag. Do not
 		# publish a missing family as a measured zero.
 		SRC=unavailable

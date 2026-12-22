@@ -43,11 +43,58 @@ function add6(spec,    f,a,bits,h,i,n,legacy,key) {
     v6net[bits,key]=1; v6bits[bits]=1
     v6list=v6list (v6list==""?"":" ") spec
 }
+# IPv4 is exact in awk doubles. Use decimal keys, since implicit conversion
+# can round different /32 networks to the same six-digit string.
+function number4(a,    oct,i,n) {
+    if (split(a,oct,".")!=4) return -1
+    for (i=1;i<=4;i++) {
+        if (oct[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || oct[i]+0>255) return -1
+        n=n*256+oct[i]
+    }
+    return n
+}
+function add4(spec,    f,h,bits,key,j) {
+    if (!index(spec,"/")) {
+        # Preserve explicit legacy text prefixes such as 192.168.1.
+        if (spec ~ /^[0-9][0-9.]*$/) legacy4[spec]=1
+        return
+    }
+    if (split(spec,f,"/")!=2 || f[2]!~/^[0-9]+$/) return
+    h=number4(f[1]); bits=f[2]+0
+    if (h<0 || bits<1 || bits>32) return
+    v4size[bits]=1
+    for (j=bits;j<32;j++) v4size[bits]*=2
+    key=sprintf("%.0f",int(h/v4size[bits]))
+    if ((bits SUBSEP key) in v4net) return
+    v4net[bits,key]=1
+    v4list=v4list (v4list==""?"":" ") spec
+}
+function conflict4(a) {
+    return a!="" && !index(a,":") && (veto4=="all" || (a in denied4))
+}
+function lan4match(a,    n,bits) {
+    # The network, veto set and manual overrides are fixed for this scan.
+    # Cache only positive matches so a burst of WAN peers costs no memory.
+    if (a in client4) return 1
+    if (a=="" || conflict4(a)) return 0
+    for (bits in legacy4) if (index(a,bits)==1) return 1
+    n=number4(a)
+    if (n<0) return 0
+    for (bits in v4size)
+        if ((bits SUBSEP sprintf("%.0f",int(n/v4size[bits]))) in v4net) {
+            if (nclients4<4096) { client4[a]=1; nclients4++ }
+            return 1
+        }
+    return 0
+}
+function conflict(a) {
+    return index(a,":") ? conflict6(a) : conflict4(a)
+}
 function conflict6(a) {
     return index(a,":") && (veto6=="all" || (a in veto))
 }
 function lan(a,    bits) {
-    if (!index(a,":")) return lan4!="" && index(a,lan4)==1
+    if (!index(a,":")) return lan4match(a)
     if (length(a)!=39) a=full6(a)
     if (conflict6(a)) return 0
     gsub(/:/,"",a)
@@ -58,6 +105,10 @@ function lan(a,    bits) {
     return 0
 }
 BEGIN {
+    count4=split(veto4,items4," ")
+    for (i4=1;i4<=count4;i4++) denied4[items4[i4]]=1
+    count4=split(lan4,items4,/[ ,\t]+/)
+    for (i4=1;i4<=count4;i4++) add4(items4[i4])
     veto_count=split(veto6,veto_items," ")
     for (veto_i=1;veto_i<=veto_count;veto_i++) veto[veto_items[veto_i]]=1
     v6count=split(lan6,v6items,/[ ,\t]+/)

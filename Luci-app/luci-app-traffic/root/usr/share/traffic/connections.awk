@@ -358,7 +358,7 @@ BEGIN {
         activity[key]=at
         observed_bytes+=d1+d2
         client=(lan(asrc) && !(asrc in self)) || (lan(adst) && !(adst in self))
-        if(conflict6(src) || conflict6(dst) || conflict6(rs) || conflict6(rd) ||
+        if(conflict(src) || conflict(dst) || conflict(rs) || conflict(rd) ||
            (!client && !(src in self))) {
             unknown_orig+=d1; unknown_reply+=d2
         } else {

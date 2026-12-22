@@ -72,6 +72,8 @@ CFG_INTERVAL=10
 CFG_DATADIR=/etc/traffic
 CFG_QUERYLOG=
 CFG_LAN4=
+CFG_VETO4=
+ARP4_HOSTS=
 CFG_LAN6=
 CFG_VETO6=
 NEIGH6_SNAPSHOT=
@@ -108,11 +110,8 @@ CFG_TOP_APPS=300
 CFG_TOP_CLIENTS=20
 CFG_ICONS_FETCH=0
 CFG_ICONS_URL=https://cdn.simpleicons.org
-# Minimum seconds between catalogue reads.  Fresh host names keep arriving while
-# someone browses, and re-reading an 80k-key catalogue for every one of them
-# would cost more than the accounting itself; inside this window they simply
-# wait, and until then they show as their registrable domain.  A large batch
-# (first run, or a burst) is resolved immediately.
+# Batch names without a matching connection. Active names and large
+# batches are resolved immediately, including when the page is closed.
 CFG_RESOLVE=30
 # Upper bound on the (client, host, ip) map; older entries are dropped once an
 # hour.  Names already resolved are kept separately, so this only bounds memory.
@@ -192,25 +191,65 @@ uci_get() {
     [ -x "$UCI" ] && "$UCI" -q get "traffic.settings.$key" 2>/dev/null
 }
 
-detect_lan() {
-    # Prefer the LAN address the box actually has, so a user who renumbered
-    # their network does not have to configure anything.
-    local ip br
-    br=$(uci -q get network.lan.device 2>/dev/null)
-    [ -n "$br" ] || br=br-lan
-    ip=$(ip -4 addr show dev "$br" 2>/dev/null | awk '/inet /{print $2; exit}')
-    if [ -n "$ip" ]; then
-        ip=${ip%/*}
-        printf '%s.\n' "${ip%.*}"
-        return
-    fi
-    printf '192.168.1.\n'
+# Refresh both the network and its owners. Using the first address as a
+# permanent /24 misses secondary subnets and charges siblings on smaller LANs.
+refresh_lan4() {
+    local br="$1" snapshot parsed error=
+    snapshot=$(ip -4 addr show dev "$br" 2>/dev/null) || { snapshot=; error=all; }
+    parsed=$(printf '%s\n' "$snapshot" | awk "$LAN6_AWK"'
+        function flush4() {
+            if (!valid) return
+            own=own addr " "
+            if (usable) add4(spec)
+            valid=0
+        }
+        $1=="inet" {
+            flush4()
+            spec=$2
+            split(spec,parts,"/")
+            addr=parts[1]
+            valid=(number4(addr)>=0 && !/tentative|dadfailed/)
+            usable=(spec ~ /\/[0-9]+$/ && /scope global/)
+        }
+        /valid_lft[ \t]+0(sec)?([ \t]|$)/ { valid=0 }
+        END { flush4(); print v4list "|" own }
+    ') || parsed="|"
+    CFG_LAN4=${LAN4_OVERRIDE:-${parsed%%|*}}
+    SELF4=${parsed#*|}
+    # One ARP read for both the veto list and optional nft candidates.
+    # A missing neighbour on a routed LAN is not proof of a conflict.
+    ARP4_HOSTS=
+    CFG_VETO4=$error
+    [ -n "$CFG_LAN4" ] || return 0
+    CFG_VETO4=all
+    parsed=$(awk -v dev="$br" -v lan4="$CFG_LAN4" -v own=" ${SELF_OVERRIDE:-$SELF4} " "$LAN6_AWK"'
+        $3 ~ /^0x[0-9a-fA-F]*[2367abABefEF]$/ && $6!="" {
+            ip=$1; hw=tolower($4)
+            if (number4(ip)<0 || !lan(ip) || index(own," " ip " ") ||
+                length(hw)!=17 || hw!~/^[0-9a-f][02468ace]:/ || hw=="00:00:00:00:00:00" ||
+                split(hw,oct,":")!=6) next
+            for (j=1;j<=6;j++) if (oct[j]!~/^[0-9a-f][0-9a-f]$/) next
+            if ($6!=dev || ((ip in seen) && seen[ip]!=hw)) bad[ip]=1
+            seen[ip]=hw
+        }
+        END {
+            for (ip in seen) {
+                if (ip in bad) {
+                    if (++count>256) { print "all|"; exit }
+                    vetoes=vetoes ip " "
+                } else hosts=hosts ip " "
+            }
+            print vetoes "|" hosts
+        }' "$CFG_ARPFILE" 2>/dev/null) || return 0
+    CFG_VETO4=${parsed%%|*}
+    ARP4_HOSTS=${parsed#*|}
 }
 
 # One snapshot per scan. A failed command may have emitted partial output.
 refresh_lan6() {
     local br snapshot parsed local_addrs
     br=$(detect_lan_dev)
+    refresh_lan4 "$br"
     snapshot=$(ip -6 addr show dev "$br" 2>/dev/null) || snapshot=
     parsed=$(printf '%s\n' "$snapshot" | awk -v lan6="$LAN6_OVERRIDE" "$LAN6_AWK"'
         function flush6() {
@@ -235,8 +274,6 @@ refresh_lan6() {
     CFG_SELF=$SELF_OVERRIDE
     if [ -z "$CFG_SELF" ]; then
         # Include local WAN sources. Never infer ownership from a prefix miss.
-        local_addrs=$(ip -4 addr show dev "$br" 2>/dev/null) || local_addrs=
-        SELF4=$(printf '%s\n' "$local_addrs" | awk '/inet /{ sub(/\/.*/, "", $2); printf "%s ", $2 }')
         local_addrs=$(ip addr show scope global 2>/dev/null) || local_addrs=
         CFG_SELF=$(printf '%s\n' "$local_addrs" | awk -v br="$br" -v base="$SELF4${parsed#*|}" "$LAN6_AWK"'
             function emit() { if (addr!="") printf "%s ",addr; addr="" }
@@ -325,8 +362,8 @@ load_config() {
     v=$(uci_get enabled);      [ -n "$v" ] && CFG_ENABLED=$v
     v=$(uci_get interval);     [ -n "$v" ] && CFG_INTERVAL=$v
     v=$(uci_get datadir);      [ -n "$v" ] && CFG_DATADIR=$v
-    v=$(uci_get lan4);         [ -n "$v" ] && CFG_LAN4=$v
-    [ -n "$CFG_LAN4" ] || CFG_LAN4=$(detect_lan)
+    LAN4_OVERRIDE=$(uci_get lan4)
+    LAN4_OVERRIDE=${LAN4_OVERRIDE:-$CFG_LAN4}
     LAN6_AWK=$(cat "$SELF_DIR/lan6.awk") || exit 1
     LAN6_OVERRIDE=$(uci_get lan6)
     SELF_OVERRIDE=$(uci_get self)
@@ -336,8 +373,12 @@ load_config() {
     [ -n "$CFG_APPMAP" ] || CFG_APPMAP=$CFG_DATADIR/apps.tsv
     # the category table sits next to the application table, so relocating one
     # relocates the other
-    v=$(uci_get categories);   [ -n "$v" ] && CFG_CATEGORIES=$v
-    [ -n "$CFG_CATEGORIES" ] || CFG_CATEGORIES="${CFG_APPMAP%/*}/categories.tsv"
+    v=$(uci_get categories)
+    if [ -n "$v" ]; then
+        CFG_CATEGORIES=$v
+    elif [ -f "${CFG_APPMAP%/*}/categories.tsv" ]; then
+        CFG_CATEGORIES="${CFG_APPMAP%/*}/categories.tsv"
+    fi
     v=$(uci_get retention_days); [ -n "$v" ] && CFG_RETENTION=$v
     v=$(uci_get top_apps);       [ -n "$v" ] && CFG_TOP_APPS=$v
     v=$(uci_get top_clients);    [ -n "$v" ] && CFG_TOP_CLIENTS=$v
@@ -504,7 +545,8 @@ identify() {
         [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
     fi
     dev=$(detect_lan_dev)
-    if result=$(timeout 3 python3 -B "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
+    if result=$(TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
+        timeout 3 python3 -B "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
         "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX") && [ -n "$result" ]; then
         IDENTITY=$result
     else
@@ -532,8 +574,29 @@ catalog_fingerprint() {
         stat -c '%i:%Y:%s' "$CFG_APPMAP" "$CFG_CATEGORIES" 2>/dev/null && return
     fi
     printf '%s:%s\n' \
-        "$(wc -c < "$CFG_APPMAP" 2>/dev/null || echo 0)" \
-        "$(wc -c < "$CFG_CATEGORIES" 2>/dev/null || echo 0)"
+        "$(wc -c 2>/dev/null < "$CFG_APPMAP" || echo 0)" \
+        "$(wc -c 2>/dev/null < "$CFG_CATEGORIES" || echo 0)"
+}
+
+# Do not leave the only delta of a short connection under a temporary
+# website label. Unused names still wait for the normal batch or resolveNow.
+active_name() {
+    [ -s "$STATE_DIR/flow.delta" ] || return 1
+    awk -F'\t' -v new="$STATE_DIR/newhosts.txt" -v hints="$STATE_DIR/dnsmap.tsv" '
+        BEGIN {
+            while ((getline host < new)>0) fresh[host]=1
+            close(new)
+            while ((getline l < hints)>0) {
+                split(l,f,"\t")
+                if (f[2] in fresh) targets[f[1],f[3]]=1
+            }
+            close(hints)
+        }
+        {
+            split($1,f,"[|]")
+            if (f[7]=="z:0" && (f[3] SUBSEP f[5]) in targets) { found=1; exit }
+        }
+        END { exit !found }' "$STATE_DIR/flow.delta"
 }
 
 # Resolve a batch of host names against the catalogue.  Prints namemap rows.
@@ -567,9 +630,23 @@ resolve_batch() {
         return ""
     }
     BEGIN {
+        # Keep only the requested host suffixes for small lookups. This
+        # bounds the working set when a new connection needs its label now.
+        while (nreq<=500 && (getline h < hosts)>0) {
+            nreq++
+            sub(/\r$/, "", h)
+            while (h!="" && !(h in wanted)) {
+                wanted[h]=1
+                pos=index(h,".")
+                if (!pos) break
+                h=substr(h,pos+1)
+            }
+        }
+        close(hosts)
         while ((getline l < appmap) > 0) {
             if (l ~ /^#/ || l == "") continue
             split(l, f, "\t")
+            if (nreq<=500 && !(f[2] in wanted)) continue
             if (f[1] == "" || f[2] == "") continue
             if (f[3] == "H") ahost[f[2]] = f[1]
             else             asuf[f[2]] = f[1]
@@ -578,6 +655,7 @@ resolve_batch() {
         while ((getline l < catmap) > 0) {
             if (l ~ /^#/ || l == "") continue
             split(l, f, "\t")
+            if (nreq<=500 && !(f[2] in wanted)) continue
             if (f[1] != "" && f[2] != "") csuf[f[2]] = f[1]
         }
         close(catmap)
@@ -639,13 +717,10 @@ resolve_names() {
         now=$(date +%s 2>/dev/null || echo 0)
         last=$(sed -n '1p' "$STATE_DIR/nmtime" 2>/dev/null)
         case "$last" in ''|*[!0-9]*) last=0 ;; esac
-        # Throttle: a handful of fresh names is not worth re-reading the whole
-        # catalogue. Still-active hints are picked up on a
-        # later pass - until then they read as their registrable domain.  The
-        # page can cut that wait short: rpcd drops a flag when someone who is
-        # actually looking at the page asks for the names now.
+        # Batch idle names, but classify a short connection in its own scan.
         if [ ! -f "$STATE_DIR/resolve.now" ] &&
-           [ "$pending" -lt 500 ] && [ $((now - last)) -lt "$CFG_RESOLVE" ]; then
+           [ "$pending" -lt 500 ] && [ "$now" -ge "$last" ] &&
+           [ $((now - last)) -lt "$CFG_RESOLVE" ] && ! active_name; then
             printf '%s\n' "$pending" > "$STATE_DIR/pending"
             return 0
         fi
@@ -678,7 +753,7 @@ poll_ct() {
     [ ! -r "$closed" ] || set -- "$@" "$closed"
     if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
         -v sources="$STATE_DIR/flow.sources" -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
-        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
+        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
         -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
         -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") &&
        mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
@@ -808,12 +883,8 @@ acct_off() {
 CFG_ARPFILE=${TRAFFIC_ARPFILE:-/proc/net/arp}
 
 acct_hosts() {
-    if [ -r "$CFG_ARPFILE" ]; then
-        awk -v lan="$CFG_LAN4" '
-            NR > 1 && $3 != "0x0" && $4 ~ /^([0-9a-fA-F][0-9a-fA-F]:){5}[0-9a-fA-F][0-9a-fA-F]$/ {
-                if (lan == "" || index($1, lan) == 1) print $1
-            }' "$CFG_ARPFILE"
-    fi
+    local host
+    for host in $ARP4_HOSTS; do printf '%s\n' "$host"; done
     if [ -n "$NEIGH6_SNAPSHOT" ] && [ "$CFG_VETO6" != all ]; then
         printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="$(detect_lan_dev)" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
             $2=="dev" && $3==dev && / lladdr / && !/FAILED|INCOMPLETE/ {
@@ -919,6 +990,7 @@ publish_live_env() {
     if [ "$ACCT_ON" = "1" ]; then src=nft; else src=conntrack; fi
     {
         printf 'LAN4=%s\n' "$CFG_LAN4"
+        printf 'VETO4=%s\n' "$CFG_VETO4"
         printf 'LAN6=%s\n' "$CFG_LAN6"
         printf 'VETO6=%s\n' "$CFG_VETO6"
         printf 'SELF=%s\n' "$CFG_SELF"
@@ -1037,7 +1109,7 @@ read_client_counters() {
 
     awk -F'\t' -v abs="$STATE_DIR/acct.abs" -v cum="$STATE_DIR/acct.tsv" \
         -v nextcum="$STATE_DIR/acct.total.new" -v dl="$STATE_DIR/acct_delta.tsv" \
-        -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
+        -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
         BEGIN {
             while ((getline l < abs) > 0) { split(l, f, "\t"); old[f[1] "|" f[2]] = f[3] + 0 }
             close(abs)
@@ -1049,13 +1121,12 @@ read_client_counters() {
         }
         {
             # Advance absolute baselines even for retired nft rules.
-            ip6=index($2,":") ? full6($2) : ""
-            if (index($2,":") && (!lan(ip6) || index(own," " ip6 " "))) next
+            client=index($2,":") ? full6($2) : $2
+            if (!lan(client) || index(own," " client " ")) next
             b = $3 + 0
             d = b - old[$1 "|" $2]
             if (d < 0) d = b
             # Use the CT spelling for the shared client and overlap ledgers.
-            client=ip6!="" ? ip6 : $2
             if ($1 == "pre") up[client] += d; else down[client] += d
             seen[client] = 1
         }
@@ -1288,6 +1359,10 @@ EOF
 classify() {
     local guard=
     CLIENT_LIMITED=0
+    if [ "$CFG_VETO4" = all ] || [ "$CFG_VETO6" = all ] ||
+       grep -q '"unknown_bytes":[1-9]' "$STATE_DIR/conntrack.json" 2>/dev/null; then
+        CLIENT_LIMITED=1
+    fi
     if [ "${CT_CONTIGUOUS:-0}" != 1 ]; then
         # A failed scan cannot establish an idle interval.
         rm -f "$STATE_DIR/sample.tsv"
@@ -1317,7 +1392,7 @@ classify() {
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
         -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
-        -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" "$LAN6_AWK"'
+        -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" "$LAN6_AWK"'
     '"$DNSKEY_AWK"'
     # A shared address is not evidence for whichever site resolved last.
     # Retain aliases only when their displayed kind and label agree.
@@ -1420,6 +1495,9 @@ classify() {
             if (f[4]+0) {
                 pair=pair "|tcp|" f[4] "|" f[5]
                 pair=pair "|" (fields==6 ? f[6] : "legacy")
+            } else if (fields==6 && f[6]=="dual") {
+                # Cross-family hints expire with their two-address proof.
+                indirect[pair]=1
             }
             remember(pair,f[2])
         }
@@ -1497,7 +1575,8 @@ classify() {
             } else if ($1 in pinned) dom=pinned[$1]
             else if (pair in hints) dom=hints[pair]
             if (!strong[$1] && (pair in hints) && hints[pair]!=dom) dom="-"
-            if (generation!="" && k[8] ~ /^id:[0-9]+$/ && dom!="") pinned[$1]=dom
+            if (generation!="" && k[8] ~ /^id:[0-9]+$/ && dom!="" &&
+                (strong[$1] || !(pair in indirect) || dom=="-")) pinned[$1]=dom
             if (dom=="-") dom=""
             if (dom!="") {
                 # A catalogue label can agree across aliases without proving

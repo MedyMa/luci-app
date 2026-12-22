@@ -126,7 +126,7 @@ def affiliates(dev, now, stations):
             if owner and result.get(owner, owner) == owner}
 
 
-def devices(dev, now):
+def devices(dev, now, neighbours=None):
     current, leases, names, aliases = {}, {}, {}, {}
     # UCI static hosts are metadata only. Never contact a DNS server.
     static = {}
@@ -157,6 +157,10 @@ def devices(dev, now):
                 add(current, address(row[0]), mac(row[row.index('lladdr')+1]))
         except (IndexError, ValueError):
             continue
+    if neighbours is not None:
+        # DHCP alone may be stale. Only actual ARP and NDP observations on
+        # this bridge can connect a query to a different address family.
+        neighbours.update((ip, hw) for ip, hw in current.items() if hw)
     for row in lines(os.getenv('TRAFFIC_LEASES', '/tmp/dhcp.leases')):
         try:
             if len(row) < 4 or (int(row[0]) and int(row[0]) <= now):
@@ -893,6 +897,45 @@ def scope_hosts(directory, rows, state, now):
             yield src, host, dst, sp, dp, ident
 
 
+def dual_stack_dns(rows, neighbours, state, conflicts, now):
+    """Match A over IPv6 and AAAA over IPv4 without sharing hints across devices."""
+    tick = time.monotonic()
+    old = state.pop('neighbours', None)
+    if len(neighbours) > 8192:
+        return []
+    veto = set(os.environ.get('TRAFFIC_VETO4', '').split())
+    veto.update(os.environ.get('TRAFFIC_VETO6', '').split())
+    if 'all' in veto:
+        return []
+    veto.update(os.environ.get('TRAFFIC_LOCAL', '').split())
+    veto.update(conflicts)
+    by_mac = {}
+    for ip, hw in neighbours.items():
+        if ip not in veto:
+            by_mac.setdefault(hw, []).append(ip)
+    # Never bridge a shared L2 address with multiple IPv4 owners.
+    current = {}
+    for hw, ips in by_mac.items():
+        if 2 <= len(ips) <= 32 and sum(':' not in ip for ip in ips) == 1:
+            current.update((ip, hw) for ip in ips)
+    state['neighbours'] = [tick, now, current]
+    if (not old or not 0 < tick - old[0] <= 60 or
+            abs(now - old[1] - (tick - old[0])) > 2):
+        return []
+    stable = {ip: hw for ip, hw in current.items() if old[2].get(ip) == hw}
+    aliases = []
+    for src, host, dest, until, sp, dp in rows:
+        if sp or dp or until <= now or src not in stable or (':' in src) == (':' in dest):
+            continue
+        for ip in by_mac[stable[src]]:
+            if ip in stable and (':' in ip) == (':' in dest):
+                # Truncating would hide conflicts on a shared destination.
+                if len(aliases) >= 8192:
+                    return []
+                aliases.append((ip, host, dest, 0, 0, 'dual'))
+    return aliases
+
+
 def enrich(directory, mode, dev, agh, log, limit):
     os.umask(0o077)
     now = time.time()
@@ -909,7 +952,8 @@ def enrich(directory, mode, dev, agh, log, limit):
     control = directory + '/observer.json'
     if read(control) != [dev, mode, token]:
         save(control, [dev, mode, token])
-    clients = devices(dev, now)
+    neighbours = {}
+    clients = devices(dev, now, neighbours)
     old = state.get('clients', {})
     # Keep previous owners through short gaps in neighbour visibility.
     old = {ip: item for ip, item in old.items() if now < item[1] <= now + 600}
@@ -958,6 +1002,7 @@ def enrich(directory, mode, dev, agh, log, limit):
         state['token'] = os.urandom(16).hex()
         save(control, [dev, mode, state['token']])
     scoped = dict.fromkeys(scope_hosts(directory, rows, state, now))
+    scoped.update(dict.fromkeys(dual_stack_dns(rows, neighbours, state, conflicts, now)))
     save(path, state)
     # Never share a previous mode or previous IP owner with lifetime pins.
     write(directory+'/epoch', [(state['token'],)])
