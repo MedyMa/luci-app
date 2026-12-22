@@ -278,7 +278,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r35'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r61'});
 		const ready = new Promise(resolve => {
 			const timer = setTimeout(resolve, 3000);
 			link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
