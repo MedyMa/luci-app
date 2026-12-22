@@ -1018,9 +1018,47 @@ def joint_volumes(values):
                 egress_bytes=out, attributed=attributed, unattributed=out-attributed)
 
 
+class LoadGuard:
+    """A peak on any core suspends optional work until all five are below 90%."""
+    def __init__(self):
+        self.path = SAMPLE + '.cooling'
+        self.allowed = False
+        try:
+            os.lstat(self.path)
+            self.cooling = True
+        except FileNotFoundError:
+            self.cooling = False
+        except OSError:
+            self.cooling = True
+
+    def observe(self, peak):
+        self.allowed = False
+        if type(peak) is not int or not 0 <= peak <= 100000:
+            return False
+        if peak >= 95000:
+            self.cooling = True
+            # /var/run is boot-local. A monitor restart must not clear a
+            # previous trip, and a failed write must still stop this worker.
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            except OSError:
+                pass
+        elif self.cooling and peak < 90000:
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+            self.cooling = False
+        self.allowed = not self.cooling
+        return self.allowed
+
+
 class JointRX:
     """Only service a live root listener. Never queue, reload or reconfigure."""
-    def __init__(self):
+    def __init__(self, guard=None):
+        self.guard = guard
         self.paused = False
 
     def start(self, stack, session, rx, load, load_at, permitted, stopping):
@@ -1047,6 +1085,8 @@ class JointRX:
             else:
                 rules, bank = ppe_rules()
                 peak = load_sample(all_cores=True)[1]
+                if self.guard is not None and not self.guard.observe(peak):
+                    peak = None
                 limit = 90000 if self.paused else 95000
                 self.paused = type(peak) is not int or not 0 <= peak < limit
                 if rules is None:
@@ -1231,7 +1271,7 @@ def take_probe(session):
     return None
 
 
-def start_probe(job, ledger, rx, load, load_at, stopping):
+def start_probe(job, ledger, rx, load, load_at, stopping, guard=None):
     import struct
     job['state'] = 'waiting'
     if ((ledger is None and 'token' not in job) or rx is None or type(load) is not int or
@@ -1242,6 +1282,8 @@ def start_probe(job, ledger, rx, load, load_at, stopping):
         # the potentially slow telemetry read.
         rules, bank = ppe_rules() if job.get('unicast') else (None, None)
         fresh = live_load()
+        if guard is not None and not guard.observe(fresh):
+            return
         now = time.monotonic()
         if (type(fresh) is not int or not 0 <= fresh < 95000 or
                 not 0 <= now - load_at < 5 or
@@ -1423,7 +1465,7 @@ def finish_probe(job, ledger, hardware, rx=None):
         pass  # The consumed request remains non-replayable.
 
 
-def arm_probe(ledger, rx, load, load_at, stopping):
+def arm_probe(ledger, rx, load, load_at, stopping, guard=None):
     # The read-only ledger is always passive, including on the first
     # window. Only an opt-in module with a live RX epoch accepts this.
     if (ledger is None or rx is None or type(load) is not int or
@@ -1439,6 +1481,8 @@ def arm_probe(ledger, rx, load, load_at, stopping):
         return True
     # A fresh high/unknown reading also vetoes the ordinary classifier.
     fresh = live_load()
+    if guard is not None and not guard.observe(fresh):
+        return False
     if not sample_deadline(fresh, load_at) or stopping():
         return False
     try:
@@ -1491,7 +1535,8 @@ def monitor_loop(key):
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     session = os.urandom(16).hex() if key in ('lan', 'wan') else None
-    joint = JointRX()
+    guard = LoadGuard()
+    joint = JointRX(guard)
     load = load_at = None
     tmp = SAMPLE + '.' + str(os.getpid())
     row = get_source(key)
@@ -1539,15 +1584,15 @@ def monitor_loop(key):
                         if job:
                             permitted = start_probe(
                                 job, ledger, rx if copies or 'token' in job else None,
-                                load, load_at, lambda: stopping)
+                                load, load_at, lambda: stopping, guard)
                         else:
-                            permitted = arm_probe(ledger, rx, load, load_at, lambda: stopping)
+                            permitted = arm_probe(ledger, rx, load, load_at, lambda: stopping, guard)
                             pending = joint.start(stack, session, rx, load, load_at, permitted, lambda: stopping)
                 if stopping:
                     break
                 # Use the same boot clock in the child. An expired reading
                 # cannot become fresh again during EAL startup or a burst.
-                until = sample_deadline(load, load_at) if permitted else 0
+                until = sample_deadline(load, load_at) if permitted and guard.allowed else 0
                 env = dict(os.environ, MTK_CX0_UNTIL_NS=str(until))
                 child = stack.enter_context(subprocess.Popen(
                     cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
@@ -1620,7 +1665,7 @@ def monitor_loop(key):
             if stopping:
                 break
             # Leave more headroom when TOPS is busy or a burst filled the ring budget.
-            slow = (load is None or load >= 95000 or stats['limited'] or
+            slow = (not guard.observe(load) or stats['limited'] or
                     bool(stats.get('socket_drops')))
             if slow and load is not None and load < 95000:
                 # Suppress optional windows on pressure. Preserve known high load for TDMA status.
