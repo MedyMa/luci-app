@@ -435,6 +435,7 @@ def assist(device, batch, deadline, *, legacy=False, check=None):
 # high-water mark and thermal latch on the same boot, outside that tree.
 LEDGER_DIR = '/tmp/traffic'
 BOOT_GUARD = '/tmp/traffic-cx0'
+STORAGE_LOCK = '/tmp/.mtk-nvme-lock'
 HARD_FAULT = '/etc/traffic/cx0.fault'
 # The package's keep.d file disappears on actual deinstallation. Only
 # the veto, never the live ledger or a boot permit, survives that case.
@@ -579,6 +580,19 @@ def retire():
         return False
 
 
+def storage_lock(stack):
+    # Serialize only approved work with nvme_lock(). Do not block the
+    # ledger on a restore, and keep the lock until any fault is durable.
+    fd = os.open(STORAGE_LOCK, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    stack.callback(os.close, fd)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+            info.st_nlink != 1 or info.st_mode & 0o022):
+        raise ValueError('unsafe configuration lock')
+    return lambda: os.path.samestat(info, os.lstat(STORAGE_LOCK))
+
+
 def admission():
     try:
         from cx0_boot import admission as validate
@@ -596,7 +610,7 @@ def cx0(directory, status=None, *, guards=None):
         guards = (BOOT_GUARD, HARD_FAULT) if os.path.normpath(directory) == LEDGER_DIR else (directory, None)
     guard, durable = guards
     try:
-        with guard_locks(directory, guard) as current:
+        with guard_locks(directory, guard) as current, ExitStack() as storage:
             if quarantine(directory, guard, durable, status):
                 return []
             if guard != directory:
@@ -611,12 +625,17 @@ def cx0(directory, status=None, *, guards=None):
                     status['state'] = refusal
                     return []
 
+                pinned = storage_lock(storage)
+
                 def admitted():
-                    return (current() and token == admission()[0]
+                    return (current() and pinned() and token == admission()[0]
                             and not (durable and present(durable))
                             and not present(REMOVED_FAULT)
                             and (directory == guard or not present(directory+'/cx0.fault')))
 
+                if not admitted():
+                    status['state'] = 'root_unconfirmed'
+                    return []
                 return dispatch(directory, status, guard, admitted)
             finally:
                 if present(guard+'/cx0.fault'):

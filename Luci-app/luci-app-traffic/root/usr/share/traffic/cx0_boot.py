@@ -7,7 +7,8 @@ import stat
 READY = '/tmp/mtk-boot-ready'
 PREINIT = '/tmp/mtk-preinit-ok'
 APPROVAL = '/tmp/traffic-cx0/approved-boot'
-UNSETTLED = ('/tmp/mtk-restore-failed', '/tmp/mtk-pending', '/tmp/mtk-cleanup',
+UNSETTLED = ('/tmp/.mtk-restore', '/tmp/mtk-nvme-reboot', '/tmp/mtk-upgrade-intent',
+             '/tmp/mtk-restore-failed', '/tmp/mtk-pending', '/tmp/mtk-cleanup',
              '/tmp/mtk-restored', '/tmp/sysupgrade.tar', '/sysupgrade.tgz',
              '/tmp/nvme-candidate', '/tmp/nvme-trial', '/.nvme-trial')
 
@@ -65,6 +66,7 @@ def mounts():
             continue
         require(target not in result and fields[5].split(b',')[0] == b'rw')
         fs, source, options = back.decode('ascii').split()
+        require(options.split(',')[0] == 'rw')
         result[target] = (int(fields[0]), fields[2].decode('ascii'),
                           fields[3].decode('ascii'), fs, source, options.split(','))
     return result
