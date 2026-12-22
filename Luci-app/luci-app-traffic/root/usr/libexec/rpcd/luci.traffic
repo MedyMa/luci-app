@@ -319,11 +319,28 @@ get_series() {
 
 # Keep each rpcd reply small. The cursor refers to an immutable local snapshot,
 # so collection or an hour rollover cannot change bytes between chunk reads.
+history_revision() {
+	local n=0
+	if [ -f "$STATE_DIR/cur.seq" ]; then
+		read -r n < "$STATE_DIR/cur.seq" || return 1
+	fi
+	[ ! -e "$STATE_DIR/cur.seq.new" ] && [ ! -d "$STATE_DIR/arch/pending" ] || return 1
+	printf '%s' "$n"
+}
+
 hourly_snapshot() {
+	local seq attempt
 	mkdir -p "$STATE_DIR" || return 1
 	find "$STATE_DIR" -maxdepth 1 -type f -name 'hourly-reply.??????' -mmin +2 -exec rm -f {} \; 2>/dev/null
 	HOURLY_FILE=$(mktemp "$STATE_DIR/hourly-reply.XXXXXX") || return 1
-	get_hourly "$1" > "$HOURLY_FILE" || { rm -f "$HOURLY_FILE"; return 1; }
+	# Never add an old current hour to a newly appended archive. A reader
+	# racing promotion may retry once, then leave the previous UI intact.
+	for attempt in 1 2; do
+		seq=$(history_revision) && get_hourly "$1" > "$HOURLY_FILE" &&
+			[ "$seq" = "$(history_revision)" ] && return 0
+	done
+	rm -f "$HOURLY_FILE"
+	return 1
 }
 
 get_hourly_safe() {

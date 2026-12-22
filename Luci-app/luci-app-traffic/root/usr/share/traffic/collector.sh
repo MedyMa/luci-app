@@ -486,6 +486,9 @@ init_state() {
         printf '%s\n' "$STATE_VERSION" > "$STATE_DIR/version"
         [ -n "$v" ] && log "state schema $v -> $STATE_VERSION: live counters reset"
     fi
+    if [ -d "$STATE_DIR/arch/pending" ]; then
+        finish_hour recover || log "history recovery deferred, live accounting remains active"
+    fi
     recover_client_commit || exit 1
     if [ ! -f "$STATE_DIR/identity.json" ]; then
         rm -f "$STATE_DIR/pins.tsv" "$STATE_DIR/observer.json" "$STATE_DIR/observed.json"
@@ -744,6 +747,9 @@ poll_ct() {
     mono=$(awk '{ printf "%.0f", $1*1000; exit }' "${TRAFFIC_PROC_UPTIME:-/proc/uptime}" 2>/dev/null)
     closed=${TRAFFIC_CT_CLOSED:-/proc/net/nf_conntrack_closed}
     rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" "$STATE_DIR/conntrack.json.new"
+    # An applied delta remains readable for diagnostics. Only the next
+    # poll can retire its claim, after unlinking the old input.
+    [ ! -e "$STATE_DIR/flow.delta" ] && rm -f "$STATE_DIR/flow.applied" || return 1
     if [ ! -r "$CT" ]; then
         printf '{"available":false,"coverage":"conntrack_unavailable","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new" &&
             mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
@@ -795,7 +801,7 @@ collect_npu() {
     # Include provider latency in the published sample age.
     started=$live_ms
     now=$(date +%s) || return 0
-    payload=$(timeout 12 /usr/bin/mtk-tops-status 2>/dev/null)
+    payload=$(timeout 12 /usr/bin/mtk-tops-status 9>&- 2>/dev/null)
     rc=$?
     if [ "$rc" -eq 0 ] && [ "${#payload}" -le 131072 ] && live_clock && [ "$live_ms" -ge "$started" ]; then
         case "$payload" in
@@ -854,7 +860,7 @@ acct_available() { command -v nft >/dev/null 2>&1; }
 # fallback already handles.
 nft_run() {
     if command -v timeout >/dev/null 2>&1; then
-        timeout "${NFT_TIMEOUT:-5}" nft "$@"
+        timeout "${NFT_TIMEOUT:-5}" nft "$@" 9>&-
     else
         nft "$@"
     fi
@@ -1360,7 +1366,7 @@ classify() {
     local guard=
     CLIENT_LIMITED=0
     if [ "$CFG_VETO4" = all ] || [ "$CFG_VETO6" = all ] ||
-       grep -q '"unknown_bytes":[1-9]' "$STATE_DIR/conntrack.json" 2>/dev/null; then
+       grep -Eq '"(unknown_bytes|unknown_baselines|closed_lost|closed_gap_events|invalid_rows|counter_resets)":[1-9]' "$STATE_DIR/conntrack.json" 2>/dev/null; then
         CLIENT_LIMITED=1
     fi
     if [ "${CT_CONTIGUOUS:-0}" != 1 ]; then
@@ -1384,6 +1390,9 @@ classify() {
         printf '0\n0\n' > "$STATE_DIR/sample.new" && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
         return 0
     fi
+    # One claim for all views of the same committed scan. Do not compare
+    # byte counts or timestamps: identical successive deltas are valid.
+    ln "$STATE_DIR/flow.delta" "$STATE_DIR/flow.applied" 2>/dev/null || return 1
     rm -f "$STATE_DIR/pins.new" "$STATE_DIR/ac.new"
     awk -v rules="$STATE_DIR/cx0.tsv" -v dns="$STATE_DIR/dnsmap.tsv" -v tot="$STATE_DIR/totals.tsv" \
         -v pins="$STATE_DIR/pins.tsv" -v nextpins="$STATE_DIR/pins.new" -v epoch="$STATE_DIR/epoch" \
@@ -1653,7 +1662,7 @@ classify() {
             split(z, zp, "|")
             printf "%s\t%s\t%.0f\n", zp[1], zp[2], ac[z] > acnew
         }
-    }' "$STATE_DIR/flow.delta" || return 1
+    }' "$STATE_DIR/flow.applied" || return 1
     if [ -n "$guard" ]; then
         rm -f "$guard"
         CLIENT_LIMITED=1
@@ -1865,14 +1874,32 @@ app_clients() {
         }' "$STATE_DIR/ac.tsv" 2>/dev/null
 }
 
+# An RPC may read several files across a rollover. Keep the same
+# revision only while the archive and the live rows form one snapshot.
+history_write() {
+    local seq=0
+    if [ -f "$STATE_DIR/cur.seq" ]; then
+        read -r seq < "$STATE_DIR/cur.seq" || return 1
+        case "$seq" in ''|*[!0-9]*) return 1 ;; esac
+    fi
+    printf '%s\n' "$((seq + 1))" > "$STATE_DIR/cur.seq.new" || return 1
+    "$@" || return 1
+    mv -f "$STATE_DIR/cur.seq.new" "$STATE_DIR/cur.seq"
+}
+
 publish_current() {
+    [ ! -d "$STATE_DIR/arch/pending" ] || return 1
+    history_write write_current
+}
+
+write_current() {
     local arch="$STATE_DIR/arch" hour hr shr wd wu swd swu dwd dwu
     hour=$(date +%Y-%m-%dT%H 2>/dev/null)
-    [ -n "$hour" ] || return 0
+    [ -n "$hour" ] || return 1
     mkdir -p "$arch" 2>/dev/null
 
     # Compare each client against the prior hour before selecting the leader.
-    app_clients "$arch/ac.tsv" > "$STATE_DIR/hour.agg"
+    app_clients "$arch/ac.tsv" > "$STATE_DIR/hour.agg" || return 1
     awk -F'\t' -v snap="$arch/totals.tsv" -v agg="$STATE_DIR/hour.agg" '
         BEGIN {
             while ((getline l < snap) > 0) {
@@ -1894,7 +1921,7 @@ publish_current() {
                 else printf "%s\t%.0f\t%.0f\n", $1, d, u
             }
         }' "$STATE_DIR/totals.tsv" > "$STATE_DIR/cur.apps.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.apps.new" "$STATE_DIR/cur.apps"
+        && mv -f "$STATE_DIR/cur.apps.new" "$STATE_DIR/cur.apps" || return 1
 
     # Current and archived ranges use the same cumulative client ledger.
     awk -F'\t' -v snap="$arch/clients.tsv" '
@@ -1906,7 +1933,7 @@ publish_current() {
         }
         $2 > prev[$1] { printf "%s\t%.0f\n", $1, $2-prev[$1] }
     ' "$STATE_DIR/clients.tsv" > "$STATE_DIR/cur.clients.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.clients.new" "$STATE_DIR/cur.clients"
+        && mv -f "$STATE_DIR/cur.clients.new" "$STATE_DIR/cur.clients" || return 1
 
     # the traffic the box itself carried, a single running number
     hr=$(sed -n '1p' "$STATE_DIR/router.tsv" 2>/dev/null)
@@ -1915,7 +1942,7 @@ publish_current() {
     case "$shr" in ''|*[!0-9]*) shr=0 ;; esac
     [ "$hr" -ge "$shr" ] || shr=0
     printf '%s\n' "$((hr - shr))" > "$STATE_DIR/cur.router.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.router.new" "$STATE_DIR/cur.router"
+        && mv -f "$STATE_DIR/cur.router.new" "$STATE_DIR/cur.router" || return 1
 
     # The hour in progress in the device counters, differenced against the same
     # snapshot roll_hour advances: this is what lets a range view total up the
@@ -1939,13 +1966,13 @@ publish_current() {
         dwd=$((wd - swd)); [ "$dwd" -ge 0 ] || dwd=0
         dwu=$((wu - swu)); [ "$dwu" -ge 0 ] || dwu=0
         printf '%s\n%s\n' "$dwd" "$dwu" > "$STATE_DIR/cur.iface.new" 2>/dev/null \
-            && mv -f "$STATE_DIR/cur.iface.new" "$STATE_DIR/cur.iface"
+            && mv -f "$STATE_DIR/cur.iface.new" "$STATE_DIR/cur.iface" || return 1
     else
-        rm -f "$STATE_DIR/cur.iface"
+        rm -f "$STATE_DIR/cur.iface" || return 1
     fi
 
     printf '%s\n' "$hour" > "$STATE_DIR/cur.hour.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.hour.new" "$STATE_DIR/cur.hour"
+        && mv -f "$STATE_DIR/cur.hour.new" "$STATE_DIR/cur.hour" || return 1
     return 0
 }
 
@@ -1965,8 +1992,17 @@ publish_current() {
 # shown.  A counter that went backwards - the rules were rebuilt, or the state
 # directory was reset while the snapshot stayed on disk - is clamped to zero
 # rather than archived as a negative or a wrapped number.
-roll_hour() {
-    local hour now hr shr dhr n arch="$STATE_DIR/arch"
+finish_hour() {
+    python3 -BS "$SELF_DIR/hourly.py" "$STATE_DIR" "$CFG_DATADIR" "$1" || return 1
+    rm -rf "$STATE_DIR/arch/staging"
+}
+
+roll_hour() { history_write archive_hour; }
+
+archive_hour() {
+    local hour now hr shr dhr n arch="$STATE_DIR/arch" stage="$STATE_DIR/arch/staging"
+    [ ! -d "$arch/pending" ] || { finish_hour recover || return 1; }
+    mkdir -p "$stage" || return 1
     local wd wu swd swu dwd dwu
     now=$(date +%s 2>/dev/null || echo 0)
     hour=$(date +%Y-%m-%dT%H 2>/dev/null)
@@ -2024,7 +2060,8 @@ roll_hour() {
     # A row with no traffic this hour is left out rather than archived as a zero:
     # the hour is reconstructed by summing what is there, and a name that was
     # idle for an hour does not need a line saying so.
-    : > "$arch/point"
+    : > "$arch/point" || return 1
+    : > "$stage/hourly.tsv" || return 1
     awk -F'\t' -v h="$hour" -v snap="$arch/totals.tsv" -v rt="$dhr" \
         -v t="$now" -v pt="$arch/point" '
         BEGIN {
@@ -2043,19 +2080,13 @@ roll_hour() {
             td += d; tu += u
         }
         END { printf "%s\t%.0f\t%.0f\n", t, td + rt, tu > pt }
-    ' "$STATE_DIR/totals.tsv" >> "$CFG_DATADIR/hourly.tsv"
+    ' "$STATE_DIR/totals.tsv" >> "$stage/hourly.tsv" || return 1
     if [ "$dwd" -gt 0 ] || [ "$dwu" -gt 0 ] ||
        { [ -n "${WAN_IF:-}" ] && [ -s "$STATE_DIR/wan.tsv" ]; }; then
-        printf '%s\t%s\t%s\n' "$now" "$dwd" "$dwu" >> "$CFG_DATADIR/series1h.tsv"
+        printf '%s\t%s\t%s\n' "$now" "$dwd" "$dwu" > "$stage/series1h.tsv" || return 1
     else
-        cat "$arch/point" >> "$CFG_DATADIR/series1h.tsv" 2>/dev/null
+        cat "$arch/point" > "$stage/series1h.tsv" 2>/dev/null || return 1
     fi
-    n=$(wc -l < "$CFG_DATADIR/series1h.tsv" 2>/dev/null || echo 0)
-    if [ "$n" -gt "$SERIES1H_MAX" ]; then
-        tail -n "$SERIES1H_MAX" "$CFG_DATADIR/series1h.tsv" > "$CFG_DATADIR/.series1h.new" 2>/dev/null \
-            && mv -f "$CFG_DATADIR/.series1h.new" "$CFG_DATADIR/series1h.tsv"
-    fi
-
     # clients.tsv covers both counter sources, including mid-hour switches.
     if [ -s "$STATE_DIR/clients.tsv" ]; then
         awk -F'\t' -v h="$hour" -v snap="$arch/clients.tsv" '
@@ -2068,16 +2099,16 @@ roll_hour() {
                 if (b < 0) b = 0
                 if (b > 0) printf "%s\tclient\t%s\t%.0f\t0\n", h, $1, b
             }
-        ' "$STATE_DIR/clients.tsv" >> "$CFG_DATADIR/hourly.tsv"
+        ' "$STATE_DIR/clients.tsv" >> "$stage/hourly.tsv" || return 1
     fi
 
-    app_clients "$arch/ac.tsv" | awk -F'\t' -v h="$hour" '
+    app_clients "$arch/ac.tsv" > "$arch/hour.agg" || return 1
+    awk -F'\t' -v h="$hour" '
         $1 != "" && $4 != "" { printf "%s\tapptop\t%s\t%s\t%.0f\t%.0f\n", h, $1, $4, $3 + 0, $2 + 0 }
-    ' >> "$CFG_DATADIR/hourly.tsv"
-    cp -f "$STATE_DIR/ac.tsv" "$arch/ac.tsv" 2>/dev/null
+    ' "$arch/hour.agg" >> "$stage/hourly.tsv" || return 1
 
     if [ "$dhr" -gt 0 ]; then
-        printf '%s\trouter\tproxy\t%s\t0\n' "$hour" "$dhr" >> "$CFG_DATADIR/hourly.tsv"
+        printf '%s\trouter\tproxy\t%s\t0\n' "$hour" "$dhr" >> "$stage/hourly.tsv" || return 1
     fi
 
     # The interface counters for this hour, as one more kind of row.  The name
@@ -2088,19 +2119,23 @@ roll_hour() {
     # how the router row above keeps a repeated roll of the same hour from
     # archiving the same bytes twice.
     if [ "$dwd" -gt 0 ] || [ "$dwu" -gt 0 ]; then
-        printf '%s\twan\t-\t%s\t%s\n' "$hour" "$dwd" "$dwu" >> "$CFG_DATADIR/hourly.tsv"
+        printf '%s\twan\t-\t%s\t%s\n' "$hour" "$dwd" "$dwu" >> "$stage/hourly.tsv" || return 1
     fi
 
-    # The snapshot is taken after the history has been appended, so a failure to
-    # write cannot also lose the bytes it was about to record.
-    cp -f "$STATE_DIR/totals.tsv"  "$arch/totals.tsv"  2>/dev/null
-    cp -f "$STATE_DIR/clients.tsv" "$arch/clients.tsv" 2>/dev/null
-    printf '%s\n' "$hr" > "$arch/router" 2>/dev/null
-    printf '%s\n%s\n' "$wd" "$wu" > "$arch/wan.snap" 2>/dev/null
+    printf '%s\n' "$hr" > "$stage/router" || return 1
+    printf '%s\n%s\n' "$wd" "$wu" > "$stage/wan.snap" || return 1
+    printf '%s\n' "$hour" > "$stage/hour" || return 1
+    finish_hour prepare || return 1
+
+    n=$(wc -l < "$CFG_DATADIR/series1h.tsv" 2>/dev/null || echo 0)
+    if [ "$n" -gt "$SERIES1H_MAX" ]; then
+        tail -n "$SERIES1H_MAX" "$CFG_DATADIR/series1h.tsv" > "$CFG_DATADIR/.series1h.new" 2>/dev/null \
+            && mv -f "$CFG_DATADIR/.series1h.new" "$CFG_DATADIR/series1h.tsv"
+    fi
 
     prune_hourly
-    printf '%s\n' "$hour" > "$STATE_DIR/hour"
     log "hourly bucket $hour written"
+    return 0
 }
 
 # Keep only the newest $CFG_RETENTION*24 distinct hours.
@@ -2336,10 +2371,21 @@ write_summary() {
 run() {
     load_config
     [ "$CFG_ENABLED" = "1" ] || { log "disabled by uci"; return 0; }
+    # The lock belongs to the shell open file description. A second
+    # collector cannot reset a live scan claim or promote a second hour.
+    mkdir -p "$STATE_DIR" || return 1
+    exec 9>>"$STATE_DIR/collector.lock"
+    # A live writer (including an orphaned archive commit) keeps the
+    # lock. Give short-lived helpers a bounded interval to exit on reload.
+    python3 -BS "$SELF_DIR/hourly.py" lock || return 1
+    collect_rounds
+}
+
+collect_rounds() {
     init_state
     rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state" "$STATE_DIR/window.tsv"
     identification_mode
-    auto_purge
+    [ -d "$STATE_DIR/arch/pending" ] || auto_purge
     log "started: interval=${CFG_INTERVAL}s lan4=$CFG_LAN4 lan6=$CFG_LAN6"
 
     # Publish a snapshot before doing any real work, so that the page reflects
@@ -2358,7 +2404,11 @@ run() {
     publish_current
     write_summary
 
-    local hour last_hour now
+    local hour last_hour now retry=0
+    # A reload continues the same state. Restarting this counter at 1
+    # makes a completed scan indistinguishable from an older snapshot.
+    read -r ROUNDS < "$STATE_DIR/rounds" || ROUNDS=0
+    case "$ROUNDS" in ''|0*|*[!0-9]*|????????????????*) ROUNDS=0 ;; esac
     last_hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
     while :; do
         refresh_lan6
@@ -2394,10 +2444,17 @@ run() {
         now=$(date +%s 2>/dev/null || echo 0)
         record_sample "$now"
         hour=$(date +%Y-%m-%dT%H 2>/dev/null)
-        if [ -n "$last_hour" ] && [ "$hour" != "$last_hour" ]; then
-            roll_hour
+        if [ "$retry" -gt 0 ]; then
+            retry=$((retry - 1))
+        elif [ -d "$STATE_DIR/arch/pending" ] ||
+             { [ -n "$hour" ] && [ "$hour" != "$last_hour" ]; }; then
+            if roll_hour; then
+                read -r last_hour < "$STATE_DIR/hour" || last_hour=$hour
+            else
+                log "hourly commit incomplete, retaining live counters for retry"
+                retry=5
+            fi
         fi
-        [ -n "$hour" ] && last_hour=$hour
         ROUNDS=$(( ${ROUNDS:-0} + 1 ))
         printf '%s\n' "$ROUNDS" > "$STATE_DIR/rounds"
         publish_current
@@ -2406,7 +2463,7 @@ run() {
         # One asynchronous pass per minute; the runner locks and times out itself.
         if [ "$((now - ${SITE_ICONS_AT:-0}))" -ge 60 ]; then
             SITE_ICONS_AT=$now
-            /bin/sh /usr/share/traffic/website-icons.sh >/dev/null 2>&1 &
+            /bin/sh /usr/share/traffic/website-icons.sh 9>&- >/dev/null 2>&1 &
         fi
         # The page's realtime meter samples once a second, which is finer than a
         # round.  This is a tick loop rather than one `sleep $CFG_INTERVAL` so the
@@ -2442,7 +2499,7 @@ run() {
             else
                 round_at=
             fi
-            [ "$wait_s" -gt 0 ] && sleep "$wait_s"
+            [ "$wait_s" -gt 0 ] && sleep "$wait_s" 9>&-
         done
         # the maximum of this round, folded into its minute bucket
         record_peak

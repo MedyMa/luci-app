@@ -65,12 +65,21 @@ function restore_closed(n,    i,v,t) {
         retired[t]=substr(f[i],length(v[1])+2); closed_at[t]=v[1]+0
     }
 }
-function save_closed(    current,t,bound) {
+function save_closed(    current,t,bound,forgotten) {
     current=ring?ring_seq:cursor
     bound=ring?capacity:4096
     printf "@closed\t%.0f",current > newst
-    for(t in retired)if(closed_at[t]>current-bound)
-        printf "\t%.0f|%s",closed_at[t],retired[t] > newst
+    for(t in retired) {
+        if(closed_at[t]>current-bound)
+            printf "\t%.0f|%s",closed_at[t],retired[t] > newst
+        else {
+            # Same policy as an evicted live baseline. A stale snapshot
+            # cannot re-bill a retired lifetime after the ring wraps.
+            # Smaller IDs with retained baselines still get their deltas.
+            forgotten=substr(t,4)
+            if(cmp(forgotten,floor_id)>0)floor_id=forgotten
+        }
+    }
     printf "\n" > newst
 }
 function number(n) { return sprintf("%.0f",n) }
@@ -304,6 +313,13 @@ BEGIN {
     if(!migration && (dirzone || seq) && zone!="0" && nzones==1 &&
        nids==1 && id~/^[1-9][0-9]*$/ && nt==2)migrate_zero()
     key=$1 "|" proto "|" src "|" sport "|" dst "|" dport suffix
+    # The kernel allocates a unique traffic_id per lifetime. Reject a
+    # torn scan before committing its cursor if one lifetime is presented
+    # as two connections. Only compare after resolving lossy terminal keys.
+    if(nids==1 && nt==2 && id!="0") {
+        if(life in scanned && scanned[life]!=key) { bad=1; next }
+        scanned[life]=key
+    }
     if(!seq && nids==1 && nt==2 && !(proto in protocol)) {
         if(proto=="unknown" && $4 in named) { bad=1; next }
         ipnum[key]="p:" $4
