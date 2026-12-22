@@ -170,6 +170,16 @@ No source tags means unavailable. Global PPE readings are for reconciliation
 only. The bounded terminal cursor also remembers retired lifetimes to reject
 stale live replays, without suppressing other connections on the same tuple.
 
+On the standard BPI-R4 25.12 profile, expand **Client traffic by path**
+for the latest completed gateway interval. This reads
+`ubus call luci.traffic getPathTotals` only while open. The read-only RPC
+checks both clocks and reconciles the per-direction row sums before
+returning totals. It sends no client addresses, hostnames or application
+labels. Software, verified PPE writeback and unknown partition that
+interval. They never augment the WAN counters or historical totals.
+A firmware without `CONFIG_KERNEL_NF_HNAT_CT_SOURCES` still collects
+traffic and reports this breakdown as unavailable.
+
 Optional CX0 work requires a persistent root, this boot's successful recovery
 and separate operator approval. Traffic never generates an approval. Without
 one, ordinary software classification and accounting continue. Each eligible

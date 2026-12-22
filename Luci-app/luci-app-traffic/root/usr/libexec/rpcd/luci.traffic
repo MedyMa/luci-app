@@ -483,6 +483,7 @@ case "$1" in
 		json_init
 		json_add_object "getSummary"; json_close_object
 		json_add_object "getWindow"; json_close_object
+		json_add_object "getPathTotals"; json_close_object
 		json_add_object "getLive"; json_close_object
 		json_add_object "getNpuStatus"; json_close_object
 		json_add_object "getHourly"
@@ -519,6 +520,10 @@ case "$1" in
 		case "$2" in
 			getSummary) get_summary ;;
 			getWindow) get_window ;;
+			getPathTotals)
+				python3 -BS /usr/share/traffic/window.py "$STATE_DIR" --path-totals ||
+					printf '{"coverage":"unavailable"}\n'
+				;;
 			getLive)    get_live ;;
 			getNpuStatus) get_npu_status ;;
 			getHourly)  get_hourly_safe "$arg_hours" ;;

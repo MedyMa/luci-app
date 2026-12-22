@@ -862,3 +862,30 @@ msgstr "客户端统计不完整"
 
 msgid "Client data unavailable"
 msgstr "客户端数据暂不可用"
+
+msgid "Client traffic by path"
+msgstr "客户端软硬分账"
+
+msgid "Latest CT interval"
+msgstr "最近一次连接跟踪采样"
+
+msgid "No verified CT source breakdown for this interval."
+msgstr "本次采样暂无可核实的分账数据。"
+
+msgid "Partial coverage"
+msgstr "部分覆盖"
+
+msgid "CT total"
+msgstr "连接跟踪合计"
+
+msgid "Software path"
+msgstr "软件路径"
+
+msgid "PPE written to CT"
+msgstr "PPE 已回写"
+
+msgid "Unattributed path"
+msgstr "来源未知"
+
+msgid "Client gateway traffic only. PPE is included in CT. WAN is counted separately."
+msgstr "仅统计客户端经过网关的流量，已含 PPE 回写。WAN 流量独立计量。"

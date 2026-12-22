@@ -311,7 +311,65 @@ def publish(mode, interval):
     save('window.json', obj)
 
 
+def path_totals(data, now, mono):
+    """Return only a fresh, reconciled client-gateway cut, without identities."""
+    def count(value):
+        return type(value) is int and 0 <= value < 2**53
+
+    fields = ('start', 'end', 'expires', 'interval_ms', 'sample_mono_ms', 'up', 'down')
+    if (not all(count(data[key]) for key in fields) or
+            type(data['schema']) is not int or data['schema'] != 1 or
+            data['source'] != 'conntrack' or data['coverage'] not in ('observed', 'limited')):
+        raise ValueError('invalid window')
+    start, end, expires, duration, tick, up, down = (data[k] for k in fields)
+    # Like getWindow, require both clocks. Only export the remaining lifetime.
+    remaining = min((expires - now)*1000, (expires - end)*1000 - (mono - tick))
+    if (not 0 < start < end <= now or not 0 < tick <= mono or not duration or
+            abs((end-start)*1000-duration) > 2000 or remaining <= 0 or not count(up+down)):
+        raise ValueError('stale window')
+    proof = data['ct_sources']
+    rows = data['rows']
+    if (type(proof['schema']) is not int or proof['schema'] != 1 or
+            proof['coverage'] not in ('observed', 'partial') or
+            not isinstance(rows, list) or len(rows) > LIMIT+1):
+        raise ValueError('no source proof')
+    result = dict(schema=1, coverage=proof['coverage'], end=end, interval_ms=duration,
+                  remaining_ms=remaining, up=up, down=down)
+    if data['coverage'] == 'limited':
+        result['coverage'] = 'partial'
+    for direction in ('up', 'down'):
+        sums = dict.fromkeys(('software', 'ppe_written', 'unknown'), 0)
+        for row in rows:
+            values = row['ct_sources'][direction]
+            if (not count(row[direction]) or not all(count(values[key]) for key in sums) or
+                    sum(values[key] for key in sums) != row[direction]):
+                raise ValueError('invalid row')
+            for key in sums:
+                sums[key] += values[key]
+        if (sum(sums.values()) != data[direction] or
+                any(not count(proof[direction][k]) or proof[direction][k] != sums[k] for k in sums) or
+                (proof['coverage'] == 'observed' and sums['unknown'])):
+            raise ValueError('source mismatch')
+        result[direction + '_sources'] = sums
+    return result
+
+
+def read_path_totals(directory):
+    try:
+        with open(os.path.join(directory, 'window.json'), 'rb') as stream:
+            raw = stream.read(56001)
+        if len(raw) <= 56000:
+            return path_totals(json.loads(raw), int(time.time()),
+                               time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return dict(coverage='unavailable')
+
+
 if __name__ == '__main__':
     os.umask(0o077)
-    os.chdir(sys.argv[1])
-    publish(sys.argv[2], int(sys.argv[3]))
+    if sys.argv[2:] == ['--path-totals']:
+        print(json.dumps(read_path_totals(sys.argv[1]), separators=(',', ':')))
+    else:
+        os.chdir(sys.argv[1])
+        publish(sys.argv[2], int(sys.argv[3]))

@@ -6,6 +6,7 @@
 
 var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
 var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus', reject: true, nobatch: true });
+var callPathTotals = rpc.declare({ object: 'luci.traffic', method: 'getPathTotals', reject: true, nobatch: true });
 var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary', reject: true, nobatch: true });
 var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', reject: true, nobatch: true, params: [ 'hours', 'cursor', 'offset' ] });
 var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', reject: true, nobatch: true, params: [ 'range' ] });
@@ -621,6 +622,80 @@ function hardwareNote(card, title, state) {
 		el('span', { 'class':'tf-tops-subtitle' }, [state])
 	]) ]);
 	card.style.display = '';
+}
+
+// A gateway window is a subset of CT. Never add the global PPE diagnostic
+// (a different clock and scope) to a client, application or WAN total.
+function sourceWindow(w) {
+	if (!w || w.schema !== 1 || !['observed', 'partial'].includes(w.coverage) ||
+	    !counter(w.interval_ms) || !w.interval_ms || !counter(w.end) || !w.end ||
+	    w.end > 8640000000000 || !counter(w.remaining_ms) || !counter(w.up + w.down))
+		return false;
+	return ['up', 'down'].every(function(dir) {
+		var p = w[dir + '_sources'];
+		return p && counter(w[dir]) && counter(p.software) && counter(p.ppe_written) &&
+			counter(p.unknown) && (w.coverage !== 'observed' || !p.unknown) &&
+			p.software + p.ppe_written + p.unknown === w[dir];
+	});
+}
+
+function sourceCard() {
+	var body = el('div'), card = el('details', { 'class': 'tf-card tf-tops-card tf-ct' }, [
+		el('summary', { 'class': 'tf-tops-head' }, [
+			el('span', { 'class': 'tf-tops-title' }, [ _('Client traffic by path') ]),
+			el('span', { 'class': 'tf-tops-subtitle' }, [ _('Latest CT interval') ])
+		]), body
+	]);
+	var generation = 0, busy = false, expiry;
+	function clearSample() {
+		body.textContent = _('No verified CT source breakdown for this interval.');
+	}
+	function reset() {
+		generation++;
+		clearTimeout(expiry);
+		busy = false;
+		body.textContent = _('Loading…');
+	}
+	function read() {
+		if (!card.open || document.hidden || !card.isConnected || busy) return;
+		var id = generation, started = performance.now();
+		busy = true;
+		return timed(callPathTotals).catch(function() { return null; }).then(function(w) {
+			if (id !== generation || !card.isConnected) return;
+			busy = false;
+			clearTimeout(expiry);
+			var left = sourceWindow(w) ? w.remaining_ms - (performance.now() - started) : 0;
+			if (left <= 0) return clearSample();
+			expiry = setTimeout(clearSample, left);
+			var up = w.up_sources, down = w.down_sources;
+			function metric(label, up, down) {
+				return el('div', { 'class': 'tf-tops-metric' }, [
+					el('span', { 'class': 'tf-tops-label' }, [ label ]),
+					el('b', { 'class': 'tf-tops-value' }, [ fmtBytes(up + down) ]),
+					el('small', { 'class': 'tf-tops-note' }, [ '↑ ' + fmtBytes(up) + '  ↓ ' + fmtBytes(down) ])
+				]);
+			}
+			var note = lastSeen(w.end * 1000) + ' · ' + (w.interval_ms / 1000).toFixed(1) + ' s';
+			if (w.coverage === 'partial') note += ' · ' + _('Partial coverage');
+			dom.content(body, [
+				el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
+					metric(_('CT total'), w.up, w.down),
+					metric(_('Software path'), up.software, down.software),
+					metric(_('PPE written to CT'), up.ppe_written, down.ppe_written),
+					metric(_('Unattributed path'), up.unknown, down.unknown)
+				]),
+				el('small', { 'class': 'tf-tops-note' }, [ note + ' · ' + _('Client gateway traffic only. PPE is included in CT. WAN is counted separately.') ])
+			]);
+		});
+	}
+	// No additional RPC on first paint or while the breakdown is closed.
+	card.addEventListener('toggle', function() { reset(); read(); });
+	document.addEventListener('visibilitychange', function visible() {
+		if (!card.isConnected) return document.removeEventListener('visibilitychange', visible);
+		reset(); read();
+	});
+	poll.add(read, 10);
+	return card;
 }
 
 function hardwareCard(title) {
@@ -1344,6 +1419,7 @@ return view.extend({
 			statCard,
 			this.topsCardEl,
 			this.mirrorCard,
+			sourceCard(),
 
 			/* The composition sits above the table rather than beside it: the two
 			 * were a flexible two-column row, and below the tablet breakpoint that

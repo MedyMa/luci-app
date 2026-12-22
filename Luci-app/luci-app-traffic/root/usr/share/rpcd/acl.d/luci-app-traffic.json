@@ -5,7 +5,7 @@
 			"uci": [ "traffic" ],
 			"ubus": {
 				"luci.dpdk": [ "snapshot" ],
-				"luci.traffic": [ "getSummary", "getWindow", "getHourly", "getHourlyChunk", "getSeries", "resolveNow", "getLive", "getNpuStatus" ]
+				"luci.traffic": [ "getSummary", "getWindow", "getPathTotals", "getHourly", "getHourlyChunk", "getSeries", "resolveNow", "getLive", "getNpuStatus" ]
 			}
 		},
 		"write": {
