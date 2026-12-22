@@ -15,6 +15,7 @@ assert.ok(end>0);
 vm.runInContext(src.slice(0,end)+`
 loadStylesheet=()=>Promise.resolve();
 summaryCard=(reload,open)=>{globalThis.reload=reload;globalThis.open=open;return {node:{},loading(){}, update(d,stale,sampledAt){log.push({kind:'summary',data:d,stale,sampledAt})}}};
+globalThis.realTopology=topology;icon=()=>null;
 topology=(d,stale)=>{log.push({kind:'topology',stale}); return {}};
 distribution=()=>({});
 detailPanel=()=>({panel:{},update(d,tab,band,stale){log.push({kind:'detail',stale,data:d})}});
@@ -48,6 +49,15 @@ async function wait() { await new Promise(r=>setImmediate(r)); }
   for(const age of [-1,null,undefined,NaN,Infinity,-Infinity,false,'0',121])
     assert.notEqual(ctx.connection({...first,inform_age:age})[1],'ok');
   for(const age of [0,119,120])assert.equal(ctx.connection({...first,inform_age:age})[1],'ok');
+  ctx.performance={now:()=>10};
+  const online={...first,inform_age:1,settings:{...settings,wired_host:true}};
+  const graph=ctx.realTopology(online,false);
+  assert.equal(ctx.connection(online)[0],'Connected');
+  assert.ok(flatten(graph).includes('Connected'));
+  assert.deepEqual(Array.from(graph.children,x=>x.tag),['div','div','div']);
+  assert.ok(flatten(graph).includes('BPI-R4 wired client'));
+  assert.equal(ctx.realTopology({...online,settings},false).children.length,2);
+  assert.ok(!flatten(ctx.realTopology(online,true)).includes('Connected'));
   console.log('PASS first radio failure, current settings only, recovery invalidates stale editor, bounded receipt age');
   log=[];ctx.log=log;submitted=0;
   returned.render();

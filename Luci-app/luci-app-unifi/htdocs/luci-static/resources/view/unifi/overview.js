@@ -121,7 +121,7 @@ function connection(d) {
 	if (!d.paired) return [_('Awaiting adoption'), 'warn'];
 	if (d.adoption_recovery === 'requested') return [_('Retrying adoption'), 'warn'];
 	if (d.adoption_recovery === 'available') return [_('Inform returned HTTP %s').format(400), 'warn'];
-	if (recentInform(d)) return [_('Inform response received'), 'ok'];
+	if (recentInform(d)) return [_('Connected'), 'ok'];
 	if (Number.isInteger(d.inform_error)) return [_('Inform returned HTTP %s').format(d.inform_error), 'warn'];
 	if (d.inform_error === 'reply') return [_('Invalid inform response'), 'warn'];
 	if (d.inform_error === 'transport') return [_('Inform connection failed'), 'warn'];
@@ -424,7 +424,6 @@ function topology(d, stale, reload) {
 				? div('uf-actions', [chip(status, tone), btn(_('Retry adoption'), 'btn cbi-button', () => confirmRecovery(d, reload))])
 				: chip(status, tone)]),
 		graph,
-		E('small', {}, t(_('An inform response confirms the device connection, not controller acceptance of client statistics.'))),
 		...(d.settings.wired_host && d.settings.enabled ? [div('uf-host', [
 			icon('wire'), E('strong', {}, t(_('BPI-R4 wired client'))),
 			E('small', { dir: 'auto' }, t(hostState(d)))
@@ -1396,7 +1395,7 @@ function showSettings(d, reload) {
 	const err = E('p', { 'class': 'uf-error', role: 'alert' });
 	const errors = { network: _('Select an available management interface.'),
 		controller_config: _('Wait for the adopted E7 to receive Wi-Fi settings from the UCG.'),
-		version: _('Use three or four numeric components, for example 8.8.14.20179.'),
+		version: _('Use three or four numeric components, for example 8.8.16.20189.'),
 		binding: _('Select one independent AP at most per band and enter its controller WLAN ID.'),
 		slot: _('The chosen secondary AP is no longer available. Reopen settings to refresh.'),
 		controller_wlan: _('Select a new, distinctly named WLAN assigned to this E7 in UniFi Network.'),
