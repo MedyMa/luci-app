@@ -1,3 +1,5 @@
 config settings 'main'
 	option mode 'cpu'
 	option tx_mode 'native'
+	option vision 'off'
+	option mihomo 'off off'
