@@ -32,4 +32,24 @@ with TemporaryDirectory() as tmp:
         pass
     assert marker.exists() and apply('auto', True, boot=True) == 'interrupted'
     env['load'].assert_called_once()
+    marker.unlink()
+    env['LOCK'] = str(Path(tmp) / 'lock')
+    manual = dict(mode='auto', load=True)
+    assert env['run_locked']('apply', dict(mode='auto', load=False)) == 'confirm'
+    assert not marker.exists()
+    try:
+        env['run_locked']('apply', manual)
+        raise AssertionError('unexpected success')
+    except TimeoutError:
+        pass
+    assert marker.exists() and apply('auto', True, boot=True) == 'interrupted'
+    env['load'].assert_called_with()
+    assert env['load'].call_count == 2
+    def save(field, value):
+        assert marker.is_file() and (field, value) == ('mode', 'auto')
+    env.update(status=Mock(side_effect=[initial, ready, dict(ready, mode='auto')]),
+               save=Mock(side_effect=save), load=Mock(return_value=''))
+    assert env['run_locked']('apply', manual) == ''
+    env['save'].assert_called_once()
+    assert not marker.exists()
 print('PASS unattended startup, verification, interruption and retry guard')
