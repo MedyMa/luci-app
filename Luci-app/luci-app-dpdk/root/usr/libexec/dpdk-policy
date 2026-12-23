@@ -164,16 +164,15 @@ def watch():
         except (OSError, ValueError, subprocess.SubprocessError):
             # Do not treat a failed nft dump as "PassWall stopped".
             try:
-                if current() != HOLD:
-                    write(HOLD)
-            except ValueError:
-                # A malformed read also needs the conservative policy.
+                held = current() == HOLD
+            except (OSError, ValueError):
+                # A temporary read failure need not prevent the veto.
+                held = False
+            if not held and os.path.exists(CONTROL):
                 try:
                     write(HOLD)
                 except OSError:
                     pass
-            except OSError:
-                pass
             # Retry a transient failure once at the normal event interval.
             # A persistent failure retains the slow cadence and the veto.
             off_since = None

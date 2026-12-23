@@ -184,52 +184,27 @@
 .dp-page button.dp-info {border:0;padding:0;width:26px;height:26px;border-radius:50%;background:none;color:var(--muted);cursor:help}
 .dp-page .dp-info .dp-icon {width:16px;height:16px;color:inherit}
 .dp-page .dp-info:is(:hover,:focus) {color:var(--accent)}
-.dp-page .dp-tip {
-	display:block; margin:0 0 12px;
-	--tip-paper:#f7faff; --tip-tint:rgba(247,250,255,.72); --tip-edge:rgba(255,255,255,.88);
-	--tip-shadow:rgba(26,52,88,.15); color:#162439; background:var(--tip-paper);
-	box-sizing:border-box; padding:10px 13px; border:1px solid rgba(114,139,174,.28); border-radius:13px;
-	box-shadow:0 9px 28px var(--tip-shadow),0 2px 6px rgba(12,25,46,.06),inset 0 1px 0 var(--tip-edge);
+.dp-page .dp-help .dp-tip {
+	position:fixed; inset:auto; z-index:1000; display:block; margin:0;
+	width:max-content; max-width:min(24rem,calc(100vw - 24px)); height:auto;
+	overflow:auto; overscroll-behavior:contain; color:var(--ink); background:transparent;
+	box-sizing:border-box; padding:10px 13px; border:1px solid color-mix(in srgb,currentColor 18%,transparent); border-radius:13px;
+	box-shadow:0 8px 24px rgba(0,0,0,.14),inset 0 1px 0 rgba(255,255,255,.22);
+	-webkit-backdrop-filter:blur(22px) saturate(135%); backdrop-filter:blur(22px) saturate(135%);
 	font:400 13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;
-	text-align:start; overflow-wrap:anywhere; white-space:normal;
+	text-align:start; overflow-wrap:anywhere; white-space:pre-line;
 }
-:where([data-argon-mode=dark],[data-darkmode=true],[data-theme=dark],.dark) .dp-page .dp-tip {
-	--tip-paper:#192331; --tip-tint:rgba(19,29,43,.78); --tip-edge:rgba(255,255,255,.15);
-	--tip-shadow:rgba(0,0,0,.32); color:#f3f7ff; border-color:rgba(196,218,247,.21);
+@media (forced-colors:active) {
+	.dp-page .dp-help .dp-tip { border-color:CanvasText; box-shadow:none; }
 }
-@media (prefers-color-scheme:dark) {
-	:where(:root:not([data-argon-mode=light],[data-theme=light],[data-darkmode=false])) .dp-page .dp-tip {
-		--tip-paper:#192331; --tip-tint:rgba(19,29,43,.78); --tip-edge:rgba(255,255,255,.15);
-		--tip-shadow:rgba(0,0,0,.32); color:#f3f7ff; border-color:rgba(196,218,247,.21);
-	}
-}
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-	@media not all and (prefers-reduced-transparency:reduce) {
-		.dp-page .dp-tip {
-			background:linear-gradient(145deg,rgba(255,255,255,.12),transparent 52%),var(--tip-tint);
-			-webkit-backdrop-filter:blur(20px) saturate(155%); backdrop-filter:blur(20px) saturate(155%);
-		}
-	}
-}
-@media (prefers-contrast:more) or (forced-colors:active) {
-	.dp-page .dp-tip {
-		color:CanvasText; background:Canvas; border-color:CanvasText; box-shadow:none;
-		-webkit-backdrop-filter:none; backdrop-filter:none;
-	}
-}
-.dp-page .dp-summary>.dp-tip {margin-inline:var(--pad)}
 .dp-page .dp-sample {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 20px;font-size:13px;font-variant-numeric:tabular-nums}
 .dp-sample-head,.dp-sample-item {display:flex;align-items:baseline;justify-content:space-between;gap:4px;min-width:0}
 .dp-sample-head {grid-column:1/-1}
 .dp-sample-head>span:first-child {display:inline-flex;align-items:center}
 .dp-sample-head>span:first-child>span:first-child {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .dp-sample-head>span:last-child,.dp-sample-head .dp-help {flex:none}
-.dp-page .dp-sample-head .dp-tip {
-	position:absolute;left:calc(100% + 4px);top:50%;transform:translateY(-50%);z-index:3;
-	width:max-content;max-width:min(18rem,calc(100cqw - 36px));padding:6px 11px;margin:0;pointer-events:none;
-}
-.dp-page .dp-sample-head .dp-tip.dp-above {top:auto;bottom:calc(100% + 3px);left:50%;transform:translateX(-50%)}
-.dp-page .dp-flow>.dp-tip {margin:0;white-space:pre-line;overflow-wrap:anywhere;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;height:min(16em,40vh);margin-top:6px}
+.dp-page .dp-flow .dp-tip {max-width:min(30rem,calc(100vw - 24px))}
+.dp-page .dp-sample-head .dp-tip {padding:6px 11px}
 .dp-page .dp-help.dp-alert .dp-info {color:var(--red)}
 .dp-sample-head span:first-child {color:var(--accent);font-weight:600}
 .dp-sample-item span:last-child {color:var(--ink);font-weight:600;text-align:right;white-space:nowrap}

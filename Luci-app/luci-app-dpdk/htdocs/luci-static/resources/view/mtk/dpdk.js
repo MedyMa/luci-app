@@ -60,26 +60,78 @@ const modes = {
 	isolated: ['独立网口模式', '两个无 IP 的独立网口做二层转发，绕过路由和防火墙。掉链或心跳超时自动释放，恢复后需重新启动。'],
 	full: ['完整接管模式', '自研 ePMD 直接使用双 SFP+ 的 DMA 队列。只能用独立 RAM 镜像从串口冷启动，普通固件无法在线切换。']
 };
-let helpId=0;
+let helpId=0, closeActiveHelp;
 function help(title, description) {
 	const id='dp-tip-'+(++helpId);
-	const tip=E('span',{id,class:'dp-tip',role:'tooltip'},[text(description)]);
+	const tip=E('span',{id,class:'dp-tip',role:'tooltip',popover:'manual'},[text(description)]);
 	const button=E('button',{type:'button',class:'dp-info','aria-label':title,'aria-describedby':id,'aria-expanded':'false'},[icon('info')]);
-	const host=E('span',{class:'dp-help'},[button]);
-	let pinned=false;
-	const show=on=>{
-		tip.hidden=!on;
-		button.setAttribute('aria-expanded',String(on));
-	};
-	const close=()=>{pinned=false;show(false);};
-	host.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse') show(true);});
-	host.addEventListener('pointerleave',()=>{if(!pinned) show(false);});
-	button.addEventListener('focus',()=>{if(button.matches(':focus-visible')) show(true);});
-	button.addEventListener('click',()=>{button.focus({preventScroll:true});pinned=!pinned;show(pinned);});
+	const host=E('span',{class:'dp-help'},[button,tip]);
+	let pinned=false, timer;
+	tip.hidden=true;
+
+	// Keep all hints out of the card layout, including during live updates.
+	function place() {
+		if (tip.hidden) return;
+		const r=button.getBoundingClientRect(), edge=10, gap=6;
+		const w=document.documentElement.clientWidth, h=window.innerHeight;
+		if (!r.width || r.bottom<=0 || r.top>=h) return close();
+		const above=r.top-gap-edge, below=h-r.bottom-gap-edge;
+		tip.style.maxHeight=Math.max(0,above,below)+'px';
+		const left=Math.min(w-edge-tip.offsetWidth,r.left+r.width/2-tip.offsetWidth/2);
+		tip.style.left=Math.max(edge,left)+'px';
+		tip.style.top=(tip.offsetHeight<=below || below>=above ?
+			r.bottom+gap : r.top-gap-tip.offsetHeight)+'px';
+	}
+	const observer=new ResizeObserver(place);
+	function dismiss(e) {
+		if (e.key==='Escape' || (e.type==='pointerdown' && !host.contains(e.target))) close();
+	}
+	function listen(on) {
+		const method=on?'addEventListener':'removeEventListener';
+		window[method]('resize',place);
+		window[method]('scroll',place,true);
+		document[method]('keydown',dismiss);
+		document[method]('pointerdown',dismiss,true);
+	}
+	function close() {
+		clearTimeout(timer);
+		pinned=false;
+		if (tip.hidden) return;
+		closeActiveHelp=null;
+		observer.disconnect();
+		listen(false);
+		tip.hidePopover?.();
+		tip.hidden=true;
+		button.setAttribute('aria-expanded','false');
+	}
+	function show() {
+		clearTimeout(timer);
+		if (!tip.hidden || !host.isConnected) return;
+		closeActiveHelp?.();
+		closeActiveHelp=close;
+		button.setAttribute('aria-expanded','true');
+		tip.hidden=false;
+		tip.showPopover?.();
+		listen(true);
+		observer.observe(tip);
+		observer.observe(button);
+		place();
+	}
+	host.addEventListener('pointerenter',e=>{if(e.pointerType==='mouse') show();});
+	// Allow the pointer to cross the gap to scroll long hardware samples.
+	host.addEventListener('pointerleave',()=>{if(!pinned) timer=setTimeout(close,150);});
+	button.addEventListener('focus',()=>{if(button.matches(':focus-visible')) show();});
+	button.addEventListener('click',()=>{
+		button.focus({preventScroll:true});
+		if (pinned) return close();
+		pinned=true;
+		show();
+	});
 	button.addEventListener('blur',close);
-	button.addEventListener('keydown',e=>{if(e.key==='Escape') close();});
-	show(false);
-	return {host,tip,close,set:msg=>{if(tip.textContent!==msg) tip.textContent=msg;}};
+	return {host,close,set:msg=>{
+		if (tip.textContent!==msg) tip.textContent=msg;
+		if (!tip.hidden) place();
+	}};
 }
 const names = ['dpdklab0', 'dpdklab1'];
 const paths = {
@@ -278,7 +330,7 @@ function restoreOnReload(page) {
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r61'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r66'});
 		const ready = new Promise(resolve => {
 			const timer = setTimeout(resolve, 3000);
 			link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
@@ -339,7 +391,7 @@ return view.extend({
 			]);
 		}
 		const services=div('dp-card dp-services',[
-			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware,pathsHelp.tip]),
+			panel('flow','五元组分类与耗时',flowState,[metrics,rules,hardware]),
 			panel('eip','EIP-197',eipState,[eipModules,eipCounters]),
 			panel('guard','PassWall',guardState,[guardText])
 		]);
@@ -378,22 +430,11 @@ return view.extend({
 			showCounters(state ? [state,bytes(info.bytes),count(info.enc),count(info.dec),
 				count(info.pending),count(info.rejected),count(info.bad_tag),count(info.faults)] : null);
 		}
-		quality.host.append(quality.tip);
 		const stats=div('dp-sample',[
 			div('dp-sample-head',[E('span',{},[sampleTitle,quality.host]),sampleTime]),
 			...sampleLabels.map((title,i)=>
 				div('dp-sample-item',[label(title),sampleValues[i]]))
 		]);
-		// Keep the sampling interval readable on narrow screens and long interface names.
-		const fitQuality=()=>{
-			if (quality.tip.hidden || !stats.isConnected) return;
-			const button=quality.host.getBoundingClientRect();
-			const room=sampleTime.getBoundingClientRect().left-button.right;
-			quality.tip.classList.toggle('dp-above',quality.tip.offsetWidth+10>room);
-		};
-		const fitObserver=new ResizeObserver(fitQuality);
-		for (const node of [quality.tip,quality.host.parentNode,sampleTime,stats])
-			fitObserver.observe(node);
 		stats.hidden=true;
 		function setText(node,value) {
 			if (node.textContent!==value) node.textContent=value;
@@ -768,6 +809,7 @@ return view.extend({
 				});
 			}
 			filterPanel.hidden=!filter;
+			if (!filter) filterHelp.close();
 			npu.textContent=c.npu==='full'?'表已满':'有空位';
 			allowed={monitor:c.mode==='normal'&&c.engine&&p?.sample&&!blocks.includes('DMA'),
 				start:c.mode==='normal'&&!c.hnat&&!blocks.length&&c.engine&&c.isolated&&c.uio&&pairReady,
@@ -868,9 +910,9 @@ return view.extend({
 		const rateHelp=help('统计范围','根据所选接口的接收和发送字节增量计算，不叠加 LAN 和 WAN。');
 		const filterHelp=help('规则说明','逻辑位与机身端口编号可能不同。规则在停止转发后保留，回读结果来自驱动表。');
 		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope]);
-		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},['接口速率 · Mbps',rateHelp.host]),period]),rateHelp.tip,legend,chart]);
+		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},['接口速率 · Mbps',rateHelp.host]),period]),legend,chart]);
 		const filter=div('dp-filter',[
-			div('dp-head',[E('h3',{},[icon('filter'),text('NPU MAC 过滤'),filterHelp.host]),npu]),filterHelp.tip,
+			div('dp-head',[E('h3',{},[icon('filter'),text('NPU MAC 过滤'),filterHelp.host]),npu]),
 			div('dp-fields',[E('label',{},['MAC 地址',mac]),E('label',{},['逻辑端口',port]),
 				div('dp-controls',[action('lookup','查询',saved,'find'),action('add','添加',saved,null,'dp-primary','确认写入该 MAC 的端口位？'),
 					action('del','删除',saved,null,'dp-danger','确认删除该 MAC 的端口位？')])]),
@@ -881,7 +923,7 @@ return view.extend({
 		action('stop',null,notice,null,'','确认停止当前 DPDK 服务？已隔离的网口不会自动移回 LAN 或 WAN。');
 		const table=div('dp-table',[div('dp-row dp-thead',['接口','链路状态','MTU','接收总量','发送总量'].map(t=>label(t))),rows]);
 		const filterPanel=div('dp-card dp-block',[filter]);
-		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,modeHelp.tip,preflight,notice,stats]),div('dp-grid',[topology,traffic]),services,
+		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,preflight,notice,stats]),div('dp-grid',[topology,traffic]),services,
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
 		restoreOnReload(page);

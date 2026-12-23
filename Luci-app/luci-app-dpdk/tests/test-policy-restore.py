@@ -22,7 +22,7 @@ class Done(Exception):
     pass
 
 
-def check(states, writes, times):
+def check(states, writes, times, unreadable=False):
     elapsed, active = 0, mark
     calls, actual = [], []
     def sleep(delay):
@@ -44,6 +44,12 @@ def check(states, writes, times):
     env.update(socket=SimpleNamespace(), time=SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep),
                os=SimpleNamespace(path=SimpleNamespace(exists=lambda path: True)), current=lambda: active,
                transition=lambda: False, write=write, snapshot=snapshot)
+    if unreadable:
+        def read_control():
+            if not elapsed:
+                raise OSError
+            return active
+        env['current'] = read_control
     try:
         watch()
     except Done:
@@ -56,6 +62,7 @@ blocked = (hold, None)
 check([OSError(), policy, policy], [hold, mark], [0, .5, 1.5])
 check([OSError(), OSError(), policy], [hold, mark], [0, .5, 3.5])
 check([off, policy], [hold, mark], [0, .5])
+check([policy, policy], [hold, mark], [0, .5], unreadable=True)
 check([off, off, off], [hold, 0], [0, .5, 1.5])
 check([off, OSError(), off, off], [hold, 0], [0, .5, 1, 1.5])
 check([off, blocked, off, off], [hold, 0], [0, .5, 1.5, 2])

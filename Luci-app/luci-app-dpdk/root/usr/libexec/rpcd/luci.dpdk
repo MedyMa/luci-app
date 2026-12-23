@@ -512,7 +512,13 @@ def restore():
             time.sleep(1)
             continue
         with open(LOCK, 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # A concurrent RPC may be stopping or changing the monitor.
+                # Retry only lock acquisition, never a submitted procd start.
+                time.sleep(.5)
+                continue
             if time.monotonic() < end and saved_source() == key:
                 call('monitor', {'source': key})
         return

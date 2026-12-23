@@ -66,6 +66,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert rpc['snapshot']() == {'monitoring': False}
     print('PASS remembered role, boot restore, failed stop retains, confirmed stop clears')
 
+    # Only a busy flock is retryable. Stop/role changes during the
+    # wait must win and a permanent owner must not hold up the worker.
+    for change in ('release', 'off', 'wan', 'timeout'):
+        now = [0]
+        rpc['remember']('lan')
+        def retry(delay):
+            now[0] += delay
+            if change in ('off', 'wan'):
+                rpc['remember'](change)
+        launch = Mock()
+        with patch.dict(env, call=launch, time=SimpleNamespace(monotonic=lambda: now[0], sleep=retry)):
+            owner = BlockingIOError if change == 'timeout' else [BlockingIOError(), None]
+            with patch.object(env['fcntl'], 'flock', side_effect=owner):
+                rpc['restore']()
+        if change == 'release':
+            launch.assert_called_once_with('monitor', {'source': 'lan'})
+        else:
+            launch.assert_not_called()
+        assert now[0] == (rpc['RESTORE_WAIT'] if change == 'timeout' else .5)
+    print('PASS restore lock contention, concurrent stop, role change, bounded timeout')
+
     # Cancel an in-flight boot attempt and time out a missing netifd role.
     rpc['remember']('lan')
     now=[0]
