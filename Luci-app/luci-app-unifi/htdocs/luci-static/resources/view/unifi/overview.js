@@ -4,7 +4,7 @@
 'require poll';
 'require ui';
 
-const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', params: ['radio_details', 'client_details'], expect: { '': {} } });
+const getStatus = rpc.declare({ object: 'luci.unifi', method: 'status', nobatch: true, params: ['radio_details', 'client_details'], expect: { '': {} } });
 const configure = rpc.declare({ object: 'luci.unifi', method: 'configure', nobatch: true, params: ['previous', 'settings'], expect: { '': {} } });
 const recoverAdoption = rpc.declare({ object: 'luci.unifi', method: 'recover_adoption', nobatch: true, params: ['url', 'mac'], expect: { '': {} } });
 const getDirect = rpc.declare({ object: 'luci.unifi', method: 'direct_info', expect: { '': {} } });
@@ -17,7 +17,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r58' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r64' });
 		stylesheetReady = new Promise(resolve => {
 			const timer = setTimeout(() => {
 				link.onload = link.onerror = null;
@@ -913,6 +913,148 @@ function clientGroups(clients) {
 	return groups.values();
 }
 
+// Sample each visible radio once per tick, using the existing iwinfo read permission.
+const readPeers = rpc.declare({ object: 'iwinfo', method: 'assoclist', nobatch: true, params: ['device'], expect: { '': {} } });
+function count(n) { return Number.isSafeInteger(n) && n >= 0; }
+
+function liveOwner(c, clients) {
+	// Some MLO drivers repeat device totals on each link.
+	return !c.raw_link && !c.mld_mac && c.ifname && /^[0-9a-f]{64}$/.test(c.model_revision) &&
+		/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(c.mac) && /^[a-zA-Z0-9_.-]{1,15}$/.test(c.ifname) &&
+		count(c.association_s) && c.association_s >= 3 && clients.every(other => other === c ||
+			(other.mac !== c.mac && other.mld_mac !== c.mac && other.model_revision !== c.model_revision));
+}
+
+// connected_time is an integer driver tick counter. MTK can advance it
+// more slowly than elapsed time. Use it only to reject a changed session,
+// never to time a byte delta. A new association cannot predate this census.
+function peerSample(c, rows, now, age) {
+	if (!Array.isArray(rows) || !(age >= 0 && age <= 20000)) return;
+	const matches = rows.filter(r => typeof r?.mac === 'string' && r.mac.toLowerCase() === c.mac);
+	const p = matches[0];
+	if (matches.length !== 1 || !count(p.connected_time) || !count(p.rx?.bytes) || !count(p.tx?.bytes) ||
+		p.connected_time < c.association_s || p.connected_time <= Math.floor(age / 1000) ||
+		p.connected_time > c.association_s + age / 1000 + 6) return;
+	return { now, up: p.rx.bytes, down: p.tx.bytes, seconds: p.connected_time };
+}
+
+function clientRate(prev, next) {
+	if (!prev || !next || next.seconds < prev.seconds || next.up < prev.up || next.down < prev.down) return;
+	const elapsed = next.now - prev.now;
+	if (elapsed < 350 || elapsed > 4000 || next.seconds - prev.seconds > elapsed / 1000 + 2) return;
+	return { up: (next.up - prev.up) * 8000 / elapsed, down: (next.down - prev.down) * 8000 / elapsed };
+}
+
+function rateText(n) {
+	if (!Number.isFinite(n)) return unknown;
+	const i = Math.min(3, Math.floor(Math.log10(Math.max(1, n)) / 3));
+	return (n / 1000 ** i).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['bps','Kbps','Mbps','Gbps'][i];
+}
+
+function paintRate(el, rate) {
+	// Keep both slots mounted, including during warmup and gaps.
+	const down = '↓ ' + rateText(rate?.down);
+	const up = '↑ ' + rateText(rate?.up);
+	if (el.firstElementChild.textContent !== down) el.firstElementChild.textContent = down;
+	if (el.lastElementChild.textContent !== up) el.lastElementChild.textContent = up;
+}
+
+function clientActivity(root) {
+	let current;
+	const previous = new Map(), inFlight = new Map();
+	const clock = () => performance.now();
+	const elements = () => root.querySelectorAll('[data-uf-rate]');
+	function expire(el, now) {
+		const prev = previous.get(el.dataset.ufRate);
+		if (!prev || now - prev.now > 2500) paintRate(el);
+		if (prev && now - prev.now > 4000) previous.delete(el.dataset.ufRate);
+	}
+	function reset() {
+		previous.clear();
+		inFlight.clear();
+	}
+	async function sample(name, start) {
+		// Independent requests prevent a delayed radio from blocking another.
+		const last = inFlight.get(name);
+		if (last && start - last.at < 2500) return;
+		const request = { at: start, owners: current.peers };
+		inFlight.set(name, request);
+		let rows;
+		try { rows = (await readPeers(name))?.results; }
+		catch (_) { return; }
+		finally {
+			if (inFlight.get(name) === request) inFlight.delete(name);
+			else rows = null;
+		}
+		const now = clock();
+		if (!current || !Array.isArray(rows) || document.hidden || !root.isConnected ||
+			now - start > 2000 || now - current.at > 20000) return;
+		// A full refresh can replace the DOM while iwinfo is running. Resolve
+		// current nodes by verified revision and never resurrect an old peer.
+		for (const el of elements()) {
+			const key = el.dataset.ufRate, c = current.peers.get(key), from = request.owners.get(key);
+			if (!el.isConnected || !c || c.ifname !== name || from?.mac !== c.mac || from.ifname !== name) continue;
+			const next = peerSample(c, rows, now, now - current.at);
+			const prev = previous.get(key);
+			if (!next) {
+				if (request.owners !== current.peers) continue;
+				previous.delete(key);
+				paintRate(el);
+				continue;
+			}
+			if (prev && now - prev.now < 350 && next.seconds >= prev.seconds &&
+				next.up >= prev.up && next.down >= prev.down) continue;
+			next.rate = clientRate(prev, next);
+			previous.set(key, next);
+			paintRate(el, next.rate);
+		}
+	}
+	function refresh() {
+		const now = clock();
+		if (!current || !root.isConnected || document.hidden || now - current.at > 20000) {
+			if (current) {
+				reset();
+				for (const el of elements()) paintRate(el);
+			}
+			return;
+		}
+		const names = new Set();
+		for (const el of elements()) {
+			const c = current.peers.get(el.dataset.ufRate);
+			if (!c) continue;
+			expire(el, now);
+			names.add(c.ifname);
+		}
+		if (!names.size) reset();
+		for (const name of names) sample(name, now);
+	}
+	return {
+		bind(d) {
+			const peers = new Map();
+			for (const c of d?.clients || [])
+				if (liveOwner(c, d.clients)) peers.set(c.model_revision, c);
+			for (const key of previous.keys()) {
+				const c = peers.get(key), old = current?.peers.get(key);
+				if (!c || c.mac !== old?.mac || c.ifname !== old.ifname || c.association_s < old.association_s)
+					previous.delete(key);
+			}
+			if (!peers.size) reset();
+			current = peers.size ? { peers, at: clock() } : null;
+		},
+		line(c, stale) {
+			const key = c.model_revision;
+			if (current?.peers.get(key) !== c && !(stale && !c.mld_mac && count(c.association_s))) return [];
+			const recent = previous.get(key);
+			const prior = recent && clock() - recent.now <= 2500 ? recent.rate : null;
+			const rate = E('span', { dir: 'ltr', 'data-uf-rate': key, title: _('Wi-Fi download / upload') },
+				[E('bdi'), t(' '), E('bdi')]);
+			paintRate(rate, prior);
+			return [E('small', { 'class': 'uf-live' }, [rate])];
+		},
+		refresh
+	};
+}
+
 function clientBody(group, links, columns, reload, stale) {
 	const first = group[0];
 	const names = new Set(group.map(c => c.name).filter(Boolean));
@@ -927,7 +1069,8 @@ function clientBody(group, links, columns, reload, stale) {
 		div('uf-client-title', [E('strong', {}, t(label)), ...(first.mld_mac && client.name ?
 			[E('span', { 'class': 'uf-mlo' }, t('MLO'))] : [])]),
 		...(first.mld_mac || client.name ? [E('small', { dir: 'ltr' }, t(first.mld_mac ? 'MLD ' + owner : owner))] : []),
-		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : [])
+		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : []),
+		...(group.length === 1 && reload.activity ? reload.activity.line(first, stale) : [])
 	])]);
 	const v4 = group.map(c => c.ip).filter(Boolean);
 	const hints = new Set(group.flatMap(c => [c.uplink_ip, c.ip_hint]).filter(Boolean));
@@ -1485,12 +1628,13 @@ return view.extend({
 	render() {
 		const styles = loadStylesheet();
 		let band = null, tab = 'clients', latest = null, stale = false, inFlight = null;
-		let latestMode = null, detailQueued = false, sampledAt = 0;
+		let latestMode = null, sampledAt = 0, cancel, suspended = false, selection = 0;
 		let management = null, generation = 0;
 		const summary = summaryCard(reload, () => {
 			if (reload.canEdit(true)) showSettings(management, reload);
 		});
 		const root = div('uf-page', [summary.node]);
+		reload.activity = clientActivity(root);
 		reload.hasSettings = () => !!management;
 		reload.canEdit = basic => root.isConnected && L.hasViewPermission() !== false &&
 			(basic ? !!management : !!latest && !stale);
@@ -1506,24 +1650,28 @@ return view.extend({
 		});
 		function show(key) {
 			if (tab === key) return;
+			if (tab === 'clients') reload.activity.bind(null);
 			tab = key;
+			selection++;
 			keepReadingPosition(detail, visuals, () => detail.update(latest, tab, band, stale), true);
-			if (key === 'device') reload();
-			else refreshDetails();
+			refreshDetails();
 		}
 		function choose(key) {
 			band = band === key ? null : key;
+			if (tab !== 'clients') selection++;
 			tab = 'clients';
 			keepReadingPosition(detail, visuals, draw);
 			refreshDetails();
 		}
 		function refreshDetails() {
-			if (inFlight) detailQueued = true;
-			else if (latestMode !== tab) reload();
+			if (!inFlight && (latestMode !== tab || tab === 'clients')) reload();
 		}
 		function draw() {
 			summary.update(latest, stale, sampledAt);
-			const graph = topology(latest, stale, reload);
+			// A failed radio census can still contain a fresh management receipt.
+			const separate = stale && management?.radio_error === true &&
+				typeof management.running === 'boolean' && typeof management.paired === 'boolean';
+			const graph = separate ? topology(management, false, reload) : topology(latest, stale, reload);
 			if (root.contains(detail.panel)) {
 				visuals.firstElementChild.replaceWith(graph);
 				distribution(latest, band, choose, visuals.lastElementChild);
@@ -1541,7 +1689,7 @@ return view.extend({
 			const rows = list => Array.isArray(list) && list.every(row =>
 				row && typeof row === 'object' && !Array.isArray(row));
 			const ok = received && !data.radio_error && rows(data.radios) && rows(data.clients);
-			if (ok && tab !== 'device' && tab !== requested) return;
+			if (tab !== requested) return;
 			const configOK = received && (data.radio_error === true || (ok && Array.isArray(data.candidates))) &&
 				Array.isArray(data.networks) && data.networks.every(n => typeof n === 'string') &&
 				Array.isArray(cfg.sections) && cfg.sections.every(s => typeof s === 'string') &&
@@ -1555,47 +1703,76 @@ return view.extend({
 			management = fresh;
 			latestMode = ok ? requested : null;
 			if (!ok) {
+				reload.activity.bind(null);
 				const wasStale = stale;
 				if (!stale) rememberSignals([]);
 				stale = true;
 				if (!latest) { summary.update(management); return; }
-				if (wasStale) {
-					if (changed) summary.update(latest, true, sampledAt);
-					return;
-				}
+				if (wasStale && !management && !changed) return;
 			} else {
 				latest = { ...data, clients: rememberSignals(data.clients) };
+				reload.activity.bind(requested === 'clients' ? latest : null);
 				sampledAt = started;
 				stale = false;
 			}
 			keepReadingPosition(detail, visuals, draw);
 		}
+		// Ignore obsolete replies, including failures. An inactive browser may
+		// suspend all timers for longer than the RPC deadline.
 		function reload(fresh) {
+			if (suspended || document.hidden) return Promise.resolve();
 			if (inFlight) return fresh === true ? inFlight.then(() => reload(true)) : inFlight;
 			loadStylesheet();
 			if (!latest) summary.loading();
-			const requested = tab, started = Date.now();
-			// Expire read-only status even when the transport never settles.
-			// The wall clock is used only for the visible snapshot label.
-			const mono = () => globalThis.performance?.now();
-			const begin = mono(), limit = 12000;
-			let timer, read;
-			try { read = getStatus(requested === 'radios', requested === 'clients'); }
-			catch (_) { read = {}; }
-			const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({}), limit); });
-			inFlight = Promise.race([read, timeout]).catch(() => ({})).then(data => {
-				const elapsed = mono() - begin;
-				accept(elapsed >= limit || elapsed < 0 ? {} : data, requested, started);
-			}).finally(() => {
-				clearTimeout(timer);
-				inFlight = null;
-				const follow = detailQueued && tab !== 'device' && tab !== requested;
-				detailQueued = false;
-				if (follow) reload();
+			const requested = tab, selected = selection;
+			const skip = {};
+			let timer;
+			const interrupted = new Promise(resolve => { cancel = () => resolve(skip); });
+			async function read() {
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const started = Date.now(), begin = globalThis.performance?.now();
+					const limit = attempt ? 5000 : 12000;
+					const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), limit); });
+					let data;
+					try {
+						data = await Promise.race([interrupted, timeout,
+							getStatus(requested === 'radios', requested === 'clients')]);
+					} catch (_) { data = null; }
+					finally { clearTimeout(timer); }
+					if (data === skip || suspended || document.hidden || selected !== selection) return;
+					const elapsed = globalThis.performance?.now() - begin;
+					if (elapsed >= limit || elapsed < 0) data = null;
+					if (!attempt && (data == null || data.error === 'busy' || data.error === 'unavailable' ||
+						(typeof data === 'object' && !Object.keys(data).length))) continue;
+					accept(data || {}, requested, started);
+					return;
+				}
+			}
+			inFlight = read().finally(() => {
+				cancel = inFlight = null;
+				if (selected !== selection && !suspended) reload();
 			});
 			return inFlight;
 		}
-		reload();
+		function visibility() {
+			if (!root.isConnected && latest) {
+				document.removeEventListener('visibilitychange', visibility);
+				cancel?.();
+				return;
+			}
+			if (document.hidden) {
+				suspended = true;
+				cancel?.();
+				reload.activity.bind(null);
+			} else if (suspended) {
+				suspended = false;
+				reload(true);
+			}
+		}
+		document.addEventListener?.('visibilitychange', visibility);
+		if (document.hidden) suspended = true;
+		else reload();
+		poll.add(reload.activity.refresh, 1);
 		poll.add(reload, 15);
 		return styles.then(() => root);
 	},

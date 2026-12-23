@@ -6,7 +6,7 @@ function node(tag, attrs, children) {
 }
 function flatten(n) { if (Array.isArray(n)) return n.flatMap(flatten); if (!n || typeof n!=='object') return [String(n??'')]; return flatten(n.children??[]); }
 const ctx=vm.createContext({DOMParser:class {parseFromString(){return {}}},console, Date, setTimeout, clearTimeout, _:s=>s, N_:(_,s)=>s,
-  E:node, document:{createTextNode:v=>String(v)}, L:{hasViewPermission:()=>true},
+  E:node, document:{createTextNode:v=>String(v),addEventListener(k,cb){if(k==='visibilitychange')ctx.visibility=cb;}}, L:{hasViewPermission:()=>true},
   poll:{add(fn){pollStep=fn}}, view:{extend(o){returned=o;return o}},
   rpc:{declare(){return (...args)=>new Promise(resolve=>rpcPending.push({resolve,args}));}}
 });
@@ -18,7 +18,7 @@ summaryCard=(reload,open)=>{globalThis.reload=reload;globalThis.open=open;return
 globalThis.realTopology=topology;icon=()=>null;
 topology=(d,stale)=>{log.push({kind:'topology',stale}); return {}};
 distribution=()=>({});
-detailPanel=()=>({panel:{},update(d,tab,band,stale){log.push({kind:'detail',stale,data:d})}});
+detailPanel=show=>{globalThis.select=show;return {panel:{},update(d,tab,band,stale){log.push({kind:'detail',tab,stale,data:d})}}};
 signalHistory=()=>rows=>rows;
 keepReadingPosition=(_d,_v,draw)=>draw();
 view.extend(`+src.slice(end+'return view.extend('.length),ctx);
@@ -40,7 +40,7 @@ async function wait() { await new Promise(r=>setImmediate(r)); }
   ctx.showSaveDialog('settings',true,{},error,()=>{submitted++;},ctx.reload,{valid:ctx.reload.capture(true)});
   const apply=captured.pop()[1].children[2];
   await apply.attrs.click();assert.equal(submitted,1);
-  pollStep();rpcPending.shift().resolve({});await wait();
+  pollStep();rpcPending.shift().resolve({});await wait();rpcPending.shift().resolve({});await wait();
   assert.equal(ctx.reload.hasSettings(),false);
   const fresh={...first,settings:{...settings,management_network:'wan'}};
   pollStep();rpcPending.shift().resolve(fresh);await wait();
@@ -77,7 +77,7 @@ async function wait() { await new Promise(r=>setImmediate(r)); }
   assert.equal(ctx.reload.canEdit(),false);
   await save.attrs.click();assert.equal(submitted,0);assert.match(error.textContent,/refresh/);
   const stamp=s.sampledAt;
-  pollStep();rpcPending.shift().resolve({});await wait();assert.equal(log.filter(x=>x.kind==='summary').length,1);
+  pollStep();rpcPending.shift().resolve({});await wait();rpcPending.shift().resolve({});await wait();assert.equal(log.filter(x=>x.kind==='summary').length,1);
   pollStep();rpcPending.shift().resolve({settings:{enabled:true},radios:[],clients:[],total:0});await wait();
   s=log.findLast(x=>x.kind==='summary');assert.equal(s.stale,false);assert.equal(s.data.total,0);
   assert.equal(ctx.reload.canEdit(),true);
@@ -92,6 +92,40 @@ async function wait() { await new Promise(r=>setImmediate(r)); }
   assert.equal(ctx.reload.canEdit(),false);
   console.log('PASS radio_error, existing edit dialog submission blocked, zero retained');
   console.log('PASS original render: initial, malformed response, last-good stale, repeated failure, recovered real zero');
+  // Late failures, fast switch-back and suspended timers must not poison the current tab.
+  const full={...online,radio_error:false,clients:[],radios:[],total:2,candidates:[]};
+  pollStep();rpcPending.shift().resolve(full);await wait();
+  log=[];ctx.log=log;
+  pollStep();let oldRead=rpcPending.shift();ctx.select('device');
+  oldRead.resolve({error:'unavailable'});await wait();
+  assert.ok(!log.some(x=>x.stale));
+  let device=rpcPending.shift();assert.deepEqual(device.args,[false,false]);
+  ctx.select('radios');ctx.select('device');
+  device.resolve({radio_error:true});await wait();
+  assert.ok(!log.some(x=>x.stale));
+  device=rpcPending.shift();assert.deepEqual(device.args,[false,false]);
+  device.resolve(full);await wait();
+  ctx.select('clients');let stalled=rpcPending.shift();
+  ctx.document.hidden=true;ctx.visibility();await wait();
+  pollStep();assert.equal(rpcPending.length,0);
+  ctx.document.hidden=false;ctx.visibility();await wait();
+  let visible=rpcPending.shift();assert.deepEqual(visible.args,[false,true]);
+  visible.resolve(full);await wait();stalled.resolve({});await wait();
+  assert.ok(!log.some(x=>x.stale));
+  pollStep();rpcPending.shift().resolve({error:'busy'});await wait();
+  rpcPending.shift().resolve(full);await wait();
+  assert.ok(!log.some(x=>x.stale));
+  pollStep();rpcPending.shift().resolve(online);await wait();
+  assert.equal(log.findLast(x=>x.kind==='topology').stale,false);
+  assert.equal(log.findLast(x=>x.kind==='detail').stale,true);
+  assert.equal(ctx.reload.canEdit(),false);
+  pollStep();rpcPending.shift().resolve({error:'unavailable'});await wait();
+  rpcPending.shift().resolve({error:'unavailable'});await wait();
+  assert.equal(log.findLast(x=>x.kind==='topology').stale,true);
+  pollStep();rpcPending.shift().resolve(full);await wait();
+  assert.equal(log.findLast(x=>x.kind==='detail').stale,false);
+  assert.equal(ctx.connection({...full,running:false})[1],'warn');
+  console.log('PASS discarded tab results, switch-back, hidden requests, foreground read, isolated radio errors, retry budget and genuine failures');
   // Load original functions again to exercise real clientsPanel via fake DOM.
   const ctx2=vm.createContext({DOMParser:class {parseFromString(){return {}}},console, Date, setTimeout,clearTimeout,_:s=>s,N_:(_,s)=>s,E:node,
     document:{createTextNode:v=>String(v)},L:{hasViewPermission:()=>true},view:{extend:o=>o},rpc:{declare:()=>()=>{}}});

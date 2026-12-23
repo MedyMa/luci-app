@@ -346,6 +346,10 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
                     **sampled_widths(sta)))
                 if identity_key != link or (ap["name"], link) in identity.mld_links:
                     out["clients"][-1]["mld_mac"] = identity_key
+                # Never carry a rate across reassociation or an incomplete census.
+                if (client_details and edit and item["clients"] is not None
+                        and type(sta.get("uptime")) is int and sta["uptime"] >= 0):
+                    out["clients"][-1]["association_s"] = sta["uptime"]
                 if edit and sta.get("signal") is None and (ap["name"], link) in signals:
                     out["clients"][-1]["radio_signal"] = signals[ap["name"], link]
                 if radio_details or client_details:

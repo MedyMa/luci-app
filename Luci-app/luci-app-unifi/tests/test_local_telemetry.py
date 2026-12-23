@@ -22,7 +22,7 @@ sta2='02:00:00:00:01:02'
 cfg=dict(inform_url='http://example.invalid/inform',enabled=False,wired_host=False,auto_provision=False,provision_network='wan',management_network='lan')
 radios={band:dict(name='wifi'+str(i),radio=band,up=i==1,applied_htmode='EHT80',live_htmode='EHT80') for i,band in enumerate(('ng','na','6e'))}
 
-def trial(kind, mode):
+def trial(kind, mode, detail=None):
     # Hold the station and BSSID fixed. C uses a mock catalogue match,
     # which proves neither provisioning nor controller ingestion.
     name='rai0'
@@ -31,6 +31,7 @@ def trial(kind, mode):
     def station(m,rate):
         return dict(mac=m,rx_wifi=7,tx_wifi=7,rx_rate=rate,tx_rate=0,rx_bytes=0,tx_bytes=440,signal=-65,ip='192.0.2.1',hostname='unscoped')
     ss=[station(sta1,860000)]
+    if detail: ss[0]['uptime']=30
     if mode=='duplicate':ss.append(station(sta1,54000))
     if mode=='mixed':ss.append(station(sta2,100000))
     if mode=='zero':ss=[]
@@ -62,7 +63,9 @@ def trial(kind, mode):
                           StrictIdentity=inst,radio_signals={}).items():
             st.enter_context(patch.object(rpc,attr,return_value=value))
         # Exercise ownership paths with a local fixture. No controller record or ID is synthesized.
-        r=rpc.status()
+        r=rpc.status(client_details=bool(detail))
+        if detail:
+            return r
     row=next(x for x in r['radios'] if x['band']=='na')
     assert row['aps'][0]['matched']==(kind=='C')
     assert 'id' not in row['aps'][0]
@@ -88,6 +91,15 @@ def trial(kind, mode):
 
 
 class LocalTelemetry(unittest.TestCase):
+    def test_current_association_only(self):
+        for kind in ['A','B','C']:
+            r=trial(kind,'verified',True)
+            c,=r['clients']
+            self.assertEqual(c['association_s'],30)
+        for mode in ['loss','old','mixed','anonymous','generation']:
+            r=trial('A',mode,True)
+            self.assertFalse(any('association_s' in c for c in r['clients']))
+
     def test_receipt_clock_step(self):
         # Age is sampled after the receipt read. A backwards step may
         # invalidate even a receipt that was current when read.

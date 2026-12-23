@@ -730,3 +730,6 @@ msgstr "仅本机射频观测；终端身份及流量归属未核实。"
 
 msgid "Radio data unavailable"
 msgstr "无线数据暂不可用"
+
+msgid "Wi-Fi download / upload"
+msgstr "无线下载 / 上传"
