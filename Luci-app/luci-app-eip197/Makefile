@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-eip197
 PKG_VERSION:=1.0
-PKG_RELEASE:=30
+PKG_RELEASE:=31
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root
 include $(INCLUDE_DIR)/package.mk
@@ -26,10 +26,21 @@ define Package/luci-app-eip197/conffiles
 /etc/config/eip197
 endef
 
+# Only migrate installations predating the boot hook. An absent rc.d link
+# on newer installations can mean that the operator disabled auto-restore.
+define Package/luci-app-eip197/preinst
+#!/bin/sh
+if [ -z "$$IPKG_INSTROOT" ]; then
+	rmdir /var/run/eip197-add-hook 2>/dev/null || true
+	if [ ! -e /etc/init.d/eip197 ]; then
+		mkdir /var/run/eip197-add-hook 2>/dev/null || true
+	fi
+fi
+endef
+
 define Package/luci-app-eip197/postinst
 #!/bin/sh
-# Upgrades from r8 add the init script for the first time.
-if [ -z "$$IPKG_INSTROOT" ] && [ "$$PKG_UPGRADE" = 1 ]; then
+if [ -z "$$IPKG_INSTROOT" ] && rmdir /var/run/eip197-add-hook 2>/dev/null; then
 	/etc/init.d/eip197 enable
 fi
 endef

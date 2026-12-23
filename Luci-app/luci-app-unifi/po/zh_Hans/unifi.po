@@ -768,19 +768,22 @@ msgid "WireGuard runs in software"
 msgstr "WireGuard 由软件处理"
 
 msgid "Recent WireGuard handshake"
-msgstr "WireGuard 近期握手成功"
+msgstr "近期握手"
 
 msgid "Waiting for a UCG handshake"
 msgstr "等待 UCG 握手"
+
+msgid "Incomplete pairing"
+msgstr "配对文件异常"
+
+msgid "Check the saved keys and permissions. Restore the original pairing or disconnect and pair again."
+msgstr "请检查密钥文件及权限。可从备份恢复原配对，或断开后重新配对。"
 
 msgid "Return tunnel stopped"
 msgstr "回送隧道已停止"
 
 msgid "Disconnect PassWall return"
 msgstr "断开 PassWall 回送"
-
-msgid "Optional PassWall return"
-msgstr "配置 PassWall 回送（可选）"
 
 msgid "Remove the UCG policy first. Stop the R4 tunnel and forget the paired public key?"
 msgstr "请先移除 UCG 回送策略。确定停止 R4 隧道并删除配对的客户端公钥吗？"
@@ -791,17 +794,11 @@ msgstr "配对并启动"
 msgid "Enter the UCG client public key only."
 msgstr "仅填写 UCG 客户端公钥。"
 
-msgid "Create one UCG WireGuard client in Manual mode. Generate keys on the UCG."
-msgstr "在 UCG 新建一个 WireGuard 客户端，选择手动配置，在 UCG 上生成密钥对。"
-
 msgid "Public Server Key"
 msgstr "R4 服务端公钥（Public Server Key）"
 
 msgid "UCG client public key"
 msgstr "UCG 客户端公钥（Public Key）"
-
-msgid "Select only the intended client devices on the UCG. Exclude the R4 and avoid routing the entire Default network into the tunnel. IPv4 only."
-msgstr "仅在 UCG 上选择需要回送的终端。请排除 R4，避免将整个 Default 网络送进隧道。仅支持 IPv4。"
 
 msgid "Applying configuration changes…"
 msgstr "正在应用配置…"
@@ -842,8 +839,8 @@ msgstr "断开连接"
 msgid "Devices on all three bands will reconnect. Use wired or remote management."
 msgstr "三个频段的设备都将重连。请使用有线或远程管理。"
 
-msgid "Traffic bypasses PassWall unless a return policy is set on the UCG."
-msgstr "未配置 UCG 回送策略时，流量不经过 PassWall。"
+msgid "Without a UCG return policy, sites that require PassWall may be unreachable."
+msgstr "未配置 UCG 回送策略时，设备将直连，依赖 PassWall 的网站可能无法访问。"
 
 msgid "Confirm within 100 seconds."
 msgstr "请在 100 秒内确认。"
@@ -871,3 +868,159 @@ msgstr "R4 使用 PPE 采样和 NPU 辅助计数，Traffic 在本地识别应用
 
 msgid "Includes wired clients. Does not send application usage to the UCG or change routing."
 msgstr "包含有线设备。应用用量仅在本机统计，不上传至 UCG，不改变网络路由。"
+
+msgid "With Default, only traffic routed back by the UCG reaches PassWall."
+msgstr "切换到 Default 后，只有 UCG 回送的流量才会经过 PassWall。"
+
+msgid "Create a VPN client on the UCG and exchange public keys."
+msgstr "在 UCG 新建 VPN 客户端，交换公钥。"
+
+msgid "UCG policy guide"
+msgstr "UCG 策略指南"
+
+msgid "Choose which devices use the tunnel in UniFi Network."
+msgstr "在 UniFi Network 中手动设置回送设备和流量范围。"
+
+msgid "PassWall return"
+msgstr "PassWall 回送"
+
+msgid "UniFi Network → Settings → Policy Engine → Policy-Based Routes → Create"
+msgstr "UniFi Network → 设置 → 策略引擎 → 策略路由 → 新建"
+
+msgid "Interface"
+msgstr "接口 / VPN 隧道"
+
+msgid "Select the WireGuard VPN client paired with this R4."
+msgstr "选择与这台 R4 配对的 WireGuard 客户端。"
+
+msgid "Source"
+msgstr "来源设备"
+
+msgid "Select individual Wi-Fi clients. Exclude the R4 and the entire Default network."
+msgstr "只选需要分流的终端。不要选 R4，也不要选整个 Default 网络。"
+
+msgid "Destination"
+msgstr "目标地址"
+
+msgid "Route public TCP and UDP traffic for the selected IP families. A single site IP will miss video and CDN connections."
+msgstr "回送所选设备的公网流量，涵盖 TCP 和 UDP。只填单个 IP 会漏掉视频和 CDN 连接。"
+
+msgid "DNS"
+msgstr "DNS"
+
+msgid "For R4 DNS use 223.5.5.5 or, with dual stack, 2400:3200::1. Include TCP/UDP port 53 in the policy."
+msgstr "如需 R4 解析，终端使用 223.5.5.5，双栈可加 2400:3200::1。请将 TCP/UDP 53 端口纳入策略。"
+
+msgid "Kill Switch"
+msgstr "断线保护"
+
+msgid "Block matching traffic if the VPN drops. Unmatched traffic can still go direct."
+msgstr "开启后，隧道中断时阻止匹配的流量直连。未匹配的流量仍可直连。"
+
+msgid "Play a video and check the client in UniFi Flows. The outbound interface should be the VPN client. A handshake alone does not confirm routing."
+msgstr "播放视频后，在 UniFi「流量」中查看该终端的出接口，应为所选 VPN 客户端。仅握手成功无法确认策略生效。"
+
+msgid "Pair WireGuard"
+msgstr "配对 WireGuard"
+
+msgid "Remove the UCG route before disconnecting."
+msgstr "请先在 UCG 移除对应的回送策略。"
+
+msgid "Not installed"
+msgstr "未安装"
+
+msgid "Not paired"
+msgstr "未配对"
+
+msgid "Gateway status unavailable. Refresh to retry."
+msgstr "暂时无法读取网关状态，请刷新重试。"
+
+msgid "Install be14-ucg-gateway to pair with the UCG."
+msgstr "请先安装 be14-ucg-gateway，再与 UCG 配对。"
+
+msgid "Copy"
+msgstr "复制"
+
+msgid "Copied"
+msgstr "已复制"
+
+msgid "Copy selection"
+msgstr "请手动复制"
+
+msgid "In UCG VPN Client, choose WireGuard → Manual and generate a key pair."
+msgstr "在 UCG 的 VPN 客户端中选择 WireGuard → 手动配置，生成密钥对。"
+
+msgid "PassWall requires shared TCP/UDP TPROXY rules with per-device ACLs off."
+msgstr "PassWall 需启用 TCP/UDP 透明代理（TPROXY）并关闭按设备分流（ACL）。"
+
+msgid "Also route IPv6"
+msgstr "同时回送 IPv6"
+
+msgid "Dual stack"
+msgstr "双栈"
+
+msgid "IPv6"
+msgstr "IPv6"
+
+msgid "For dual stack, include IPv6 in the UCG route. The UCG must translate the source to the tunnel IPv6 address."
+msgstr "双栈需让策略覆盖 IPv6，并确认 UCG 将源地址转换为隧道 IPv6 地址。"
+
+msgid "Check IPv6 uplink, PassWall IPv6 TPROXY and the shared rules before retrying."
+msgstr "请检查 IPv6 上联、PassWall 的 IPv6 透明代理和共享分流规则。"
+
+msgid "Keep your current Wi-Fi on R4 LAN. Set up a separate Wi-Fi in Check PassWall return and test one device first."
+msgstr "保留原 Wi-Fi，在「验证 PassWall 回送」中配置测试 Wi-Fi，先用一台设备试用。"
+
+msgid "Check PassWall return"
+msgstr "验证 PassWall 回送"
+
+msgid "Test a single device on a separate Wi-Fi before switching the three networks."
+msgstr "建议先用一台设备连接独立 Wi-Fi，验证通过后再切换三频网络。"
+
+msgid "Check WireGuard pairing, the UCG route and PassWall. Generate traffic on the test device and retry."
+msgstr "请先完成 WireGuard 配对，检查 UCG 策略和 PassWall，再用测试设备访问网站后重试。"
+
+msgid "Set up a test Wi-Fi"
+msgstr "配置测试 Wi-Fi"
+
+msgid "Check again"
+msgstr "重新检测"
+
+msgid "Route one device through the VPN on the UCG. Start a new video on that device, then check again."
+msgstr "在 UCG 上将一台设备的流量送入 VPN。用这台设备打开新视频，再点「重新检测」。"
+
+msgid "Counters are shared by all tunnel clients. Confirm playback and the VPN egress for this device in UniFi Flows."
+msgstr "结果汇总了隧道内所有设备的流量。请确认视频能播放，并在 UniFi 流量记录中核对这台设备的出口是否为 VPN。"
+
+msgid "Only the selected band may briefly reconnect."
+msgstr "应用设置时，所选频段的设备可能会短暂重连。"
+
+msgid "Counters reset. Test again."
+msgstr "计数已重置，请重新测试"
+
+msgid "New proxy traffic in both directions"
+msgstr "已检测到双向代理流量"
+
+msgid "No proxy response yet"
+msgstr "已收到请求，等待回包"
+
+msgid "Waiting for new proxy traffic"
+msgstr "等待新的代理流量"
+
+msgid "I verified playback on the reconnected device."
+msgstr "已在重连后的设备上确认视频能播放"
+
+msgid "No new two-way proxy traffic detected. Check the UCG route or revert now."
+msgstr "尚未检测到新增的双向代理流量。请检查 UCG 策略，或立即回退。"
+
+msgid "Protect PassWall access"
+msgstr "保护 PassWall 访问"
+
+msgid "Requires a working tunnel. Verify video playback and two-way proxy traffic before keeping changes."
+msgstr "切换前检查隧道，切换后需确认视频可播放且代理有双向流量。"
+
+msgid "Switch without checking PassWall. Sites that depend on it may be unavailable."
+msgstr "将跳过 PassWall 检查。依赖代理的网站可能无法访问。"
+
+msgid "Could not save confirmation. The previous network will be restored on reboot."
+msgstr "未能保存确认。重启后将恢复切换前的网络。"

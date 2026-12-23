@@ -44,7 +44,9 @@ class DefaultTests(unittest.TestCase):
     def bus(self, obj, action, args=None):
         if obj == "network.wireless":
             return {
-                "radio": {"interfaces": [{"ifname": v, "section": k} for k, v in self.pairs.items()]}
+                "radio": {
+                    "interfaces": [{"ifname": v, "section": k} for k, v in self.pairs.items()]
+                }
             }
         if obj == "uci" and action == "get":
             return {"values": self.cfg}
@@ -55,7 +57,7 @@ class DefaultTests(unittest.TestCase):
 
     def switched(self):
         for row in self.rows.values():
-            row.update(network="wan", be14_native="lan")
+            row.update(network="wan", be14_native="lan", be14_native_trial="lan")
         for port in self.aps:
             port.update(bridge="br-wan", direct=True)
 
@@ -70,6 +72,8 @@ class DefaultTests(unittest.TestCase):
         self.assertEqual(g.change("confirm", job["token"]), {"error": "wait"})
         self.switched()
         self.assertEqual(g.change("confirm", job["token"]), {"saved": True})
+        for row in self.rows.values():
+            row.pop(g.TRIAL)
         undo = g.change("off", "r")
         self.assertEqual(3, sum(m == "delete" for _, m, _ in self.ops))
         self.assertTrue(g.change("revert", undo["token"])["saved"])
@@ -89,8 +93,69 @@ class DefaultTests(unittest.TestCase):
         self.assertIn("error", g.change("off", "r"))
         self.assertFalse(self.ops)
 
+    def test_modified_trial_cannot_be_confirmed(self):
+        job = g.change("on", "r")
+        self.switched()
+        next(iter(self.rows.values())).pop(g.TRIAL)
+        self.assertEqual(g.change("confirm", job["token"]), {"error": "wait"})
+        self.assertNotIn("confirm", [method for _, method, _ in self.ops])
+        self.assertTrue(g.change("revert", job["token"])["saved"])
+        self.assertEqual(g.change("off", "r"), {"error": "conflict"})
+
     def test_expiry(self):
         job = g.change("on", "r")
         with patch.object(g.time, "monotonic", return_value=1e12):
             self.assertIn("error", g.change("confirm", job["token"]))
         self.assertNotIn("confirm", [m for _, m, _ in self.ops])
+
+    def test_dual_pair_and_pending_switch(self):
+        with patch.object(g, "run", return_value=b'{"saved":true}') as invoke:
+            self.assertTrue(g.change("pair-dual", "example")["saved"])
+            invoke.assert_called_once_with([g.GATEWAY, "pair-dual"], input=b"example")
+            with patch.object(g, "pending", return_value={"target": True}):
+                self.assertEqual(g.change("pair-dual", "example"), {"error": "busy"})
+            self.assertEqual(invoke.call_count, 1)
+
+    def test_hardware_unavailable_does_not_hide_pairing(self):
+        with (
+            patch.object(g, "GATEWAY", __file__),
+            patch.object(g, "run", side_effect=[OSError(), b'{"paired": true, "ipv6": true}']),
+        ):
+            status = g.describe()
+        self.assertNotIn("hardware", status)
+        self.assertTrue(status["vpn_state"]["ipv6"])
+
+    def test_protected_switch(self):
+        start = dict(index=7, v4_proxy=30, v4_response=28, v6_proxy=0, v6_response=0)
+        with patch.object(g, "probe", return_value={"error": "inactive"}) as check:
+            self.assertEqual(g.change("on-protected", "r"), {"error": "return_unavailable"})
+            self.assertFalse(self.ops)
+            check.return_value = dict(connected=True, sample=start)
+            job = g.change("on-protected", "r")
+            self.switched()
+            for extra in [
+                {},
+                {"v4_proxy": 31},
+                {"v4_proxy": 31, "v6_response": 1},
+                {"index": 9, "v4_proxy": 32, "v4_response": 31},
+            ]:
+                check.return_value = dict(connected=True, sample=dict(start, **extra))
+                self.assertEqual(g.change("confirm", job["token"]), {"error": "return_unverified"})
+            self.assertNotIn("confirm", [op for _, op, _ in self.ops])
+            check.return_value = dict(connected=True, sample=dict(start, v6_proxy=1, v6_response=1))
+            self.assertEqual(g.change("confirm", job["token"]), {"saved": True})
+
+    def test_protected_rollback_without_tunnel(self):
+        with patch.object(
+            g,
+            "probe",
+            return_value=dict(connected=True, sample=dict(index=1, v4_proxy=0, v4_response=0)),
+        ) as check:
+            job = g.change("on-protected", "r")
+            check.return_value = {"error": "inactive"}
+            self.assertEqual(g.change("revert", job["token"]), {"saved": True})
+
+    def test_probe_schema(self):
+        for bad in (b"{}", b'{"sample":{"index":2},"connected":true}', b"null", b"not-json"):
+            with patch.object(g, "run", return_value=bad):
+                self.assertEqual(g.change("probe", ""), {"error": "return_unavailable"})

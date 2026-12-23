@@ -1,1 +1,3 @@
 /etc/traffic/cx0.fault
+/etc/traffic/clients.tsv
+/etc/traffic/unifi-applications.json

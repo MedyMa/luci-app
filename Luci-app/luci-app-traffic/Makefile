@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-traffic
 PKG_VERSION:=2.0.1
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=Apache-2.0
 LUCI_PKGARCH:=all
 
@@ -92,7 +92,9 @@ if [ -z "$$IPKG_INSTROOT" ]; then
 		if [ "$${PKG_UPGRADE:-0}" != "1" ]; then
 			/etc/init.d/traffic enable >/dev/null 2>&1
 		fi
-		/etc/init.d/traffic restart >/dev/null 2>&1 || exit 1
+		if /etc/init.d/traffic enabled; then
+			/etc/init.d/traffic restart >/dev/null 2>&1 || exit 1
+		fi
 	fi
 fi
 exit 0

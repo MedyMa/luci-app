@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-turboacc-mtk
 PKG_VERSION:=1.0
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_LICENSE:=GPL-3.0-only
 
 LUCI_TITLE:=LuCI support for MTK HNAT
@@ -25,6 +25,10 @@ LUCI_DEPENDS:= \
 	@!PACKAGE_luci-app-turboacc
 PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
 LUCI_PKGARCH:=all
+
+define Package/$(PKG_NAME)/conffiles
+/etc/config/turboacc
+endef
 
 define Build/Prepare/$(PKG_NAME)
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/turboacc
@@ -44,8 +48,6 @@ if [ -z "$$IPKG_INSTROOT" ]; then
 	done
 	rm -rf /tmp/luci-modulecache/ /var/luci-modulecache/
 	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* /var/luci-indexcache.* 2>/dev/null
-	[ -x /etc/init.d/turboacc ] && /etc/init.d/turboacc enable >/dev/null 2>&1 || true
-	[ -x /etc/init.d/turboacc ] && /etc/init.d/turboacc restart >/dev/null 2>&1 || true
 	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
 exit 0

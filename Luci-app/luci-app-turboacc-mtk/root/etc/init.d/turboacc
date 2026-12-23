@@ -158,7 +158,7 @@ default_fullcone_mode() {
 hnat_control_lock() {
 	[ "${MTK_HNAT_LOCK_HELD:-0}" = 1 ] && return 0
 	exec 9>/var/lock/mtk-hnat.lock || return 1
-	flock -x 9 || return 1
+	flock -x -w 5 9 || { logger -t turboacc "HNAT control busy, skipping"; return 1; }
 	export MTK_HNAT_LOCK_HELD=1
 }
 
@@ -194,7 +194,7 @@ stop_service() {
 
 start_service() {
 	hnat_control_lock || return 1
-	config_load "turboacc"
+	config_load "turboacc" || return 1
 
 	local fastpath
 	local hnat_path="/sys/kernel/debug/hnat"
@@ -311,7 +311,11 @@ start_service() {
 	# ---------- fullcone NAT ----------
 	local fullcone
 	config_get fullcone "config" "fullcone" "$(default_fullcone_mode)"
-	if [ -w "/proc/sys/net/netfilter/nf_conntrack_nat_mode" ]; then
+	case "$fullcone" in
+		0|1|2) ;;
+		*) logger -t turboacc "Invalid fullcone setting, leaving NAT unchanged"; fullcone='' ;;
+	esac
+	if [ -n "$fullcone" ] && [ -w "/proc/sys/net/netfilter/nf_conntrack_nat_mode" ]; then
 		echo "$fullcone" >"/proc/sys/net/netfilter/nf_conntrack_nat_mode" 2>/dev/null || \
 			logger -t turboacc "WARNING: failed to write nf_conntrack_nat_mode=$fullcone"
 	fi
@@ -319,7 +323,8 @@ start_service() {
 	# ---------- TCP CCA ----------
 	local tcpcca
 	config_get tcpcca "config" "tcpcca" "cubic"
-	if [ -n "$tcpcca" ] && grep -qF "$tcpcca" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+	case "$tcpcca" in *[!a-zA-Z0-9_]*) tcpcca='' ;; esac
+	if [ -n "$tcpcca" ] && grep -qwF "$tcpcca" /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
 		sysctl -w "net.ipv4.tcp_congestion_control=$tcpcca" >/dev/null 2>&1 || \
 			logger -t turboacc "WARNING: failed to set tcp_congestion_control=$tcpcca"
 	else

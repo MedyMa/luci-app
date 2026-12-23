@@ -4,14 +4,18 @@
 if [ -f /etc/firewall.user ]; then
 	sed -i '\|^/etc/init\.d/eqos start$|d' /etc/firewall.user
 fi
-uci -q batch <<'EOF'
-delete ucitrack.@eqos[-1]
-delete ucitrack.@mtk-hqos[-1]
-add ucitrack mtk-hqos
-set ucitrack.@mtk-hqos[-1].init=mtk-hqos
-commit ucitrack
-EOF
-/etc/init.d/mtk-hqos enable
+# ucitrack is optional on recent LuCI installations.
+if [ -f /etc/config/ucitrack ]; then
+	uci -q export ucitrack >/dev/null 2>&1 || exit 1
+	uci -q batch <<-'EOF'
+	delete ucitrack.@eqos[-1]
+	delete ucitrack.@mtk-hqos[-1]
+	add ucitrack mtk-hqos
+	set ucitrack.@mtk-hqos[-1].init=mtk-hqos
+	commit ucitrack
+	EOF
+fi
+
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
 /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 exit 0

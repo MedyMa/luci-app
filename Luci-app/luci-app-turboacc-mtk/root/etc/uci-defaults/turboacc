@@ -19,6 +19,7 @@ set_default() {
 	uci -q get "$1" >/dev/null 2>&1 || uci -q set "$1=$2"
 }
 
+uci -q export turboacc >/dev/null 2>&1 || exit 1
 uci -q get turboacc.config >/dev/null 2>&1 || uci -q set turboacc.config=turboacc
 
 if has_module_file "mtkhnat" "mediatek_hnat" ||
@@ -50,14 +51,18 @@ fi
 
 uci -q commit "turboacc" || exit 1
 
-uci -q batch <<-EOF >/dev/null
-	delete ucitrack.@turboacc[-1]
-	add ucitrack turboacc
-	set ucitrack.@turboacc[-1].init='turboacc'
-	set ucitrack.@turboacc[-1].config='turboacc'
-EOF
+# ucitrack is optional on recent LuCI installations.
+if [ -f /etc/config/ucitrack ]; then
+	uci -q export ucitrack >/dev/null 2>&1 || exit 1
+	uci -q batch <<-EOF >/dev/null
+		delete ucitrack.@turboacc[-1]
+		add ucitrack turboacc
+		set ucitrack.@turboacc[-1].init='turboacc'
+		set ucitrack.@turboacc[-1].config='turboacc'
+	EOF
 
-uci -q commit "ucitrack" || exit 1
+	uci -q commit "ucitrack" || exit 1
+fi
 
 rm -f /tmp/luci-indexcache
 exit 0

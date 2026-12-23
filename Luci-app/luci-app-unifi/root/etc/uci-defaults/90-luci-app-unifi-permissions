@@ -10,4 +10,6 @@ for dir in /etc /etc/uci-defaults /www /www/luci-static /www/luci-static/resourc
 	fi
 done
 
+# Package upgrades from versions without the early recovery hook.
+[ "${PKG_UPGRADE:-0}" != 1 ] || /etc/init.d/unifi-gateway-recover enable
 exit 0

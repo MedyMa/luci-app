@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-hqos-mtk
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=MedyMa <75345465+MedyMa@users.noreply.github.com>
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
@@ -58,8 +58,7 @@ endef
 define Package/$(PKG_NAME)/postinst
 #!/bin/sh
 if [ -z "$$IPKG_INSTROOT" ]; then
-	/etc/uci-defaults/95-mtk-hqos || exit 1
-	/etc/init.d/mtk-hqos start >/dev/null 2>&1
+	[ ! -x /etc/uci-defaults/95-mtk-hqos ] || /etc/uci-defaults/95-mtk-hqos || exit 1
 fi
 exit 0
 endef

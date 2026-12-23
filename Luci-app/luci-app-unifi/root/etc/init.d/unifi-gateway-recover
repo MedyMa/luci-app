@@ -1,0 +1,60 @@
+#!/bin/sh /etc/rc.common
+# rpcd's rollback timer is lost on reboot. Only recover a complete, matching
+# group of three local trial APs, before mtwifi and netifd start.
+START=17
+
+inspect_trial() {
+	local section="$1" before mode network native direct managed
+	config_get before "$section" be14_native_trial
+	[ -n "$before" ] || return 0
+	config_get mode "$section" mode
+	config_get network "$section" network
+	config_get native "$section" be14_native
+	config_get direct "$section" be14_direct
+	config_get managed "$section" be14_ucg_managed
+	if ! echo "$section" | grep -Eq '^default_MT799[0-9]_[0-9]+(_[0-9]+)?$' ||
+	   [ "$mode" != ap ] || [ -n "$direct" ] || [ "$managed" = 1 ] ||
+	   { [ -n "$original" ] && [ "$before" != "$original" ]; }; then
+		invalid=1
+		return 0
+	fi
+	case "$before:$network:$native" in
+		lan:wan:lan|wan:lan:) ;;
+		*) invalid=1; return 0 ;;
+	esac
+	original="$before"
+	radios="$radios $section"
+}
+
+recover_group() {
+	local section
+	for section in "$@"; do
+		uci -q -t "$delta" set "wireless.$section.network=$original" || return 1
+		if [ "$original" = lan ]; then
+			uci -q -t "$delta" delete "wireless.$section.be14_native" || return 1
+		else
+			uci -q -t "$delta" set "wireless.$section.be14_native=lan" || return 1
+		fi
+		uci -q -t "$delta" delete "wireless.$section.be14_native_trial" || return 1
+	done
+	uci -q -t "$delta" commit wireless && [ -z "$(uci -q -t "$delta" changes wireless)" ]
+}
+
+boot() {
+	local radios='' original='' invalid=0 delta
+	grep -q 'be14_native_trial' /etc/config/wireless 2>/dev/null || return 0
+	config_load wireless || return 0
+	config_foreach inspect_trial wifi-iface
+	set -- $radios
+	if [ "$invalid" = 1 ] || [ "$#" != 3 ] || [ -n "$(uci -q changes wireless)" ]; then
+		logger -t unifi-gateway "Unexpected Wi-Fi trial state, configuration left unchanged"
+		return 0
+	fi
+	delta="$(mktemp -d /tmp/unifi-trial.XXXXXX)" || return 0
+	if ! recover_group "$@"; then
+		logger -t unifi-gateway "Failed to restore previous Wi-Fi network"
+	fi
+	rm -f "$delta/wireless"
+	rmdir "$delta"
+	return 0
+}

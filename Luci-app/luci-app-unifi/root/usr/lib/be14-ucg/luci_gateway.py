@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from agent import locked, run
 
 PENDING = Path("/var/run/be14-native-pending.json")
 MARKER = "be14_native"
+TRIAL = "be14_native_trial"
 DEVICES = {"ra0", "rai0", "rax0"}
 TIMEOUT = 100
 GATEWAY = "/usr/sbin/be14-gateway"
@@ -105,15 +107,80 @@ def describe():
     if result["vpn"]:
         with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
             result["hardware"] = json.loads(run([FORWARD, "status"]))
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
             result["vpn_state"] = json.loads(run([GATEWAY, "pair-status"]))
     if job := pending():
-        result.update(remaining=max(1, int(job["expires"] - time.monotonic())), target=job["target"])
+        result.update(
+            remaining=max(1, int(job["expires"] - time.monotonic())), target=job["target"]
+        )
     try:
         enabled, _, version = snapshot()
         result.update(available=True, enabled=enabled, revision=version)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         pass
     return result
+
+
+def probe():
+    """Only gateway counters are visible here. UCG source NAT hides client identity."""
+    try:
+        data = json.loads(run([GATEWAY, "verify-return"]))
+        sample = data["sample"]
+        fields = {"index", "v4_proxy", "v4_response"}
+        if "v6_proxy" in sample:
+            fields.update({"v6_proxy", "v6_response"})
+        if (
+            type(data["connected"]) is bool
+            and set(sample) == fields
+            and all(type(sample[k]) is int and sample[k] >= 0 for k in fields)
+        ):
+            return data
+    except (KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    return {"error": "return_unavailable"}
+
+
+def returning(start, state):
+    sample = state.get("sample", {})
+    return (
+        state.get("connected")
+        and sample.keys() == start.keys()
+        and sample["index"] == start["index"]
+        and all(sample[key] >= start[key] for key in start)
+        and any(
+            sample[family + "_proxy"] > start[family + "_proxy"]
+            and sample[family + "_response"] > start[family + "_response"]
+            for family in ("v4", "v6")
+            if family + "_proxy" in start
+        )
+    )
+
+
+def confirm(job):
+    # The trial marker is part of the rpcd transaction. A normal rollback removes
+    # it automatically. On power loss, S17 restores the original network at boot.
+    sections = job["sections"]
+    before = "lan" if job["target"] else "wan"
+    rows = wifi.config_rows()
+    if any(rows[name].get(TRIAL) != before for name in sections):
+        raise ValueError("trial changed")
+    with tempfile.TemporaryDirectory() as savedir:
+        uci = ["/sbin/uci", "-q", "-t", savedir]
+        for name in sections:
+            run(uci + ["delete", f"wireless.{name}.{TRIAL}"])
+        if run(["/sbin/uci", "-q", "changes", "wireless"]).strip():
+            raise ValueError("concurrent wireless edit")
+        if time.monotonic() >= job["expires"]:
+            raise ValueError("trial expired")
+        wifi.ubus("uci", "confirm", job["session"])
+        # Do not trigger another radio reload merely to remove our private options.
+        try:
+            run(uci + ["commit", "wireless"])
+            if run(uci + ["changes", "wireless"]).strip():
+                return False
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return True
 
 
 def transaction(action, revision):
@@ -123,6 +190,8 @@ def transaction(action, revision):
             if not job or not secrets.compare_digest(job["token"], revision):
                 return {"error": "expired"}
             if action == "confirm":
+                if "baseline" in job and not returning(job["baseline"], probe()):
+                    return {"error": "return_unverified"}
                 enabled, sections, _ = snapshot()
                 if (
                     enabled != job["target"]
@@ -131,19 +200,32 @@ def transaction(action, revision):
                 ):
                     return {"error": "wait"}
             session = job["session"]
-            wifi.ubus("uci", "confirm" if action == "confirm" else "rollback", session)
+            saved = True
+            if action == "confirm":
+                saved = confirm(job)
+            else:
+                wifi.ubus("uci", "rollback", session)
             PENDING.unlink(missing_ok=True)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 wifi.ubus("session", "destroy", session)
-            return {"saved": True}
+            return {"saved": True} if saved else {"error": "trial_pending"}
         if job or wifi.progress(None).get("state") == "working":
             return {"error": "busy"}
-        if action not in ("on", "off") or run(["/sbin/uci", "-q", "changes", "wireless"]).strip():
+        if (
+            action not in ("on", "on-protected", "off")
+            or run(["/sbin/uci", "-q", "changes", "wireless"]).strip()
+        ):
             return {"error": "conflict"}
         enabled, sections, current = snapshot()
-        target = action == "on"
-        if target == enabled or current != revision:
+        target = action != "off"
+        if target == enabled or current != revision or any(
+            TRIAL in row for row in wifi.config_rows().values()
+        ):
             return {"error": "conflict"}
+        if action == "on-protected":
+            state = probe()
+            if not state.get("connected"):
+                return {"error": "return_unavailable"}
         session = {
             "ubus_rpc_session": wifi.ubus("session", "create", {"timeout": TIMEOUT + 50})[
                 "ubus_rpc_session"
@@ -163,7 +245,11 @@ def transaction(action, revision):
                     "set",
                     dict(
                         params,
-                        values=({"network": "wan", MARKER: "lan"} if target else {"network": "lan"}),
+                        values=(
+                            {"network": "wan", MARKER: "lan", TRIAL: "lan"}
+                            if target
+                            else {"network": "lan", TRIAL: "wan"}
+                        ),
                     ),
                 )
                 if not target:
@@ -181,6 +267,15 @@ def transaction(action, revision):
                 "target": target,
                 "expires": time.monotonic() + TIMEOUT,
             }
+            if action == "on-protected":
+                # Re-read just before starting rollback protection. Reject a restarted tunnel.
+                latest = probe()
+                if (
+                    not latest.get("connected")
+                    or latest["sample"]["index"] != state["sample"]["index"]
+                ):
+                    raise ValueError("return tunnel changed")
+                job["baseline"] = latest["sample"]
             with os.fdopen(
                 os.open(PENDING, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w"
             ) as out:
@@ -197,7 +292,9 @@ def transaction(action, revision):
 def change(action, value):
     if not isinstance(action, str) or not isinstance(value, str) or len(value) > 80:
         return {"error": "invalid"}
-    if action in ("server", "pair", "unpair"):
+    if action == "probe":
+        return probe()
+    if action in ("server", "pair", "pair-dual", "unpair"):
         with locked(blocking=False):
             if pending():
                 return {"error": "busy"}

@@ -27,12 +27,21 @@ const E=(tag,attrs={},children=[])=>{
    e.append(...(Array.isArray(children)?children:[children]));
    return e;
 };
-let calls=[];
+let calls=[], reads=0, hold, state={available:true,enabled:false,revision:'r',vpn:true,vpn_state:{paired:false},hardware:{ppe:true,mcu:true}};
+let pauseRead=false, proof=false, sample={index:7,v4_proxy:5,v4_response:6,v6_proxy:0,v6_response:0};
 const rpc={declare:({method})=>async (action,value)=>{
-   if(method=='gateway_info')return {available:true,enabled:false,revision:'r',vpn:true,vpn_state:{paired:false},hardware:{ppe:true,mcu:true}};
+   if(method=='gateway_info'){
+     reads++;
+     if(pauseRead)return new Promise(resolve=>{hold=resolve});
+     return state;
+   }
+   if (action==='pair-dual') state.vpn_state={paired:true,active:true,connected:true,ipv6:true};
    calls.push([action,value]);
-   if(action==='server')return {public:'a'.repeat(43)+'=',address:'10.222.254.2/32',endpoint:'192.168.1.6',port:51821,dns:'223.5.5.5'};
-   if(action==='on')return {remaining:100,token:'one'};
+   if(action==='server')return {public:'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq=',address6:'fd42:be14:222::2/128',dns6:'2400:3200::1',address:'10.222.254.2/32',endpoint:'192.168.1.6',port:51821,dns:'223.5.5.5'};
+   if(action==='probe')return state.vpn_state.connected?{connected:true,sample:{...sample}}:{error:'return_unavailable'};
+   if(action==='on-protected'&&!state.vpn_state.connected)return {error:'return_unavailable'};
+   if(action==='on'||action==='on-protected')return {remaining:100,token:'one'};
+   if(action==='confirm'&&!proof)return {error:'return_unverified'};
    return {saved:true};
 }};
 
@@ -70,6 +79,7 @@ script = (
     + parts("function showSaveDialog", "function editModel")
     + parts("function settingsCategories", "function localWifiSettings")
     + """
+function showDirectWifi(back,reload){window.trialOpened=true;back()}
 const err=div('uf-error',[]);
 const categories=settingsCategories([
     {key:'basic',label:_('Basic settings'),sections:[E('input',{id:'draft'})]},
@@ -113,12 +123,38 @@ def test_page(browser, width, mode):
 
     switch = pg.get_by_role("switch")
     hint = pg.locator("#uf-gw-native-help")
-    trigger = pg.locator(".uf-help-trigger")
+    trigger = pg.locator("[aria-controls=uf-gw-native-help]")
     assert not errors, errors
     assert not switch.is_checked()
     assert hint.count() == 1 and hint.is_hidden() and hint.locator("p").count() == 2
     assert "PPE" in hint.text_content() and "192.168.1." in hint.text_content()
     snap("idle")
+    for slug in ("return", "pair", "guide", "verify"):
+        info = pg.locator(f"[aria-controls=uf-gw-{slug}-help]")
+        tip = pg.locator(f"#uf-gw-{slug}-help")
+        assert tip.is_hidden()
+        height = pg.locator(".uf-settings-content").evaluate("e=>e.scrollHeight")
+        if mobile:
+            info.tap()
+        else:
+            info.hover()
+        tip.wait_for(state="visible")
+        assert tip.evaluate("""e=>{
+            const r=e.getBoundingClientRect(), b=e.closest('.uf-settings-content').getBoundingClientRect();
+            const style=getComputedStyle(e);
+            return style.position==='absolute'&&style.backgroundColor==='rgba(0, 0, 0, 0)'&&style.backdropFilter.includes('blur(')
+                && r.left>=b.left-1&&r.right<=b.right+1&&r.top>=b.top-1&&r.bottom<=b.bottom+1;
+        }""")
+        assert height == pg.locator(".uf-settings-content").evaluate("e=>e.scrollHeight")
+        if slug=="return":
+            snap("return")
+        if mobile:
+            info.tap()
+        else:
+            pg.mouse.move(1,1)
+        tip.wait_for(state="hidden")
+        assert pg.evaluate("calls.length")==0
+    assert pg.locator(".uf-gw-steps").is_visible()
     if mobile:
         trigger.tap()
     else:
@@ -166,22 +202,109 @@ def test_page(browser, width, mode):
     assert pg.evaluate("calls.length") == 0
     pg.keyboard.press("Escape")
     assert not switch.is_checked() and pg.locator("#draft").input_value() == "draft"
-    button("Optional PassWall return").click()
+    pair_step = pg.locator(".uf-gw-step").first
+    guide_step = pg.locator(".uf-gw-step").nth(1)
+    verify_step = pg.locator(".uf-gw-step").nth(2)
+    assert pg.evaluate("reads") == 1
+    pg.locator("#uf-category-basic").click()
+    pg.locator("#uf-category-gateway").click()
+    assert pg.evaluate("reads") == 1
+    guide_step.click()
+    assert pg.locator(".uf-gw-instruction").count() == 6
+    snap("guide")
+    button("Back").click()
+    assert pg.evaluate("calls.length") == 0
+    switch.click()
+    protect = pg.locator(".uf-gw-protect input")
+    assert protect.is_checked()
+    protect.click()
+    assert "跳过" in pg.locator(".uf-gw-protect").text_content()
+    protect.click()
+    button("Switch to Default").click()
+    assert pg.evaluate("calls.pop()") == ["on-protected", "r"]
+    assert "WireGuard" in pg.locator(".uf-gw-message [role=status]").text_content()
+    pg.keyboard.press("Escape")
+    assert not switch.is_checked()
+    verify_step.click()
+    button("Set up a test Wi-Fi").click()
+    assert pg.evaluate("window.trialOpened") and pg.evaluate("calls.pop()") == ["probe", ""]
+    pair_step.click()
     assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth")
     assert pg.locator("input[readonly]").count() == 1
+    dual = pg.locator(".uf-gw-dual input")
+    assert not dual.is_checked()
+    dual.click()
+    assert pg.locator(".uf-gw-v6").is_visible()
+    assert "fd42:be14:222::2/128" in pg.locator(".uf-gw-v6").text_content()
+    snap("pair")
+    peer = pg.locator(".uf-gw-pair input[type=text]:not([readonly])")
+    peer.fill("draft")
+    pg.locator("#uf-category-basic").click()
+    pg.locator("#uf-category-gateway").click()
+    button("UCG policy guide").click()
+    pg.keyboard.press("Escape")
+    assert peer.input_value() == "draft" and dual.is_checked()
     button("Pair and start").click()
     assert pg.evaluate("calls.length") == 1
     pg.locator(".uf-gateway").get_by_text(messages["Cancel"], exact=True).click()
+    assert pg.evaluate("reads") == 2
+    pg.evaluate("pauseRead=true")
+    pg.locator(".uf-gw-refresh").click()
+    assert switch.is_disabled() and pg.locator(".uf-gw-steps").is_visible()
+    pg.locator("#uf-category-basic").click()
+    pg.locator("#uf-category-gateway").click()
+    assert pg.evaluate("reads") == 3
+    pg.evaluate("hold(null)")
+    assert pg.locator(".uf-gateway > .uf-error").is_visible() and switch.is_disabled()
+    pg.evaluate("pauseRead=false")
+    pg.locator(".uf-gw-refresh").click()
+    assert switch.is_enabled()
+    pair_step.click()
+    dual.click()
+    sample = "b" * 43 + "="
+    peer.fill(sample)
+    button("Pair and start").click()
+    assert pg.evaluate("calls.at(-1)") == ["pair-dual", sample]
+    assert messages["Dual stack"] in pg.locator(".uf-gw-status").text_content()
+    assert pg.locator(".uf-gw-step").last.is_visible()
+    snap("paired")
+    pg.evaluate("state.vpn_state={paired:true,incomplete:true,active:false,connected:false}")
+    pg.locator(".uf-gw-refresh").click()
+    assert messages["Incomplete pairing"] in pg.locator(".uf-gw-status").text_content()
+    assert not pg.locator(".uf-gw-connected").count()
+    assert pair_step.is_enabled()
+    pg.evaluate("state.vpn_state={paired:true,active:true,connected:true,ipv6:true}")
+    pg.locator(".uf-gw-refresh").click()
+    assert messages["Recent WireGuard handshake"] in pg.locator(".uf-gw-status").text_content()
+    verify_step.click()
+    assert pg.locator(".uf-gw-sample").count() == 2
+    assert not pg.locator(".uf-gw-ok").count()
+    pg.evaluate("sample.v4_proxy++;sample.v4_response++;sample.v6_proxy++")
+    button("Check again").click()
+    assert pg.locator(".uf-gw-ok").count() == 1
+    assert pg.locator(".uf-gw-message").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+    snap("verify")
+    pg.evaluate("sample.index++")
+    button("Check again").click()
+    assert not pg.locator(".uf-gw-ok").count()
+    button("Back").click()
     switch.click()
     button("Switch to Default").click()
+    assert button("Keep changes").is_disabled()
+    pg.locator(".uf-gw-message .uf-check input").click()
     button("Keep changes").click()
-    assert pg.evaluate("calls.slice(-2)") == [["on", "r"], ["confirm", "one"]]
+    assert "UCG" in pg.locator(".uf-gw-message [role=alert]").text_content()
+    assert pg.evaluate("calls.slice(-2)") == [["on-protected", "r"], ["confirm", "one"]]
+    assert button("Revert now").is_enabled()
+    pg.evaluate("proof=true")
+    button("Keep changes").click()
+    assert not pg.evaluate("document.body.classList.contains('modal-overlay-active')")
     assert not errors, errors
     print(
         "PASS",
         mode,
         width,
-        "hidden help, transparent blur, pointer/keyboard or tap, cancel, pairing, confirmation",
+        "transparent tooltips, pairing, policy, return probe, protected switch and rollback controls",
     )
     pg.close()
 
@@ -189,7 +312,7 @@ def test_page(browser, width, mode):
 settings_stubs = stubs.replace(", unknown='-'", "").replace(
     "calls.push([action,value]);",
     """
-   if (method=='direct_info')return {aps:['ng','na','6e'].map((band,i)=>({band,ssid:'ImmortalWrt-'+['2.4G','5G','6G'][i],ifname:['ra0','rai0','rax0'][i],bridge:'br-lan'}))};
+   if (method=='direct_info')return {profiles:[],bands:{na:true},bridge:'br-wan',network:'wan',gateway:'192.168.1.1',aps:['ng','na','6e'].map((band,i)=>({band,ssid:'ImmortalWrt-'+['2.4G','5G','6G'][i],ifname:['ra0','rai0','rax0'][i],bridge:'br-lan'}))};
    calls.push([method,action,value]);
 """,
 )
@@ -226,6 +349,14 @@ def test_assist(br, width, mode):
     pg.add_style_tag(path=assets / "style.css")
     pg.add_script_tag(content=settings_script)
     assert not errors, errors
+    pg.locator("#uf-category-gateway").click()
+    pg.locator(".uf-gw-step").nth(2).click()
+    pg.locator(".uf-gw-trial button").click()
+    assert pg.locator(".uf-direct-form input[type=text]").input_value() == "BPI-R4-UCG"
+    assert pg.locator(".uf-direct-form input:checked").count() == 1
+    pg.keyboard.press("Escape")
+    assert pg.locator("#uf-settings-gateway").is_visible()
+    assert pg.evaluate("calls.pop()") == ["gateway_change", "probe", ""]
     for before in [False, True]:
         if before:
             pg.evaluate("show(true)")

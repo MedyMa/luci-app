@@ -11,6 +11,8 @@ mkdir -p /etc/traffic
 # The shipped file already contains the current defaults. An existing
 # top_apps=50 may be an explicit user preference. Never rewrite it.
 [ "${PKG_UPGRADE:-0}" != "1" ] || exit 0
+# 10_disable_services is removed only after all first-boot defaults finish.
+[ ! -f /etc/uci-defaults/10_disable_services ] || exit 0
 
 # A procd service is not started, and not even enabled, by being installed.
 # Without the enable the collector would not come up after the reboot either,
