@@ -19,7 +19,6 @@ const miValid = value=>typeof value==='string' && value.split(' ').length===2 &&
 const miLabel = value=>miValid(value)?value.split(' ').map(v=>miLabels[v]).join(' / '):'—';
 const setVision = rpc.declare({ object:'luci.eip197', method:'vision', params:['mode'], reject:true, nobatch:true });
 const visionLabels = {off:'关闭外层加速',rx:'仅接收',both:'接收和发送'};
-const visionRows = {go:'Go 外层',kernel:'kTLS 外层',direct:'Vision 直通',fail:'接管失败次数'};
 const txLabels = {native:'Go 原生',batch:'Go 批量发送',ktls:'kTLS TX',eip:'EIP-197 优先'};
 const messages = {
 	mihomo_core:'请检查 Mihomo 加速支持。',
@@ -224,24 +223,29 @@ return view.extend({
 		function showDiagnostics(reason,hasSessions=false) {
 			diagnostics.hidden=!!reason;
 			sessions.hidden=!!reason || !hasSessions;
-			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。各组计数不可相加，— 表示缺测。'+
-				(xfrm.hidden?'':'IPsec 仅统计当前已配置 SA 的主机计数，SA 重建后重计，不能据此确认硬件完成。');
+			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。kTLS 可由软件处理。各组计数不可相加，— 表示缺测。'+
+				(xfrm.hidden?'':'IPsec 为当前 SA 的主机计数，重建后重计。');
 		}
 		let txSelected=false, visionSelected=false;
 		const visionMode=E('select',{'aria-label':'PassWall · Vision 外层 TLS'},Object.entries(visionLabels).map(([value,name])=>E('option',{value},name)));
-		const visionApply=E('button',{type:'button',disabled:true},'应用 Vision');
 		const txMode=E('select',{'aria-label':'PassWall · Trojan 加速'},Object.entries(txLabels).map(([value,name])=>E('option',{value},name)));
 		txMode.selectedIndex=-1;
-		const txApply=E('button',{type:'button',disabled:true},'应用策略');
+		const txApply=E('button',{type:'button',disabled:true,'aria-label':'应用 sing-box 策略'},'应用策略');
 		const graph = div('ei-graph');
 		const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
 		svg.setAttribute('viewBox','0 0 600 110');
 		svg.setAttribute('preserveAspectRatio','none');
+		const ticks=Array.from({length:4},()=>E('small'));
+		const scale=div('ei-scale',ticks);
 		const curves=['ei-enc','ei-dec'].map(cls=>{
+			const area=document.createElementNS(ns,'path');
+			area.setAttribute('class',cls+' ei-area');
+			svg.append(area);
 			const path=document.createElementNS(ns,'path');
 			path.setAttribute('class',cls);
+			path.setAttribute('vector-effect','non-scaling-stroke');
 			svg.append(path);
-			return path;
+			return {path,area};
 		});
 		const closeTips=[];
 		const info = (id, label, text, state=[])=>{
@@ -304,9 +308,10 @@ return view.extend({
 			closeTips.push(close);
 			return wrap;
 		};
-		const inspect = E('button',{type:'button','class':'ei-inspect'},'检查核心');
+		const inspect = E('button',{type:'button','class':'ei-inspect','aria-label':'检查 sing-box 核心'},'检查核心');
 		const inspected = E('p',{role:'status'});
 		const support=(n,total)=>n===total?'支持':n===0?'未检出':('部分支持 '+n+'/'+total);
+		const coreSource=r=>r.mixed===true?'运行与安装文件不同':r.source==='running'?'运行中':'已安装';
 		const features = {tcp:'TCP 双向',ws:'WS 接收',grpc:'gRPC Lite 接收'};
 		const marks = {};
 		const results = div('ei-core-results',Object.entries(features).map(([key,title])=>
@@ -332,7 +337,7 @@ return view.extend({
 			inspected.textContent='检查中…'+(lastCheck?' 上次快照 · '+lastCheck:'');
 			ui.showModal('PassWall · sing-box 核心',[
 				inspected, results,
-				E('p',{},'实际加速量见「诊断详情」。'),
+				E('p',{},'仅检查核心支持。诊断数据为全机统计。'),
 				div('right',[E('button',{'class':'btn',type:'button',click:()=>{
 					cancelCheck();
 					ui.hideModal();
@@ -365,7 +370,7 @@ return view.extend({
 					mark.textContent=support(n,r.total);
 					mark.className=n===r.total?'ei-found':'ei-missing';
 				}
-				const source=r.source==='running'?'运行中':'已安装';
+				const source=coreSource(r);
 				const vision=Number.isInteger(r.vision) && r.vision>=0 && r.vision<=r.total?' · Vision '+support(r.vision,r.total):'';
 				lastCheck=source+vision+' · '+stamp();
 				inspected.textContent=lastCheck;
@@ -386,6 +391,14 @@ return view.extend({
 				}
 			}
 		};
+		function coreHead(key,name,help,status) {
+			const mark=E('span',{'class':'ei-mark ei-'+key,'aria-hidden':'true'});
+			return div('ei-title ei-core-head',[mark,E('b',{},name),help,status]);
+		}
+		function tag(node,text,on) {
+			node.textContent=text;
+			node.className='ei-pill'+(on?' ei-on':'');
+		}
 		function corePanel(key, name, app, check, set) {
 			const local={};
 			const field=(id,tag)=>local[id]=cells[key+'_'+id]=E(tag,{},'—');
@@ -393,8 +406,8 @@ return view.extend({
 			const miSelect=name=>E('select',{'aria-label':app+' · '+name},Object.entries(miLabels).map(([value,title])=>E('option',{value},title)));
 			const miTrojan=miSelect('Trojan'), miVision=miSelect('Vision');
 			const miValue=()=>miTrojan.value+' '+miVision.value;
-			const miApply=E('button',{type:'button',disabled:true},'应用 '+app);
-			const miCheck=E('button',{type:'button','class':'ei-inspect'},'检查 '+name);
+			const miApply=E('button',{type:'button',disabled:true,'aria-label':'应用 '+name+' 策略'},'应用策略');
+			const miCheck=E('button',{type:'button','class':'ei-inspect','aria-label':'检查 '+name+' 核心'},'检查核心');
 			miCheck.onclick=async()=>{
 				if (miCheck.disabled || document.hidden || !root.isConnected) return;
 				const id=++miRequest;
@@ -405,7 +418,7 @@ return view.extend({
 					if (id!==miRequest || document.hidden || !root.isConnected) return;
 					local.miCheck.textContent=r?.ok===true && ['running','installed'].includes(r.source) && Number.isInteger(r.total) && r.total>0 && r.total<=4 &&
 						Number.isInteger(r.matched) && r.matched>=0 && r.matched<=r.total?
-						(r.source==='running'?'含运行中核心':'已安装')+' · '+(r.matched===r.total?
+						coreSource(r)+' · '+(r.matched===r.total?
 						'TCP / Vision 双向，WS / gRPC 接收':support(r.matched,r.total))+' · '+stamp():
 						r?.error==='absent'?'未找到 '+name+' 核心':'检查未完成，请重试';
 				} catch (_) { if (id===miRequest) local.miCheck.textContent='核心检查失败'; }
@@ -424,11 +437,9 @@ return view.extend({
 			};
 			function update(s) {
 				if (!miSelected) [miTrojan.value,miVision.value]=miValid(s[key+'_mode'])?s[key+'_mode'].split(' '):['',''];
+				const active=miValid(s[key+'_mode']) && s[key+'_mode']!=='off off';
+				tag(local.miBadge,!miValid(s[key+'_mode'])?'未知':active?'策略开启':'未启用',active);
 				local.miState.textContent='当前 · '+miLabel(s[key+'_mode'])+'\n已保存 · '+miLabel(s[key+'_saved']);
-				const pair=(kind,metric)=>['rx','tx'].map(d=>count(s[key+'_stats']?.[kind]?.[metric+'_'+d])).join(' / ');
-				local.miDirect.textContent=pair('vision','direct');
-				for (const kind of Object.keys(miKinds))
-					for (const k of ['go','kernel','fail']) local['mi_'+kind+'_'+k].textContent=pair(kind,k);
 			}
 			function enable(vrx,hw) {
 				const miReady=miValue()==='off off' || (vrx && (!miValue().includes('both') || hw));
@@ -442,25 +453,13 @@ return view.extend({
 				if (miCheck.disabled) local.miCheck.textContent='检查已中断，请重试';
 				miCheck.disabled=false;
 			}
-			const card=div('ei-app-panel',[
-				div('ei-row ei-core-head',[
-					div('ei-title',[E('small',{},name+' 核心'),info('ei-'+key,'关于 '+name+' 加速','TCP / Vision 双向，WS / gRPC 仅接收。仅新连接生效。',[field('miState','small')])]),miCheck
-				]),
+			const help=info('ei-'+key,'关于 '+name+' 加速','Trojan 与 Vision 一起应用，仅新连接生效。TCP / Vision 双向，WS / gRPC 仅接收。',[field('miState','small')]);
+			const card=div('ei-group',[
+				coreHead(key,name,help,field('miBadge','span')),
+				div('ei-protocol',[E('span',{},'Trojan'),miTrojan,miCheck]),
+				div('ei-protocol',[E('span',{},'Vision'),miVision,miApply]),
 				E('p',{role:'status'},field('miCheck','small')),
-				div('ei-protocol ei-pair',[E('span',{},'Trojan'),miTrojan]),
-				div('ei-protocol ei-pair',[E('span',{},'Vision'),miVision]),
-				E('p',{role:'status'},field('miHint','small')),
-				div('ei-row ei-pair-footer',[miApply]),
-				E('details',{'class':'ei-statistics'},[
-					E('summary',{},name+' 统计'),
-					E('small',{},'累计字节 · 下载 / 上传。kTLS 可能由软件处理。'),
-					div('ei-row ei-vision-row',[E('span',{},name+' 直通'),field('miDirect','small')]),
-					...Object.entries(miKinds).map(([key,name])=>div('ei-setting',[
-						E('h4',{},name),
-						...['go','kernel','fail'].map((k,i)=>div('ei-row ei-vision-row',[
-							E('span',{},['Go','kTLS','接管失败次数'][i]),field('mi_'+key+'_'+k,'small')]))
-					]))
-				])
+				E('p',{role:'status'},field('miHint','small'))
 			]);
 			local.miCheck.textContent='';
 			return {card,update,enable,cancel};
@@ -470,27 +469,31 @@ return view.extend({
 		const cores=[xray,mihomo];
 		// Switching applications only changes visibility. Keep both independent
 		// selections and their status nodes across polls and core checks.
+		const sbHelp=info('ei-singbox','关于 sing-box 加速','仅应用更改的策略。Trojan 和 Vision 分别保存，仅新连接生效。');
 		const passwall=div('ei-app-panel',[
-			div('ei-row ei-core-head',[E('small',{},'sing-box 核心'),inspect]),
-			div('ei-protocol',[
-				div('ei-title',[E('span',{},'Trojan'),info('ei-trojan','关于 Trojan 加速','TLS 1.3 · AES-GCM。TCP 双向，WS / gRPC Lite 仅接收。仅新连接生效。',[field('policy','small'),field('savedPolicy','small')])]),
-				txMode,txApply
-			]),
-			E('p',{role:'status'},field('hint','small')),
-			div('ei-protocol',[
-				div('ei-title',[E('span',{},'Vision'),info('ei-vision','关于 Vision 统计','仅加速外层 TLS。直通流量保留内层加密。',[field('visionState','small')])]),
-				visionMode,visionApply
-			]),
-			E('p',{role:'status'},field('visionHint','small')),
-			E('details',{'class':'ei-statistics'},[
-				E('summary',{},'Vision 统计'),
-				E('small',{},'累计字节 · 下载 / 上传'),
-				...Object.entries(visionRows).map(([key,name])=>div('ei-row ei-vision-row',[
-					E('span',{},name),field('vision_'+key,'small')]))
+			div('ei-group',[
+				coreHead('singbox','sing-box',sbHelp,field('sbBadge','span')),
+				div('ei-protocol',[
+					div('ei-title',[E('span',{},'Trojan'),info('ei-trojan','关于 Trojan 加速','TLS 1.3 · AES-GCM。TCP 双向，WS / gRPC Lite 仅接收。仅新连接生效。',[field('policy','small'),field('savedPolicy','small')])]),
+					txMode,inspect
+				]),
+				div('ei-protocol',[
+					div('ei-title',[E('span',{},'Vision'),info('ei-vision','关于 Vision 加速','仅加速外层 TLS。直通流量保留内层加密。',[field('visionState','small')])]),
+					visionMode,txApply
+				]),
+				E('p',{role:'status'},field('hint','small')),
+				E('p',{role:'status'},field('visionHint','small'))
 			]),
 			xray.card
 		]);
-		const openclash=mihomo.card;
+		// This is the protocol scope, independent of the installed core check.
+		const scope=div('ei-group ei-scope',[
+			div('ei-title ei-core-head',[E('b',{},'策略范围'),info('ei-scope','关于策略范围','仅说明适用方向。当前版本支持情况请检查核心。')]),
+			div('ei-scope-list',Object.entries(miKinds).map(([k,name])=>div('ei-row',[
+				E('span',{},name),E('small',{},k==='tcp'?'双向':k==='vision'?'外层双向':'仅接收')
+			])))
+		]);
+		const openclash=div('ei-app-panel',[mihomo.card,scope]);
 		const panels=[passwall,openclash];
 		const apps=['PassWall','OpenClash'].map((name,index)=>{
 			const button=E('button',{type:'button','aria-pressed':String(index===0)},name);
@@ -506,36 +509,36 @@ return view.extend({
 		});
 		openclash.hidden=true;
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r31'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r35'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
-				div('ei-head-state',[field('actual','span'),info('ei-about','关于 EIP-197','就绪表示自检通过。速率需两次采样，不含 IPsec。')])
+				div('ei-head-state',[field('updated','small'),field('actual','span'),info('ei-about','关于 EIP-197','就绪表示自检通过。速率需两次采样，不含 IPsec。')])
 			]),
-			div('ei-card ei-speed',[
-				div('ei-row ei-card-head',[div('ei-title',[E('h3',{},'硬件吞吐 · 全机'),
-					info('ei-rates-info','吞吐统计与接收时间','共享计数，无法归属到单个应用。',[field('fresh','small')])]),
-					E('small',{},'最近 1 分钟')]),
-				div('ei-rates',[div('',[E('span',{},'加密'),field('encrypt')]),div('',[E('span',{},'解密'),field('decrypt')])]),
-				graph,div('ei-row ei-axis',[E('small',{},'60 秒前'),field('peak','small'),E('small',{},'现在')]),
-				snapshot
-			]),
-			div('ei-card ei-settings',[
-				div('ei-setting ei-top',[
+			div('ei-monitor',[
+				div('ei-card ei-speed',[
+					div('ei-row ei-card-head',[div('ei-title',[E('h3',{},'硬件吞吐 · 全机'),
+						info('ei-rates-info','吞吐统计与接收时间','共享计数，无法归属到单个应用。',[field('fresh','small')])]),
+						div('ei-title ei-window',[field('peak','small'),E('small',{},'最近 1 分钟')])]),
+					div('ei-rates',[div('',[E('span',{},'加密'),field('encrypt')]),div('',[E('span',{},'解密'),field('decrypt')])]),
+					graph,div('ei-row ei-axis',['60 秒前','45 秒前','30 秒前','15 秒前','现在'].map(t=>E('small',{},t))),
+					snapshot
+				]),
+				div('ei-card ei-top',[
 					div('ei-title ei-card-head',[E('h3',{},'加速模式'),
 						info('ei-mode-info','驱动与已保存模式','当前模式来自驱动回读。',[field('applied','small'),field('savedMode','small'),note])]),
 					div('ei-controls',[mode,apply])
-				]),
-				div('ei-setting ei-tx',[
-					div('ei-row ei-app-head',[
-						E('h3',{},'应用加速'),
-						E('div',{'class':'ei-app-switch',role:'group','aria-label':'选择加速应用'},apps)
-					]),
-					...panels
 				])
+			]),
+			div('ei-card ei-settings',[
+				div('ei-row ei-app-head',[
+					E('h3',{},'应用加速'),
+					E('div',{'class':'ei-app-switch',role:'group','aria-label':'选择加速应用'},apps)
+				]),
+				...panels
 			]),
 			E('details',{'class':'ei-card ei-details'},[
 				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'全机统计')]),
-				diagnostics, div('ei-diagnostic-foot',[sessions,diagnosticNote])
+				diagnostics,div('ei-diagnostic-foot',[sessions,diagnosticNote])
 			])
 		]);
 		function clearRates(reason) {
@@ -556,19 +559,32 @@ return view.extend({
 				return null;
 			}
 			cells.peak.textContent='峰值 '+rate(peak);
+			// Use a rounded scale without changing the displayed peak or samples.
+			const step=10**Math.floor(Math.log10(peak/3 || 1));
+			const limit=3*Math.ceil(peak/(3*step))*step;
+			ticks.forEach((tick,i)=>{ tick.textContent=limit || i===3 ? rate(limit*(3-i)/3) : ''; });
 			for (const i of [1,2]) {
-				const path=curves[i-1];
-				let d='', start=true;
-				for (const point of points) {
-					if (!point) { start=true; continue; }
-					const x=598-(s.sampled-point[0])*.00994, y=106-point[i]*102/(peak||1);
-					d+=(start?'M':'L')+x.toFixed(2)+' '+y.toFixed(2)+(start?'h0':'');
-					start=false;
+				const {path,area}=curves[i-1];
+				let d='', fill='', segment='', first, last;
+				function finish() {
+					if (segment) fill+=segment+'L'+last+' 110L'+first+' 110Z';
+					segment='';
 				}
+				for (const point of points) {
+					if (!point) { finish(); continue; }
+					const x=598-(s.sampled-point[0])*.00994, y=110*(1-point[i]/(limit||1));
+					last=x.toFixed(2);
+					if (!segment) first=last;
+					const cmd=(segment?'L':'M')+last+' '+y.toFixed(2)+(segment?'':'h0');
+					d+=cmd;
+					segment+=cmd;
+				}
+				finish();
+				area.setAttribute('d',fill);
 				path.setAttribute('d',d);
 			}
 			graph.classList.remove('ei-empty');
-			if (graph.firstChild!==svg) graph.replaceChildren(svg);
+			if (graph.firstChild!==svg) graph.replaceChildren(svg,scale);
 			return latest ? latest[1]>0 || latest[2]>0 : null;
 		}
 		function controls() {
@@ -576,17 +592,15 @@ return view.extend({
 			// A missing preference alone must not make a control actionable.
 			const saved=current?.saved;
 			const modeChanged=known(modeLabels,saved?.mode) && mode.value!==saved.mode;
-			const policyChanged=known(txLabels,saved?.tx_mode) && txMode.value!==saved.tx_mode;
 			const kernel=['ktls','eip'].includes(txMode.value);
 			const hw=current?.tls_registered==='1' && current.mode==='auto' && current.state==='ready';
 			const why=!current?'':kernel && !isCounter(current.tx_sw)?'未检测到 kTLS，请检查 kmod-tls。':
 				!txSelected && hw && current.saved?.tx_mode==='eip' && current.tx_mode!=='eip'?
-				'EIP-197 优先未生效，请重新应用。':
+				'请重新选择 EIP-197 优先并应用。':
 				txMode.value==='eip' && !hw?
 				'请先启用硬件优先。':
 				txMode.value==='eip' && current.tls_rx_registered!=='1'?
 				'接收加速未就绪。':
-				txMode.value==='eip'?'仅对新连接生效。':
 				['batch','ktls'].includes(txMode.value)?'direct 转接使用 Go。硬件加速请选择 EIP-197 优先。':
 				'';
 			cells.hint.textContent=writable ? why : '';
@@ -594,14 +608,14 @@ return view.extend({
 			const vready=vrx && (visionMode.value!=='both' || hw);
 			cores.forEach(c=>c.enable(vrx,hw));
 			visionMode.disabled=busy || retrying || !writable || !known(visionLabels,current?.vision_mode);
-			visionApply.disabled=visionMode.disabled || !known(visionLabels,visionMode.value) ||
-				(visionMode.value!=='off' && !vready) ||
-				(!visionSelected && visionMode.value===current?.vision_mode && visionMode.value===current?.vision_saved);
 			cells.visionHint.textContent=!known(visionLabels,current?.vision_mode)?'':visionMode.value!=='off' && !vready?
 				'请检查硬件模式和 kTLS。':'';
 			txMode.disabled=busy || retrying || !writable || !current?.tx_mode;
-			txApply.disabled=txMode.disabled || (!txSelected && !policyChanged && txMode.value===current?.tx_mode) ||
+			const invalidTx=txMode.disabled || !known(txLabels,txMode.value) ||
 				(kernel && !isCounter(current?.tx_sw)) || (txMode.value==='eip' && !hw);
+			const invalidVision=visionMode.disabled || !known(visionLabels,visionMode.value) ||
+				(visionMode.value!=='off' && !vready);
+			txApply.disabled=(!txSelected && !visionSelected) || (txSelected && invalidTx) || (visionSelected && invalidVision);
 			mode.disabled=busy || retrying || !writable || !current || (current.loaded && !current.mode);
 			apply.disabled=mode.disabled || (!selected && !modeChanged && mode.value===(current?.mode||'cpu') && !current?.interrupted) ||
 				(mode.value==='auto' && !!current?.block) ||
@@ -637,6 +651,7 @@ return view.extend({
 		function record(s) {
 			const when=stamp();
 			fullStamp=when;
+			cells.updated.textContent='更新于 '+when;
 			cells.fresh.textContent='状态接收 '+when;
 			snapshot.hidden=true;
 			if (s.loaded && (!isEpoch(s.epoch) || s.state==='unknown')) {
@@ -674,6 +689,7 @@ return view.extend({
 			measure({});
 			for (const cell of Object.values(cells)) cell.textContent='—';
 			cells.mihomo_miCheck.textContent=cells.xray_miCheck.textContent='';
+			for (const node of [cells.sbBadge,cells.xray_miBadge,cells.mihomo_miBadge]) tag(node,'未知',false);
 			cells.actual.textContent='读取失败';
 			cells.actual.className='ei-pill ei-warn';
 			cells.fresh.textContent=reason;
@@ -766,13 +782,10 @@ return view.extend({
 			s.tlsSampled=s.sampled;
 			current=s;
 			cores.forEach(c=>c.update(s));
+			tag(cells.sbBadge,s.core_present===true?'运行中':s.core_present===false?'未运行':'未知',s.core_present===true);
 			if (!visionSelected) visionMode.value=known(visionLabels,s.vision_mode)?s.vision_mode:'';
 			const label=v=>known(visionLabels,v)?visionLabels[v]:'—';
 			cells.visionState.textContent='当前 · '+label(s.vision_mode)+'　已保存 · '+label(s.vision_saved);
-			for (const key of Object.keys(visionRows)) {
-				const values=['rx','tx'].map(d=>count(s.vision_stats?.[key+'_'+d]));
-				cells['vision_'+key].textContent=values.join(' / ');
-			}
 			if (!txSelected) txMode.value=s.tx_mode||'';
 			cells.policy.textContent=s.policy_valid===true && s.tx_mode?'策略文件 · '+txLabels[s.tx_mode]:
 				s.policy_valid===false?'未读到有效策略':'策略文件 · —';
@@ -830,31 +843,34 @@ return view.extend({
 			finally { busy=false; reading=false; await refresh(true); controls(); }
 		}
 		visionMode.onchange=()=>{ visionSelected=true; controls(); };
-		visionApply.onclick=async()=>{
-			if (visionApply.disabled || busy) return;
-			busy=true; generation++; controls();
-			try {
-				const result=await setVision(visionMode.value);
-				if (!result.ok) throw new Error(result.error==='core'?'请检查运行中和已安装的 sing-box 是否支持 Vision 加速。':
-					messages[result.error]||'Vision 策略切换失败');
-				visionSelected=false;
-			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
-			finally { busy=false; reading=false; await refresh(true); controls(); }
-		};
 		txMode.onchange=()=>{ txSelected=true; controls(); };
 		txApply.onclick=async()=>{
-			if(txApply.disabled || busy) return;
+			if (txApply.disabled || busy) return;
+			// The two existing RPCs commit separately. Keep an unapplied
+			// selection on failure and always read back both actual policies.
+			const tx=txSelected?txMode.value:null, vision=visionSelected?visionMode.value:null;
+			let savedTx=false;
 			busy=true; generation++; controls();
 			try {
-				const result=await setTx(txMode.value);
-				if(!result.ok) throw new Error(messages[result.error]||'加速策略切换失败');
-				if (Array.isArray(result.missing_rx)) {
-					const names=['tcp','ws','grpc'].filter(k=>result.missing_rx.includes(k)).map(k=>({tcp:'TCP',ws:'WS',grpc:'gRPC Lite'})[k]);
-					if (names.length) ui.addNotification(null,E('p',{},'已应用。'+names.join('、')+' 接收加速未检出。'),'warning');
+				if (tx) {
+					const result=await setTx(tx);
+					if (!result.ok) throw new Error(messages[result.error]||'Trojan 策略切换失败');
+					txSelected=false;
+					savedTx=true;
+					if (Array.isArray(result.missing_rx)) {
+						const names=['tcp','ws','grpc'].filter(k=>result.missing_rx.includes(k)).map(k=>({tcp:'TCP',ws:'WS',grpc:'gRPC Lite'})[k]);
+						if (names.length) ui.addNotification(null,E('p',{},'已应用。'+names.join('、')+' 接收加速未检出。'),'warning');
+					}
 				}
-				txSelected=false;
-			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
-			finally { busy=false; reading=false; await refresh(true); controls(); }
+				if (vision) {
+					const result=await setVision(vision);
+					if (!result.ok) throw new Error(result.error==='core'?'请检查 sing-box 是否支持 Vision 加速。':
+						messages[result.error]||'Vision 策略切换失败');
+					visionSelected=false;
+				}
+			} catch(e) {
+				ui.addNotification(null,E('p',{},(savedTx?'Trojan 已保存。':'')+e.message),'error');
+			} finally { busy=false; reading=false; await refresh(true); controls(); }
 		};
 		mode.onchange=()=>{ selected=true;controls(); };
 		apply.onclick=()=>{

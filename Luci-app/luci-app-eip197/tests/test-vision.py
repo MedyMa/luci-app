@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 root = Path(__file__).resolve().parents[1] / 'root'
 rpc = SimpleNamespace(**runpy.run_path(str(root / 'usr/libexec/rpcd/luci.eip197')))
@@ -42,6 +43,50 @@ def uci(op, name):
     else:
         raise AssertionError(op)
 
+
+# Live and installed cores can differ until the proxy service restarts.
+with tempfile.TemporaryDirectory() as tmp, patch.dict(env):
+    live = Path(tmp) / 'live'
+    disk = Path(tmp) / 'installed'
+    alias = Path(tmp) / 'alias'
+    def image(path, markers):
+        path.write_bytes(b'\x7fELF' + b'\0'.join(markers))
+        path.chmod(0o755)
+    sb = (*rpc.CORE_TX, *rpc.CORE_RX, rpc.VISION_MARKER)
+    xr = (rpc.XR_POLICY.encode(), rpc.XR_STATS.encode())
+    image(live, sb)
+    alias.symlink_to(live)
+    env.update(running_core_paths=lambda family: [live], SB_FILES=(alias, disk), XR_FILES=(disk,))
+    result = rpc.check_core()
+    assert result['total'] == 1 and not result.get('mixed') and rpc.compatible_core()
+    image(disk, ())
+    result = rpc.check_core()
+    assert result['mixed'] and result['total'] == 2 and result['hits']['tcp_duplex'] == result['vision'] == 1
+    assert not rpc.compatible_core()
+    env.update(status=lambda **kw: dict(driver, tx_sw='1'))
+    assert rpc.tx('ktls') == 'core'
+    image(disk, rpc.CORE_TX)
+    missing = set()
+    assert rpc.compatible_core(missing) and missing == {'tcp', 'ws', 'grpc'}
+    image(disk, sb)
+    image(live, ())
+    assert not rpc.compatible_core()
+    image(live, xr)
+    result = rpc.check_core('xray')
+    assert result['mixed'] and result['matched'] == 1 and result['total'] == 2
+    assert rpc.set_pair('both off', key='xray') == 'xray_core'
+    image(disk, xr)
+    assert rpc.check_core('xray')['matched'] == 2
+    # A restart during inspection can change which image is live even
+    # when the set of unique binaries stays the same.
+    env.update(XR_FILES=(live, disk))
+    generations = iter(([live], [disk]))
+    env.update(running_core_paths=lambda family: next(generations))
+    assert rpc.check_core('xray') == {'ok': False, 'error': 'changed'}
+    env.update(running_core_paths=lambda family: [])
+    assert rpc.check_core('xray')['source'] == 'installed'
+    assert rpc.check_core()['source'] == 'installed'
+print('PASS core upgrades: aliases, old and new processes, partial support and restart')
 
 with tempfile.TemporaryDirectory() as tmp:
     policy, stats = Path(tmp)/'policy', Path(tmp)/'stats'

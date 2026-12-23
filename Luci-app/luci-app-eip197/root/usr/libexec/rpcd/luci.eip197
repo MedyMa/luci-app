@@ -32,6 +32,8 @@ MI_NAMES = (b'clash\n', b'clash_meta\n', b'mihomo\n')
 MI_FILES = ('/etc/openclash/core/clash_meta', '/tmp/etc/openclash/core/clash_meta')
 XR_POLICY = '/var/run/mtk-xray-mode'
 XR_STATS = '/var/run/mtk-xray-stats'
+SB_FILES = ('/usr/bin/sing-box', '/usr/bin/singbox',
+            '/tmp/etc/passwall/bin/sing-box', '/tmp/etc/passwall2/bin/sing-box')
 XR_FILES = ('/usr/bin/xray', '/tmp/etc/passwall/bin/xray', '/tmp/etc/passwall2/bin/xray')
 METHODS = {'xray': {'mode': ''}, 'xray_core': {}, 'mihomo': {'mode': ''}, 'mihomo_core': {}, 'vision': {'mode': ''}, 'core': {}, 'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
 FIRMWARE = {
@@ -391,12 +393,11 @@ def supports_policy(path, seen, missing=None):
         return False
 
 
-def core_images(family=None):
+def running_core_paths(family):
     names = MI_NAMES if family else (b'sing-box\n', b'singbox\n')
     if family == 'xray':
         names = (b'xray\n', b'Xray\n')
-    # Prefer the binaries in memory over an on-disk upgrade. Never accept a
-    # caller-selected path or expose paths, command lines or process IDs.
+    # Never accept a caller-selected path or expose paths, command lines or process IDs.
     paths = []
     with os.scandir('/proc') as entries:
         count = 0
@@ -411,16 +412,26 @@ def core_images(family=None):
                 paths.append(ent.path + '/exe')
             elif not name and os.path.exists(ent.path):
                 raise OSError
-    source = 'running' if paths else 'installed'
-    if family:
-        # Include an updated on-disk core even when the old binary is live.
-        paths.extend(p for p in (XR_FILES if family == 'xray' else MI_FILES) if os.path.exists(p))
-    elif not paths:
-        paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
+    return paths
+
+
+def core_images(family=None):
+    # During an upgrade /proc/PID/exe can still point to the old inode.
+    # Check both generations, but read symlinks to the same image only once.
+    files = XR_FILES if family == 'xray' else MI_FILES if family else SB_FILES
     images = {}
-    for path in paths:
+    for path in running_core_paths(family):
         images.setdefault(core_identity(os.stat(path)), path)
-    return source, images
+    live = set(images)
+    installed = set()
+    for path in files:
+        try:
+            identity = core_identity(os.stat(path))
+        except FileNotFoundError:
+            continue
+        installed.add(identity)
+        images.setdefault(identity, path)
+    return (live, installed), images
 
 
 def check_core(family=None):
@@ -430,7 +441,7 @@ def check_core(family=None):
         with open(__file__, 'rb') as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             deadline = time.monotonic() + 2
-            source, images = core_images(family) if family else core_images()
+            before, images = core_images(family)
             if not images:
                 return dict(ok=False, error='absent')
             if len(images) > 4 or sum(k[2] for k in images) > CORE_LIMIT:
@@ -457,14 +468,18 @@ def check_core(family=None):
                             hits['tcp_duplex'] += tx_ok and marker not in absent
                         else:
                             hits[key] += marker not in absent
-            current, after = core_images(family) if family else core_images()
-            if source != current or images.keys() != after.keys():
+            after, _ = core_images(family)
+            if before != after:
                 return dict(ok=False, error='changed')
             if time.monotonic() >= deadline:
                 raise TimeoutError
+            live, installed = before
+            result = dict(ok=True, source='running' if live else 'installed', total=len(images))
+            if live and installed and live != installed:
+                result['mixed'] = True
             if family:
-                return dict(ok=True, source=source, total=len(images), matched=vision_hits)
-            return dict(ok=True, source=source, total=len(images), hits=hits, vision=vision_hits)
+                return dict(result, matched=vision_hits)
+            return dict(result, hits=hits, vision=vision_hits)
     except BlockingIOError:
         return dict(ok=False, error='busy')
     except TimeoutError:
@@ -476,14 +491,15 @@ def check_core(family=None):
 
 
 def compatible_core(missing=None):
-    # Only on policy changes, never on a poll. A newly installed binary
-    # cannot vouch for an older process still serving connections.
-    paths = [name[:-4] + 'exe' for name in glob.glob('/proc/[0-9]*/comm')
-             if read(name, 32).strip() in (b'sing-box', b'singbox')]
-    if not paths:
-        paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
-    seen = set()
-    return bool(paths) and all(supports_policy(path, seen, missing) for path in paths)
+    # Apply the same bounded, race-checked decision as the manual inspection.
+    core = check_core()
+    if not core.get('ok') or core['hits']['tcp'] != core['total']:
+        return False
+    if missing is not None:
+        for key in CORE_RX.values():
+            if core['hits']['tcp_duplex' if key == 'tcp' else key] != core['total']:
+                missing.add(key)
+    return True
 
 
 def tx(mode, boot=False, missing=None):
