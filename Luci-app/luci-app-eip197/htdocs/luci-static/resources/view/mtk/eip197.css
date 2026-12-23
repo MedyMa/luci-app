@@ -87,7 +87,8 @@
 .ei-page .ei-tip[hidden]{display:none!important}
 .ei-page .ei-tip:popover-open{position:fixed;inset:auto;overflow:auto;max-height:calc(100dvh - 16px)}
 .ei-page .ei-details{grid-column:1/-1;padding:0}
-.ei-page .ei-details>summary{display:flex;align-items:center;gap:10px;padding:13px 20px;font-weight:650;list-style:none}
+.ei-page .ei-details>summary{display:flex;align-items:center;gap:10px;padding:10px 20px;font-weight:650;list-style:none}
+.ei-page .ei-details>summary .ei-tip:not([popover]){top:auto;bottom:calc(100% + 6px)}
 .ei-page .ei-details>summary::-webkit-details-marker{display:none}
 .ei-page .ei-details>summary:after{content:'›';margin-left:auto;color:var(--muted);font-size:20px;line-height:1;transform:rotate(90deg)}
 .ei-page .ei-details[open]>summary:after{transform:rotate(-90deg)}

@@ -219,12 +219,16 @@ return view.extend({
 		]);
 		labels.sessions='系统 kTLS 会话累计 · TX / RX';
 		const sessions=div('ei-row ei-sessions',[E('span',{},labels.sessions),field('sessions')]);
-		const diagnosticNote=E('p');
+		const diagnosticNote=E('p',{role:'status'});
+		const diagnosticFoot=div('ei-diagnostic-foot',[sessions,diagnosticNote]);
+		const xfrmNote=E('span',{},'IPsec 为当前 SA 的主机计数，重建后重计。');
 		function showDiagnostics(reason,hasSessions=false) {
 			diagnostics.hidden=!!reason;
 			sessions.hidden=!!reason || !hasSessions;
-			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。kTLS 可由软件处理。各组计数不可相加，— 表示缺测。'+
-				(xfrm.hidden?'':'IPsec 为当前 SA 的主机计数，重建后重计。');
+			diagnosticNote.textContent=reason || '';
+			diagnosticNote.hidden=!reason;
+			diagnosticFoot.hidden=!reason && !hasSessions;
+			xfrmNote.hidden=!!reason || xfrm.hidden;
 		}
 		let txSelected=false, visionSelected=false;
 		const visionMode=E('select',{'aria-label':'PassWall · Vision 外层 TLS'},Object.entries(visionLabels).map(([value,name])=>E('option',{value},name)));
@@ -308,6 +312,11 @@ return view.extend({
 			closeTips.push(close);
 			return wrap;
 		};
+		const diagnosticHelp=info('ei-diagnostic-info','关于诊断详情',[
+			'增量取相邻两次采样之差。kTLS 可由软件处理。各组计数不可相加，— 表示缺测。',xfrmNote
+		]);
+		// A tap on the help button must not toggle the enclosing disclosure.
+		diagnosticHelp.addEventListener('click',e=>e.preventDefault());
 		const inspect = E('button',{type:'button','class':'ei-inspect','aria-label':'检查 sing-box 核心'},'检查核心');
 		const inspected = E('p',{role:'status'});
 		const support=(n,total)=>n===total?'支持':n===0?'未检出':('部分支持 '+n+'/'+total);
@@ -509,7 +518,7 @@ return view.extend({
 		});
 		openclash.hidden=true;
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r35'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r36'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('updated','small'),field('actual','span'),info('ei-about','关于 EIP-197','就绪表示自检通过。速率需两次采样，不含 IPsec。')])
@@ -537,8 +546,11 @@ return view.extend({
 				...panels
 			]),
 			E('details',{'class':'ei-card ei-details'},[
-				E('summary',{},[E('span',{},'诊断详情'),E('small',{},'全机统计')]),
-				diagnostics,div('ei-diagnostic-foot',[sessions,diagnosticNote])
+				E('summary',{},[
+					E('span',{'class':'ei-title'},[E('span',{},'诊断详情'),diagnosticHelp]),
+					E('small',{},'全机统计')
+				]),
+				diagnostics,diagnosticFoot
 			])
 		]);
 		function clearRates(reason) {
