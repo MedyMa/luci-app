@@ -56,7 +56,7 @@ print('PASS missing or changed driver epoch: per-driver totals withheld; global 
 
 # Boot and policy checks must keep the r13 read set, including a single epoch read.
 def control_read(name, limit=512):
-    assert not name.endswith(('tls_rx_stats', 'gcm_queue_stats'))
+    assert not name.endswith(('tls_rx_stats', 'gcm_queue_stats', 'tls_rx_shared', 'tls_rx_shared_stats'))
     return baseline.get(name, b'')
 
 
@@ -80,6 +80,26 @@ assert st().get('tls_hw') == '18446744073709551615'
 assert st().get('enc') == '18446744073709551615'
 assert st().get('tx') == '18446744073709551615'
 print('PASS u64 diagnostic limits')
+
+# Shared RX is a subset of successful hardware records, never a new total.
+for enabled, raw, epochs, valid in [
+    (b'Y\n', b'5 9007199254740993\n', ('a', 'a'), True),
+    (b'Y\n', b'0 0\n', ('a', 'a'), True),
+    (b'Y\n', b'5 41\n', ('a', 'b'), False),
+    (b'N\n', b'5 41\n', ('a', 'a'), False),
+    (b'', b'5 41\n', ('a', 'a'), False),
+    (b'Y\n', b'1 -1\n', ('a', 'a'), False),
+    (b'Y\n', b'1 18446744073709551616\n', ('a', 'a'), False),
+    (b'Y\n', b'5 41', ('a', 'a'), False),
+]:
+    snapshot, sample = load(path, iter(epochs))
+    sample[prefix+'tls_rx_shared'] = enabled
+    sample[prefix+'tls_rx_shared_stats'] = raw
+    result = snapshot()
+    assert ('shared_rx_records' in result) == ('shared_rx_bytes' in result) == valid
+    if valid:
+        assert [result['shared_rx_records'], result['shared_rx_bytes']] == raw.decode().split()
+print('PASS shared RX capability, lifetime and unsigned counters')
 # Range violations never become zero or a valid diagnostic snapshot.
 for bad in (b'18446744073709551616', b'99999999999999999999', b'1e19', b'-1'):
     vals[prefix+'tls_tx_stats'] = b'1 ' + bad + b' 0 0 0\n'

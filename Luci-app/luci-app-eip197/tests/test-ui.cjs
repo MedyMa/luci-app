@@ -19,7 +19,7 @@ function flatten(n){if(!n)return [];if(Array.isArray(n))return n.flatMap(flatten
 const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.children)&&n.children[0]?.textContent===label);assert.equal(rows.length,1,label);return rows[0].children[1]};
 (async()=>{
  const ipsec={tx:{sa:1,stale:1,packets:'9',bytes:'72'},rx:{sa:2,stale:0,packets:'3',bytes:'36893488147419103230'}};
- const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42',sa_valid:true,sa:3,stale:1,ipsec});
+ const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',shared_rx_records:'5',shared_rx_bytes:'9007199254740993',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42',sa_valid:true,sa:3,stale:1,ipsec});
  const root=await p;
  const submitted=field(root,'TX 提交 · 包 / 字节'),delivered=field(root,'RX 交付 · 包 / 字节');
  assert.equal(submitted.textContent,'9 / 72');
@@ -27,6 +27,10 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  assert.equal(field(root,'待更新 SA · TX / RX').textContent,'1 / 0');
  assert.equal(field(root,'已配置 SA · TX / RX').textContent,'1 / 2');
  const rx=field(root,'硬件解密字节');assert.equal(rx.textContent,BigInt('9007199254740993').toLocaleString());
+ const shared=field(root,'其中共享 DMA · 记录 / 字节');
+ const sharedRow=flatten(root).find(el=>el.children?.[1]===shared);
+ assert.equal(sharedRow.hidden,false);
+ assert.equal(shared.textContent,'5 / '+BigInt('9007199254740993').toLocaleString());
  const dma=field(root,'DMA 超时'), full=field(root,'RX 队列满'), total=field(root,'加密成功');
  assert.equal(dma.textContent,'1');assert.equal(full.textContent,'2');assert.equal(total.textContent,'42');
  const receive=callbacks[1]();
@@ -40,6 +44,7 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  await late;
  for(const n of [rx,dma,full,total,peak,submitted,delivered])assert.equal(n.textContent,'—');
  p2=callbacks[3]();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:4000,tx:'0',rx:'0',pending:'0',tls_rx_registered:'0',tls_rx_hw:'0',tls_rx_bytes:'0',dma_timeouts:'0',rx_queue_full:'0',enc:'0'});await p2;
+ assert.equal(sharedRow.hidden,true); assert.equal(shared.textContent,'—');
  for(const n of [rx,dma,full,total])assert.equal(n.textContent,'0');
  assert.equal(peak.textContent,'—');
  p2=callbacks[3]();

@@ -201,9 +201,15 @@ return view.extend({
 			xfrm.hidden=!ok;
 			return ok;
 		}
+		const sharedLabel='其中共享 DMA · 记录 / 字节';
+		const sharedRow=div('ei-row',[E('span',{},sharedLabel),field('sharedRx')]);
+		sharedRow.hidden=true;
+		labels.sharedRx='TLS 1.3 · 下载 · '+sharedLabel;
+		const download=tlsMetrics('TLS 1.3 · 下载','tls_rx_','tlsRxDelta','硬件解密字节');
+		download.append(sharedRow);
 		const diagnostics=div('ei-diagnostics',[
 			tlsMetrics('TLS 1.3 · 上传','tls_','tlsDelta','硬件加密字节'),
-			tlsMetrics('TLS 1.3 · 下载','tls_rx_','tlsRxDelta','硬件解密字节'),
+			download,
 			metrics('硬件与回退',[
 				['加密成功','enc'],['解密成功','dec'],['自动回退','fallback'],
 				['DMA 超时','dma_timeouts'],['RX 队列满','rx_queue_full']
@@ -727,6 +733,8 @@ return view.extend({
 				cells[key].textContent=!driver?'—':s[key]==='1'?'已注册':s[key]==='0'?'未注册':'—';
 			for (const key of diagnosticCounts)
 				cells[key].textContent=driver?count(s[key]):'—';
+			sharedRow.hidden=!(driver && isCounter(s.shared_rx_records) && isCounter(s.shared_rx_bytes));
+			cells.sharedRx.textContent=sharedRow.hidden?'—':count(s.shared_rx_records)+' / '+count(s.shared_rx_bytes);
 			const hasXfrm=renderXfrm(driver?s:null);
 			showDiagnostics(!s.loaded?'驱动未加载，暂无硬件诊断数据。':
 				!driver?'无法确认驱动代次，等待重新采样。':

@@ -199,6 +199,11 @@ def status(*, diagnostics=True):
                     'tls_rx_busy', 'tls_rx_inline', 'tls_rx_bad'), flag=True))
     out.update(optional_counters(read(PARAM + 'gcm_queue_stats'),
                    ('dma_timeouts', 'quarantines', 'rx_queue_full')))
+    # This is a subset of TLS RX. Suppress it on old drivers and when
+    # the optional packet-buffer path was not selected at module load.
+    if read(PARAM + 'tls_rx_shared', 8) == b'Y\n':
+        out.update(optional_counters(read(PARAM + 'tls_rx_shared_stats'),
+                       ('shared_rx_records', 'shared_rx_bytes')))
     # Never publish a mixture from two driver lifetimes. Leave global
     # system TLS session counters alone; they are not per-driver data.
     if out['epoch'] is None or sampler_epoch() != out['epoch']:
@@ -208,7 +213,7 @@ def status(*, diagnostics=True):
                       'tls_rx_bad', 'dma_timeouts', 'quarantines', 'rx_queue_full',
                       'enc', 'dec', 'bytes', 'bad', 'faults', 'rejected', 'pending',
                       'tx', 'rx', 'software', 'fallback', 'cpu_bad', 'cpu_errors',
-                      'sa', 'stale', 'ipsec'):
+                      'shared_rx_records', 'shared_rx_bytes', 'sa', 'stale', 'ipsec'):
             out.pop(field, None)
         out.update(state='unknown', sa_valid=False)
     return out
