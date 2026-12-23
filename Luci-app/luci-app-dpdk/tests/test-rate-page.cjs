@@ -82,6 +82,8 @@ async function run(browser,width) {
  });
  const cells=()=>page.evaluate(()=>Array.from(document.querySelectorAll('.dp-sample-item'),e=>e.lastElementChild.textContent));
  assert.equal((await cells())[0],'0');
+ await page.evaluate(async()=>{reply.status=null;await fn[5]();});
+ assert.equal((await cells())[0],'0','a lost RPC must not blank a valid sample');
  await page.clock.runFor(500);
  assert.equal((await cells())[0],'—');
  await page.evaluate(async()=>{reply.status=statusData(53000);await fn[5]();});

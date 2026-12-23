@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as work:
     script('date','echo "$WALL"')
     script('status',"""echo '{"schema":3,"npu":{},"tunnels":{},"accounting":{}}'""")
     script('rpc',(root/'libexec/rpcd/luci.traffic').read_text().replace(
-        '/usr/share/libubox/jshn.sh',env['JSHN_SH']))
+        '/usr/share/libubox/jshn.sh',env['JSHN_SH']).replace('/usr/bin/mtk-tops-status',str(d/'status')))
     script('live',(src/'live.sh').read_text())
     script('rt','sleep() { echo "$1"; exit 0; }\n'+(src/'realtime.sh').read_text())
     c=(src/'collector.sh').read_text()
@@ -72,6 +72,27 @@ with tempfile.TemporaryDirectory() as work:
     assert slow['age_ms']==12000,slow
     print('PASS provider duration included',slow['age_ms'])
     (d/'status').write_text(original)
+    # Reopen after inactivity without starting a background watch.
+    from concurrent.futures import ThreadPoolExecutor
+    watch.unlink()
+    clock('4500100.00')
+    script('status', 'echo read >> "$STATE_DIR/reads"\nsleep .1\n'+original)
+    def reopen(_):
+        return json.loads(call('rpc','call','getNpuStatus'))
+    with ThreadPoolExecutor(4) as pool:
+        results=list(pool.map(reopen,range(4)))
+    assert all(r['age_ms']==0 for r in results),results
+    assert (d/'reads').read_text()=='read\n' and not watch.exists()
+    clock('4500150.00')
+    script('status', 'echo "{}"')
+    assert reopen(0)['age_ms']==50000
+    (d/'status').write_text(original)
+    clock('4500151.00')
+    assert reopen(0)['age_ms']==0
+    (d/'npu.json').unlink()
+    assert reopen(0)['age_ms']==0
+    print('PASS cold, stale, concurrent, malformed and recovered reads')
+    watch.write_text(f'v2 {boot} 4500001250\n')
     clock('4500061.25')
     verify(True,'wall forward exactly 60s')
     clock('4500061.26')

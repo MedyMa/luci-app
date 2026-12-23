@@ -9,12 +9,45 @@ import runpy
 import struct
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'tools/s07'))
 import sequence as seq
 import multicast as asm
 
+def check_group_learning():
+    idle = dict(backend=1, armed=0, split=0, restore=0, owned=0, fault=0, bound=0, error=0, epoch=3)
+    rpc = dict(service=lambda: ('monitor', 42), current_sample=lambda pid: {},
+               probe_gate=lambda r, p: 'ready', ppe_snapshot=lambda: {}, probe_read=lambda s: None)
+    src = '192.0.2.1'
+    def arm():
+        asm.arm_group(rpc, 5, idle, src)
+    with patch.object(asm.time, 'sleep'), patch.object(asm, 'healthy') as healthy, \
+            patch.object(asm, 'get_state', return_value=idle) as read, patch.object(asm, 'set_state') as write:
+        write.side_effect = [OSError(errno.ENOENT, ''), OSError(errno.EBUSY, ''), None]
+        arm()
+        assert write.call_count == 3 and healthy.call_count == 2
+        for changes in (dict(armed=1), dict(epoch=4), dict(fault=1), {}):
+            read.return_value = dict(idle, **changes)
+            write.reset_mock()
+            write.side_effect = OSError(errno.EBUSY, '')
+            try:
+                arm()
+                raise AssertionError('unsafe retry')
+            except ValueError:
+                assert write.call_count == (1 if changes else 8)
+                assert all(c.args == (src,) for c in write.call_args_list)
+        write.reset_mock()
+        write.side_effect = OSError(errno.EIO, '')
+        try:
+            arm()
+            raise AssertionError('hardware error ignored')
+        except OSError as exc:
+            assert exc.errno == errno.EIO and write.call_count == 1
+
+
+check_group_learning()
 token = 0x12345678
 ack = dict(state='armed', token=token, request_id='1'*32, arm_id='2'*32)
 progress = dict(ack, state='rx-progress', generation=7)

@@ -50,7 +50,7 @@ async function readStatus(withHistory=false) {
 }
 for (const method of ['status','monitor','start','stop','lookup','add','del'])
 	api[method] = rpc.declare({
-		object: 'luci.dpdk', method, reject: true, nobatch: method !== 'status',
+		object: 'luci.dpdk', method, reject: true, nobatch: true,
 		params: method === 'status' ? ['history'] : method === 'monitor' ? ['source'] : method === 'lookup' ? ['mac'] : ['add','del'].includes(method) ? ['mac','port'] : []
 	});
 
@@ -823,6 +823,10 @@ return view.extend({
 			showRates();
 		}
 		async function live() {
+			// Monitor samples expire after 8 s and may already be several seconds
+			// old on arrival. Fetch the next window before the five-second poll.
+			if (state.mode==='monitor' && !pending && !busy && performance.now()-lastReply>=1800 &&
+			    (!state.monitor || monitorRemaining(state)<=3500)) refresh();
 			const key=source.value, port=state.ports?.[key];
 			if (busy || document.hidden || !page.isConnected || !state.ok || !port?.up) return;
 			// Only the existing backend can read dpdklab in its own namespace.
@@ -857,6 +861,11 @@ return view.extend({
 				.finally(()=>{ pending--; });
 			if (serial!==id || !page.isConnected) return;
 			if (next?.ok) lastReply=performance.now();
+			else if (!next && !force && !busy && state.mode==='monitor' && state.monitor && monitorRemaining(state)>0) {
+				// Keep the original expiry timer. Never infer a new sample or zero.
+				updated.textContent='刷新延迟 · 正在重试';
+				return;
+			}
 			// Read the position after the async request so scrolling during it wins.
 			const pane=scrollContainer(page), top=pane.scrollTop;
 			// A missing sample or a shorter set of counters must not collapse
@@ -902,7 +911,7 @@ return view.extend({
 				} catch(e) {
 					target.textContent=e.message==='busy'?'已有操作正在执行，请稍后再试。':e.message==='timeout'?'请求超时，请刷新核对状态。':
 						key==='lookup'?'未找到条目或查询失败。':'操作失败，请检查接口、权限和系统日志。';
-				} finally {busy=false;await refresh();}
+				} finally {busy=false;await refresh(true);}
 			};
 			if (!title) { commands[key]=perform;return; }
 			return buttons[key]=E('button',{type:'button',class:cls,click:perform},glyph?[icon(glyph),text(title)]:[text(title)]);

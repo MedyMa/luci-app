@@ -793,22 +793,11 @@ poll_alerts() {
 }
 
 collect_npu() {
-    local now payload rc started
     [ -r "$SELF_DIR/live-watch.sh" ] || return 0
     . "$SELF_DIR/live-watch.sh"
     live_watched || return 0
-    [ -x /usr/bin/mtk-tops-status ] && command -v timeout >/dev/null 2>&1 || return 0
-    # Include provider latency in the published sample age.
-    started=$live_ms
-    now=$(date +%s) || return 0
-    payload=$(timeout 12 /usr/bin/mtk-tops-status 9>&- 2>/dev/null)
-    rc=$?
-    if [ "$rc" -eq 0 ] && [ "${#payload}" -le 131072 ] && live_clock && [ "$live_ms" -ge "$started" ]; then
-        case "$payload" in
-            \{*) printf '{"sampled_at":%s,"sample_mono_ms":%s,%s\n' "$now" "$started" "${payload#\{}" > "$STATE_DIR/npu.json.new" &&
-                mv -f "$STATE_DIR/npu.json.new" "$STATE_DIR/npu.json" ;;
-        esac
-    fi
+    [ -x /usr/bin/mtk-tops-status ] || return 0
+    python3 -BS "$SELF_DIR/npu-cache.py" "$STATE_DIR" /usr/bin/mtk-tops-status collect 9>&- 2>/dev/null || :
 }
 
 # ---------------------------------------------------------------- per-host accounting

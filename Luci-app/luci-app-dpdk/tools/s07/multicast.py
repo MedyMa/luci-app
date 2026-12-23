@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Standard BPI-R4 only. Run only on an isolated test bridge. No flash or service change."""
 import argparse
+import errno
 import fcntl
 import hashlib
 import stat
@@ -129,6 +130,36 @@ def request_for(src, passive, listeners, salt):
     return nonce(hashlib.sha256(key.encode('ascii')).hexdigest()[:32])
 
 
+def arm_group(rpc, session, old, src):
+    """MDB notifications and NPU group programming can lag both listener joins."""
+    ordinary(old)
+    epoch = old['epoch']
+    deadline = time.monotonic() + 3
+    for attempt in range(8):
+        if attempt:
+            time.sleep(.15)
+            healthy(rpc, session)
+            check(rpc['probe_gate'](rpc['current_sample'](rpc['service']()[1]),
+                                    rpc['ppe_snapshot']()) == 'ready', 'PPE no longer ready')
+            job = rpc['probe_read'](session)
+            check(not job or job['state'] not in ('running', 'queued'), 'diagnostic busy')
+            current = get_state()
+            ordinary(current)
+            check(current['epoch'] == epoch, 'split changed while waiting for listeners')
+            check(time.monotonic() < deadline, 'multicast learning timeout')
+        try:
+            set_state(src)
+            return
+        except OSError as exc:
+            # Only these two pre-arm errors leave the kernel serial untouched.
+            # Never cancel a session unless our own write succeeded.
+            if exc.errno not in (errno.ENOENT, errno.EBUSY):
+                raise
+            if attempt == 7 or time.monotonic() >= deadline:
+                raise ValueError('multicast group not ready: check snooping and two independent '
+                                 'wired listeners joined to ' + GROUP) from exc
+
+
 def router(src, passive, listeners, *, on_seal=None):
     check(os.geteuid()==0, 'root required')
     rpc=runpy.run_path(RPC)['train_request'].__globals__
@@ -173,7 +204,7 @@ def router(src, passive, listeners, *, on_seal=None):
             check(before==end,'stock binding changed during measurement')
             emit(dict(result,mode='stock',before=before,after=end,listener_salt=salt))
             return
-        set_state(src)
+        arm_group(rpc, session, old, src)
         try:
             until=time.monotonic()+6
             while True:

@@ -425,9 +425,13 @@ get_live() {
 	printf '{"ready":0,"bps_down":0,"bps_up":0,"source":""}\n'
 }
 
-# The collector owns NPU mailbox reads. Every browser reads the same cache.
+# Refresh a cold cache once, even before the next watched collector cycle.
 get_npu_status() {
     local status schema npu_type tunnels_type accounting_type tick kind helper
+    helper="${SELF_DIR:-/usr/share/traffic}/npu-cache.py"
+    if [ -x /usr/bin/mtk-tops-status ] && [ -r "$helper" ] && [ -d "$STATE_DIR" ]; then
+        python3 -BS "$helper" "$STATE_DIR" /usr/bin/mtk-tops-status read 2>/dev/null || :
+    fi
     if [ ! -r "$STATE_DIR/npu.json" ]; then
         printf '{"available":false,"coverage":"collector_pending"}\n'
         return

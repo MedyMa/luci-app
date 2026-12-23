@@ -27,10 +27,13 @@ VISION_FIELDS = 'go_rx go_tx kernel_rx kernel_tx direct_rx direct_tx fail_rx fai
 VISION_MARKER = b'MTK-Vision/1'
 MI_POLICY = '/var/run/mtk-mihomo-mode'
 MI_STATS = '/var/run/mtk-mihomo-stats'
-MI_MODES = tuple(t + ' ' + v for t in VISION_MODES for v in VISION_MODES)
+PAIR_MODES = tuple(t + ' ' + v for t in VISION_MODES for v in VISION_MODES)
 MI_NAMES = (b'clash\n', b'clash_meta\n', b'mihomo\n')
 MI_FILES = ('/etc/openclash/core/clash_meta', '/tmp/etc/openclash/core/clash_meta')
-METHODS = {'mihomo': {'mode': ''}, 'mihomo_core': {}, 'vision': {'mode': ''}, 'core': {}, 'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
+XR_POLICY = '/var/run/mtk-xray-mode'
+XR_STATS = '/var/run/mtk-xray-stats'
+XR_FILES = ('/usr/bin/xray', '/tmp/etc/passwall/bin/xray', '/tmp/etc/passwall2/bin/xray')
+METHODS = {'xray': {'mode': ''}, 'xray_core': {}, 'mihomo': {'mode': ''}, 'mihomo_core': {}, 'vision': {'mode': ''}, 'core': {}, 'tx': {'mode': ''}, 'status': {'history': False}, 'apply': {'mode': '', 'load': False}}
 FIRMWARE = {
     'firmware_eip207_ifpp.bin': 'b7eb80a457997fb0a99772a97515f2d79e41898deaed1a2467544ec620794fa0',
     'firmware_eip207_ipue.bin': '4ee08782f2f5c92eb40ed5d4b7ad3f2a5bae8b1ee913de52d12e9d1465d66e52',
@@ -259,7 +262,7 @@ def save(key, value):
     # Never commit unrelated pending edits from a concurrent UCI session.
     if uci('changes', 'eip197'):
         raise BlockingIOError
-    previous = vision_preference(key=key) if key in ('vision', 'mihomo') else uci('get', 'eip197.main.' + key)
+    previous = vision_preference(key=key) if key in ('vision', 'mihomo', 'xray') else uci('get', 'eip197.main.' + key)
     if previous != value:
         uci('set', 'eip197.main.' + key + '=' + value)
         try:
@@ -388,8 +391,10 @@ def supports_policy(path, seen, missing=None):
         return False
 
 
-def core_images(mihomo=False):
-    names = MI_NAMES if mihomo else (b'sing-box\n', b'singbox\n')
+def core_images(family=None):
+    names = MI_NAMES if family else (b'sing-box\n', b'singbox\n')
+    if family == 'xray':
+        names = (b'xray\n', b'Xray\n')
     # Prefer the binaries in memory over an on-disk upgrade. Never accept a
     # caller-selected path or expose paths, command lines or process IDs.
     paths = []
@@ -407,9 +412,9 @@ def core_images(mihomo=False):
             elif not name and os.path.exists(ent.path):
                 raise OSError
     source = 'running' if paths else 'installed'
-    if mihomo:
+    if family:
         # Include an updated on-disk core even when the old binary is live.
-        paths.extend(p for p in MI_FILES if os.path.exists(p))
+        paths.extend(p for p in (XR_FILES if family == 'xray' else MI_FILES) if os.path.exists(p))
     elif not paths:
         paths = [p for p in ('/usr/bin/sing-box', '/usr/bin/singbox') if os.path.exists(p)]
     images = {}
@@ -418,14 +423,14 @@ def core_images(mihomo=False):
     return source, images
 
 
-def check_core(mihomo=False):
+def check_core(family=None):
     # Explicit read only. Bound total work and keep this lock independent
     # of the driver's policy lock. Do not retain scan results on the router.
     try:
         with open(__file__, 'rb') as guard:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             deadline = time.monotonic() + 2
-            source, images = core_images(True) if mihomo else core_images()
+            source, images = core_images(family) if family else core_images()
             if not images:
                 return dict(ok=False, error='absent')
             if len(images) > 4 or sum(k[2] for k in images) > CORE_LIMIT:
@@ -438,8 +443,9 @@ def check_core(mihomo=False):
                 with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
                     if core_identity(os.fstat(f.fileno())) != identity:
                         return dict(ok=False, error='changed')
-                    if mihomo:
-                        markers = (MI_POLICY.encode(), MI_STATS.encode())
+                    if family:
+                        paths = (XR_POLICY, XR_STATS) if family == 'xray' else (MI_POLICY, MI_STATS)
+                        markers = tuple(p.encode() for p in paths)
                         vision_hits += not missing_markers(f, identity[2], markers, deadline, base=())
                         continue
                     absent = missing_markers(f, identity[2], (*CORE_RX, VISION_MARKER), deadline)
@@ -451,12 +457,12 @@ def check_core(mihomo=False):
                             hits['tcp_duplex'] += tx_ok and marker not in absent
                         else:
                             hits[key] += marker not in absent
-            current, after = core_images(True) if mihomo else core_images()
+            current, after = core_images(family) if family else core_images()
             if source != current or images.keys() != after.keys():
                 return dict(ok=False, error='changed')
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            if mihomo:
+            if family:
                 return dict(ok=True, source=source, total=len(images), matched=vision_hits)
             return dict(ok=True, source=source, total=len(images), hits=hits, vision=vision_hits)
     except BlockingIOError:
@@ -511,9 +517,9 @@ def vision_preference(committed=False, key="vision"):
                                             timeout=.5).decode().strip()
         else:
             value = uci('get', 'eip197.main.' + key)
-        return value if value in (MI_MODES if key == 'mihomo' else VISION_MODES) else None
+        return value if value in (PAIR_MODES if key in ('mihomo', 'xray') else VISION_MODES) else None
     except subprocess.CalledProcessError:
-        return 'off off' if key == 'mihomo' else 'off'  # Older configs omit optional policies.
+        return 'off off' if key in ('mihomo', 'xray') else 'off'  # Older configs omit optional policies.
 
 
 def vision_mode():
@@ -528,13 +534,13 @@ def vision_stats():
     return {key: str(int.from_bytes(raw[i*8:i*8+8], 'little')) for i, key in enumerate(VISION_FIELDS)}
 
 
-def mihomo_mode():
-    data = read(MI_POLICY, 16)
-    return next((m for m in MI_MODES if data == (m + '\n').encode()), 'off off')
+def pair_mode(key='mihomo'):
+    data = read(XR_POLICY if key == 'xray' else MI_POLICY, 16)
+    return next((m for m in PAIR_MODES if data == (m + '\n').encode()), 'off off')
 
 
-def mihomo_stats():
-    data = read(MI_STATS, 256)
+def pair_stats(key='mihomo'):
+    data = read(XR_STATS if key == 'xray' else MI_STATS, 256)
     if len(data) != 256:
         return {}
     return {kind: {key: str(int.from_bytes(data[i:i+8], 'little'))
@@ -542,24 +548,25 @@ def mihomo_stats():
             for kind, base in zip(('tcp', 'ws', 'grpc', 'vision'), range(0, 256, 64))}
 
 
-def mihomo(mode, boot=False):
-    if mode not in MI_MODES:
+def set_pair(mode, boot=False, key='mihomo'):
+    path = XR_POLICY if key == 'xray' else MI_POLICY
+    if mode not in PAIR_MODES:
         return 'invalid'
     if mode != 'off off':
         state = status()
         if state.get('mode') != 'auto' or state.get('state') != 'ready' or not state.get('epoch') or (
                 state.get('tls_rx_registered') != '1' or ('both' in mode and state.get('tls_registered') != '1')):
             return 'health'
-        core = check_core(True)
+        core = check_core(key)
         if not core.get('ok') or core['matched'] != core['total']:
-            return 'mihomo_core'
-    previous = mihomo_mode()
-    publish(mode, MI_POLICY)
+            return key + '_core'
+    previous = pair_mode(key)
+    publish(mode, path)
     if not boot:
         try:
-            save('mihomo', mode)
+            save(key, mode)
         except Exception:
-            publish(previous, MI_POLICY)
+            publish(previous, path)
             raise
     return ''
 
@@ -614,12 +621,14 @@ def restore():
         selected = vision_preference()
         if selected != 'off':
             vision_error = vision(selected, boot=True)
-    mi_error = ''
+    core_error = ''
     if not error and mode == 'auto':
-        selected = vision_preference(key='mihomo')
-        if selected != 'off off':
-            mi_error = mihomo(selected, boot=True)
-    return error or tx_error or vision_error or mi_error
+        for key in ('mihomo', 'xray'):
+            selected = vision_preference(key=key)
+            if selected != 'off off':
+                result = set_pair(selected, boot=True, key=key)
+                core_error = core_error or result
+    return error or tx_error or vision_error or core_error
 
 
 def run_locked(action, data, missing=None):
@@ -627,8 +636,8 @@ def run_locked(action, data, missing=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == 'restore':
             return restore()
-        if action == 'mihomo':
-            return mihomo(data['mode']) if set(data) == {'mode'} else 'invalid'
+        if action in ('mihomo', 'xray'):
+            return set_pair(data['mode'], key=action) if set(data) == {'mode'} else 'invalid'
         if action == 'vision':
             return vision(data['mode']) if set(data) == {'mode'} else 'invalid'
         if action == 'tx':
@@ -645,7 +654,8 @@ def run_locked(action, data, missing=None):
         try:
             if data['mode'] == 'cpu':
                 for path, current, off in ((VISION_POLICY, vision_mode(), 'off'),
-                                           (MI_POLICY, mihomo_mode(), 'off off')):
+                                           (MI_POLICY, pair_mode(), 'off off'),
+                                           (XR_POLICY, pair_mode('xray'), 'off off')):
                     if current != off:
                         publish(off, path)
                         rollback.append((path, current))
@@ -724,12 +734,13 @@ def diagnostic_status(include_history):
         result['vision_saved'] = vision_preference(committed=True)
     except (OSError, ValueError, subprocess.SubprocessError):
         result['vision_saved'] = None
-    result['mihomo_mode'] = mihomo_mode()
-    result['mihomo_stats'] = mihomo_stats()
-    try:
-        result['mihomo_saved'] = vision_preference(committed=True, key='mihomo')
-    except (OSError, ValueError, subprocess.SubprocessError):
-        result['mihomo_saved'] = None
+    for key in ('mihomo', 'xray'):
+        result[key + '_mode'] = pair_mode(key)
+        result[key + '_stats'] = pair_stats(key)
+        try:
+            result[key + '_saved'] = vision_preference(committed=True, key=key)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            result[key + '_saved'] = None
     result['saved'] = saved
     result['core_present'] = present
     result['sample_age_ms'] = time.monotonic_ns() // 1000000 - result['sampled']
@@ -739,8 +750,10 @@ def diagnostic_status(include_history):
 def main():
     if sys.argv[1:] == ['list']:
         return METHODS
+    if sys.argv[1:] == ['call', 'xray_core']:
+        return check_core('xray')
     if sys.argv[1:] == ['call', 'mihomo_core']:
-        return check_core(True)
+        return check_core('mihomo')
     if sys.argv[1:] == ['call', 'core']:
         return check_core()
     if sys.argv[1:] == ['call', 'status']:
@@ -750,7 +763,7 @@ def main():
             args = {}
         return diagnostic_status(isinstance(args, dict) and args.get('history') is True)
     import subprocess
-    if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx'], ['call', 'vision'], ['call', 'mihomo']):
+    if sys.argv[1:] not in (['call', 'apply'], ['call', 'tx'], ['call', 'vision'], ['call', 'mihomo'], ['call', 'xray']):
         return dict(ok=False, error='invalid')
     try:
         data = json.loads(sys.stdin.buffer.readline(1024))
