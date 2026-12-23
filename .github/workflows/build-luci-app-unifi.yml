@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: a6ece42fecb8b5cb9c3bff7af347931d73448912
+            revision: cb7b14a4ae597b5a2858f3495088f19cf309f47f
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: e0c386bab277cd2968ae269b06922af1708c48cd
+            revision: eaf2d6da240a91ab6af8a7843a3b691ffd7555a3
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139
@@ -45,24 +45,38 @@ jobs:
           ref: ${{ matrix.revision }}
           path: vendor
           sparse-checkout: |
+            package/base-files/files/lib
             package/mtk/applications/be14-ucg
+            package/mtk/applications/be14-ucg-gateway
             package/mtk/applications/datconf
             package/mtk/applications/mtwifi-cfg
             package/mtk/applications/mtwifi-dot1x
             package/mtk/drivers/wifi-profile
 
-      - name: Prepare OpenWrt SDK
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get -q update
+          sudo apt-get install -y build-essential file gawk gettext libncurses-dev lua5.1 python3-cryptography python3-pyelftools rsync zstd
+
+      - name: Test the agent, gateway and LuCI integration
+        run: |
+          agent=vendor/package/mtk/applications/be14-ucg
+          ui=Luci-app/luci-app-unifi
+          for suite in client-models restored-aps station-table; do
+            lua5.1 "$agent/tests/$suite.lua" "$agent/files/wireless.lua"
+          done
+          bash "$agent/tests/test-schedule-boot.sh" vendor/package/base-files/files/lib/functions.sh
+          /usr/bin/python3 -B -m unittest discover -s "$agent/tests"
+          sh "$agent-gateway/tests/test_init.sh"
+          /usr/bin/python3 -B -m unittest discover -s "$agent-gateway/tests"
+          PYTHONPATH="$agent/files:$ui/root/usr/lib/be14-ucg" /usr/bin/python3 -B -m unittest discover -s "$ui/tests"
+
+      - name: Download OpenWrt SDK
         env:
           RELEASE: ${{ matrix.release }}
           GCC: ${{ matrix.gcc }}
           SHA256: ${{ matrix.sha256 }}
         run: |
-          sudo apt-get -q update
-          sudo apt-get install -y build-essential file gawk gettext libncurses-dev lua5.1 python3-cryptography python3-pyelftools rsync zstd
-          lua5.1 vendor/package/mtk/applications/be14-ucg/tests/test_client_models.lua
-          lua5.1 vendor/package/mtk/applications/be14-ucg/tests/test_multi_user.lua
-          /usr/bin/python3 -B -m unittest discover -s vendor/package/mtk/applications/be14-ucg/tests
-          PYTHONPATH=vendor/package/mtk/applications/be14-ucg/files /usr/bin/python3 -B Luci-app/luci-app-unifi/tests/test_radio_details.py
           archive="openwrt-sdk-${RELEASE}-mediatek-filogic_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
           curl -fL --retry 4 --output "$RUNNER_TEMP/sdk.tar.zst" \
             "https://downloads.openwrt.org/releases/${RELEASE}/targets/mediatek/filogic/$archive"
@@ -77,27 +91,29 @@ jobs:
           ./scripts/feeds install -a -p packages
           ./scripts/feeds install -a -p luci
           mkdir -p package/local
-          cp -a ../vendor/package/mtk/applications/{be14-ucg,datconf,mtwifi-cfg,mtwifi-dot1x} package/local/
+          cp -a ../vendor/package/mtk/applications/{be14-ucg,be14-ucg-gateway,datconf,mtwifi-cfg,mtwifi-dot1x} package/local/
           cp -a ../vendor/package/mtk/drivers/wifi-profile ../Luci-app/luci-app-unifi package/local/
           cat >> .config <<'CONFIG'
           # CONFIG_ALL is not set
           # CONFIG_ALL_KMODS is not set
           # CONFIG_ALL_NONSHARED is not set
           CONFIG_PACKAGE_be14-ucg=m
+          CONFIG_PACKAGE_be14-ucg-gateway=m
           CONFIG_PACKAGE_luci-app-unifi=m
           CONFIG_LUCI_LANG_zh_Hans=y
           CONFIG_PACKAGE_luci-i18n-unifi-zh-cn=m
           CONFIG
           make defconfig
-          for pkg in be14-ucg luci-app-unifi luci-i18n-unifi-zh-cn; do
+          for pkg in be14-ucg be14-ucg-gateway luci-app-unifi luci-i18n-unifi-zh-cn; do
             grep -Eq "^CONFIG_PACKAGE_${pkg}=[ym]$" .config
           done
 
-      - name: Build the agent, LuCI application and Simplified Chinese translation
+      - name: Build the agent, gateway, LuCI application and Simplified Chinese translation
         working-directory: sdk
         run: |
           make -j2 package/feeds/luci/luci-base/host/compile V=s
           make -C package/local/be14-ucg TOPDIR="$PWD" compile V=s
+          make -C package/local/be14-ucg-gateway TOPDIR="$PWD" compile V=s
           make -C package/local/luci-app-unifi TOPDIR="$PWD" compile V=s
 
       - name: Collect packages
@@ -105,7 +121,7 @@ jobs:
           FORMAT: ${{ matrix.format }}
         run: |
           mkdir artifacts
-          for pkg in be14-ucg luci-app-unifi luci-i18n-unifi-zh-cn; do
+          for pkg in be14-ucg be14-ucg-gateway luci-app-unifi luci-i18n-unifi-zh-cn; do
             mapfile -t files < <(find sdk/bin/packages -type f \( -name "${pkg}_*.$FORMAT" -o -name "${pkg}-[0-9]*.$FORMAT" \))
             test "${#files[@]}" -eq 1
             cp "${files[0]}" artifacts/
