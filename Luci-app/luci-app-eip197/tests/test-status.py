@@ -10,7 +10,7 @@ def load(path, epochs=None):
         return data.get(path,b'')
     env=dict(BASE='/fake',PARAM='/fake/parameters/',POLICY='/fake/policy', TLS_STAT='/fake/tls_stat',
              TX_MODES=('native','batch','ktls','eip'), read=read, re=re, time=time, sampler_epoch=(lambda:next(epochs)) if epochs is not None else (lambda:'epoch'),
-             preflight=lambda:'board',inline_counts=lambda:(0,0), GUARD='/fake/guard',
+             preflight=lambda:'board',inline_counts=lambda:{d:dict(sa=0,stale=0,bytes='0',packets='0') for d in ('tx','rx')}, GUARD='/fake/guard',
              os=SimpleNamespace(path=SimpleNamespace(isdir=lambda _:True,lexists=lambda _:False)))
     exec(compile(module,path,'exec'),env)
     return env["status"],data

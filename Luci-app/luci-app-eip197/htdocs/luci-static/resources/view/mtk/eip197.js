@@ -175,13 +175,39 @@ return view.extend({
 				['接口状态',prefix+'registered'],['增量 · 硬件 / 软件',delta]
 			]);
 		}
+		// Only configured SAs contribute host counters. Never mix these
+		// resettable sums with record completions or the throughput graph.
+		const xfrm=metrics('IPsec · XFRM',[],[
+			['已配置 SA · TX / RX','saActive'],['待更新 SA · TX / RX','saRekey'],
+			['TX 提交 · 包 / 字节','espTx'],['RX 交付 · 包 / 字节','espRx']
+		]);
+		xfrm.classList.add("ei-xfrm");
+		// 64 KiB reader limit, at least 122 bytes per record.
+		function renderXfrm(s) {
+			const {tx,rx}=s?.ipsec || {};
+			const valid=row=>{
+				const sum=v=>typeof v==='string' && /^\d{1,23}$/.test(v) &&
+					BigInt(v)<=BigInt(row.sa)*((1n<<64n)-1n);
+				return row && [row.sa,row.stale].every(v=>Number.isInteger(v) && v>=0 && v<=Math.floor(65536/122)) &&
+					sum(row.packets) && sum(row.bytes);
+			};
+			const ok=s?.sa_valid===true && valid(tx) && valid(rx) &&
+				tx.sa+rx.sa===s.sa && tx.stale+rx.stale===s.stale;
+			const totals=row=>[row.packets,row.bytes].map(v=>BigInt(v).toLocaleString()).join(' / ');
+			cells.saActive.textContent=ok?tx.sa+' / '+rx.sa:'—';
+			cells.saRekey.textContent=ok?tx.stale+' / '+rx.stale:'—';
+			cells.espTx.textContent=ok?totals(tx):'—';
+			cells.espRx.textContent=ok?totals(rx):'—';
+			xfrm.hidden=!ok;
+			return ok;
+		}
 		const diagnostics=div('ei-diagnostics',[
 			tlsMetrics('TLS 1.3 · 上传','tls_','tlsDelta','硬件加密字节'),
 			tlsMetrics('TLS 1.3 · 下载','tls_rx_','tlsRxDelta','硬件解密字节'),
 			metrics('硬件与回退',[
 				['加密成功','enc'],['解密成功','dec'],['自动回退','fallback'],
 				['DMA 超时','dma_timeouts'],['RX 队列满','rx_queue_full']
-			])
+			]), xfrm
 		]);
 		labels.sessions='系统 kTLS 会话累计 · TX / RX';
 		const sessions=div('ei-row ei-sessions',[E('span',{},labels.sessions),field('sessions')]);
@@ -189,7 +215,8 @@ return view.extend({
 		function showDiagnostics(reason,hasSessions=false) {
 			diagnostics.hidden=!!reason;
 			sessions.hidden=!!reason || !hasSessions;
-			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。各组计数不可相加，— 表示缺测。';
+			diagnosticNote.textContent=reason || '增量取相邻两次采样之差。各组计数不可相加，— 表示缺测。'+
+				(xfrm.hidden?'':'IPsec 仅统计当前已配置 SA 的主机计数，SA 重建后重计，不能据此确认硬件完成。');
 		}
 		let miSelected=false, miRequest=0;
 		const miSelect=name=>E('select',{'aria-label':'OpenClash · '+name},Object.entries(miLabels).map(([value,title])=>E('option',{value},title)));
@@ -700,9 +727,10 @@ return view.extend({
 				cells[key].textContent=!driver?'—':s[key]==='1'?'已注册':s[key]==='0'?'未注册':'—';
 			for (const key of diagnosticCounts)
 				cells[key].textContent=driver?count(s[key]):'—';
+			const hasXfrm=renderXfrm(driver?s:null);
 			showDiagnostics(!s.loaded?'驱动未加载，暂无硬件诊断数据。':
 				!driver?'无法确认驱动代次，等待重新采样。':
-				diagnosticCounts.some(key=>isCounter(s[key]))?'':'暂未读到硬件计数。',
+				hasXfrm || diagnosticCounts.some(key=>isCounter(s[key]))?'':'暂未读到硬件计数。',
 				isCounter(s.tx_sw) || isCounter(s.rx_sw));
 			controls();
 			record(s);

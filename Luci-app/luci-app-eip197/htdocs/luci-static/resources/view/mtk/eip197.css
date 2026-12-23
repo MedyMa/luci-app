@@ -117,6 +117,10 @@
 .ei-page .ei-diagnostic-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 16px;padding:10px 18px;background:var(--field);color:var(--muted);font-size:12px;border-radius:0 0 14px 14px}
 .ei-page .ei-sessions b{color:var(--ink)}
 .ei-page :is(summary,button,select):focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+@container ei (min-width:751px){
+	.ei-page .ei-diagnostics>.ei-xfrm{grid-column:1/-1;border-inline-start:0;border-top:1px solid var(--line);margin-top:14px;padding-top:12px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:36px}
+	.ei-page .ei-diagnostics>.ei-xfrm h3{grid-column:1/-1}
+}
 @container ei (max-width:750px){
 	.ei-page>.ei-card{grid-column:1/-1}
 	.ei-page .ei-diagnostics{grid-template-columns:minmax(0,1fr);padding:0 14px}

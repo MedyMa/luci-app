@@ -18,8 +18,14 @@ vm.runInContext(source,ctx);
 function flatten(n){if(!n)return [];if(Array.isArray(n))return n.flatMap(flatten);if(typeof n!=='object')return [];return [n,...flatten(n.children)]}
 const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.children)&&n.children[0]?.textContent===label);assert.equal(rows.length,1,label);return rows[0].children[1]};
 (async()=>{
- const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42'});
+ const ipsec={tx:{sa:1,stale:1,packets:'9',bytes:'72'},rx:{sa:2,stale:0,packets:'3',bytes:'36893488147419103230'}};
+ const p=returned.render();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:1,tx:'0',rx:'0',pending:'0',tls_rx_registered:'1',tls_rx_hw:'9',tls_rx_bytes:'9007199254740993',tls_rx_cpu:'0',tls_rx_bad:'0',dma_timeouts:'1',quarantines:'0',rx_queue_full:'2',enc:'42',sa_valid:true,sa:3,stale:1,ipsec});
  const root=await p;
+ const submitted=field(root,'TX 提交 · 包 / 字节'),delivered=field(root,'RX 交付 · 包 / 字节');
+ assert.equal(submitted.textContent,'9 / 72');
+ assert.equal(delivered.textContent,'3 / '+BigInt(ipsec.rx.bytes).toLocaleString());
+ assert.equal(field(root,'待更新 SA · TX / RX').textContent,'1 / 0');
+ assert.equal(field(root,'已配置 SA · TX / RX').textContent,'1 / 2');
  const rx=field(root,'硬件解密字节');assert.equal(rx.textContent,BigInt('9007199254740993').toLocaleString());
  const dma=field(root,'DMA 超时'), full=field(root,'RX 队列满'), total=field(root,'加密成功');
  assert.equal(dma.textContent,'1');assert.equal(full.textContent,'2');assert.equal(total.textContent,'42');
@@ -32,15 +38,24 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  let p2=callbacks[3]();pending.shift().resolve({});await p2;
  old.resolve({epoch:'a'.repeat(32),mode:'auto',sampled:2001,tx:'800',rx:'400',pending:'0'});
  await late;
- for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
+ for(const n of [rx,dma,full,total,peak,submitted,delivered])assert.equal(n.textContent,'—');
  p2=callbacks[3]();pending.shift().resolve({ok:true,loaded:true,state:'ready',mode:'auto',epoch:'a'.repeat(32),sampled:4000,tx:'0',rx:'0',pending:'0',tls_rx_registered:'0',tls_rx_hw:'0',tls_rx_bytes:'0',dma_timeouts:'0',rx_queue_full:'0',enc:'0'});await p2;
  for(const n of [rx,dma,full,total])assert.equal(n.textContent,'0');
  assert.equal(peak.textContent,'—');
  p2=callbacks[3]();
  pending.shift().resolve({ok:true,loaded:true,state:'unknown',sampled:5000,tx_sw:'7',rx_sw:'0'});
  await p2;
- for(const n of [rx,dma,full,total,peak])assert.equal(n.textContent,'—');
+ for(const n of [rx,dma,full,total,peak,submitted,delivered])assert.equal(n.textContent,'—');
  assert.equal(field(root,'系统 kTLS 会话累计 · TX / RX').textContent,'7 / 0');
+ let n=6000;
+ for(const [patch,expected] of [[{},'9 / 72'],[{sa:2},'—'],[{ipsec:{...ipsec,rx:{...ipsec.rx,packets:'-1'}}},'—'],[{sa_valid:false},'—']]){
+   p2=callbacks[3]();
+   pending.shift().resolve({ok:true,loaded:true,epoch:'a'.repeat(32),state:'unknown',sampled:n++,sa_valid:true,sa:3,stale:1,ipsec,...patch});
+   await p2;
+   assert.equal(submitted.textContent,expected);
+   assert.equal(rx.textContent,'—');
+ }
+ console.log('PASS separate XFRM accounting and invalidation without TLS counters');
  console.log('PASS late rate, peak, epoch loss and global counters');
  console.log('PASS complete render: separate RX/TX fields, full precision, failure clears stale diagnostics, real zero recovery');
 })().catch(e=>{console.error(e);process.exitCode=1});

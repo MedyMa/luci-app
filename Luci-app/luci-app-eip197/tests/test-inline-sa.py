@@ -28,16 +28,29 @@ def check(data, counts=None, loaded=True, gcm=True):
     with patch('os.path.isdir', lambda name: loaded), patch('builtins.open', read), \
             patch('os.stat', return_value=SimpleNamespace(st_ino=123)):
         result = status()
+        control = status(diagnostics=False)
+    assert 'ipsec' not in control and control['sa_valid'] == result['sa_valid']
     assert result['loaded'] == loaded
     assert ('enc' in result) == (loaded and gcm)
     assert result['sa_valid'] == (counts is not None)
     if counts is not None:
         assert (result['sa'], result['stale']) == counts
     else:
-        assert not {'sa', 'stale'} & result.keys()
+        assert not {'sa', 'stale', 'ipsec'} & result.keys()
+    return result.get('ipsec')
 
 
-check(b'', (0, 0))
+zero = dict(sa=0, stale=0, packets='0', bytes='0')
+assert check(b'', (0, 0)) == dict(tx=zero, rx=zero)
+rx = record.replace(b'bytes: 0', b'bytes: 18446744073709551615').replace(b'delivered): 0', b'delivered): 5')
+tx = record.replace(b'INBOUND', b'OUTBOUND').replace(b'bytes: 0', b'bytes: 27')
+old = rekey.replace(b'bytes: 0', b'bytes: 72')
+assert check(rx + tx + old + rx, (3, 1), gcm=False) == dict(
+    tx=dict(sa=1, stale=1, bytes='27', packets='0'),
+    rx=dict(sa=2, stale=0, bytes='36893488147419103230', packets='10'))
+assert check(old, (0, 1)) == dict(tx=dict(zero, stale=1), rx=zero)
+check(record.replace(b'INBOUND', b'UNKNOWN'))
+print('PASS exact directional host counters, rekey isolation and control compatibility')
 check(record, (1, 0))
 check(record + rekey, (1, 1))
 check(record + rekey, (1, 1), gcm=False)
@@ -74,5 +87,5 @@ assert (s['sa'], s['tls_rx_hw'], s['rx_queue_full']) == (1, '0', '3')
 for pair in ([22, 23], [22, None], [None]):
     s = lifetime(pair)
     assert s['rx_sw'] == '0' and not s['sa_valid']
-    assert not {'sa', 'tls_rx_hw', 'epoch', 'rx_queue_full'} & s.keys()
+    assert not {'sa', 'ipsec', 'tls_rx_hw', 'epoch', 'rx_queue_full'} & s.keys()
 print('PASS stable, replaced, removed and unavailable sysfs inode')
