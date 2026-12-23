@@ -66,12 +66,12 @@ def snapshot():
         return HOLD, None
     tables = nft('list', 'tables')
     if not re.search(r'^table inet passwall\s*$', tables, re.M):
-        return 0, None
+        # A switch can begin while nft is listing tables.
+        return (HOLD if transition() else 0), None
     rules = nft('list', 'table', 'inet', 'passwall')
-    if transition():
-        return HOLD, None
     mark = policy(rules)
-    return (mark, (rules, identity())) if mark else (0, None)
+    state = (mark, (rules, identity())) if mark else (0, None)
+    return (HOLD, None) if transition() else state
 
 
 def changed(buf):
@@ -121,6 +121,8 @@ def watch():
     except (AttributeError, OSError):
         events = None
     previous, dirty, deadline, check = None, True, 0, 0
+    failed = False
+    off_since = None
     while True:
         now = time.monotonic()
         try:
@@ -134,22 +136,49 @@ def watch():
             if now >= deadline or dirty:
                 if not os.path.exists(CONTROL):
                     previous, dirty, deadline = None, False, now + 3
+                    off_since = None
                     time.sleep(1)
                     continue
                 state = snapshot()
-                if current() != state[0] or (state[0] and state[0] != HOLD
+                active = current()
+                # Never treat a transiently absent table as a confirmed stop.
+                # A second stable read is needed before lifting protection.
+                if not state[0] and active:
+                    observed = time.monotonic()
+                    if off_since is None:
+                        off_since = observed
+                    if observed - off_since < .5:
+                        state = (HOLD, None)
+                    else:
+                        off_since = None
+                else:
+                    off_since = None
+                if active != state[0] or (state[0] and state[0] != HOLD
                                              and (dirty or state != previous)):
                     write(state[0])
-                previous, dirty = state, False
-                deadline = now + (1 if state[0] == HOLD or events is None else 15)
+                previous, dirty, failed = state, False, False
+                if off_since is not None:
+                    deadline = off_since + .5
+                else:
+                    deadline = now + (1 if state[0] == HOLD or events is None else 15)
         except (OSError, ValueError, subprocess.SubprocessError):
             # Do not treat a failed nft dump as "PassWall stopped".
             try:
                 if current() != HOLD:
                     write(HOLD)
+            except ValueError:
+                # A malformed read also needs the conservative policy.
+                try:
+                    write(HOLD)
+                except OSError:
+                    pass
             except OSError:
                 pass
-            previous, dirty, deadline = None, False, now + 3
+            # Retry a transient failure once at the normal event interval.
+            # A persistent failure retains the slow cadence and the veto.
+            off_since = None
+            deadline = time.monotonic() + (3 if failed else .5)
+            previous, dirty, failed = None, False, True
         if events is None:
             time.sleep(.5)
             continue

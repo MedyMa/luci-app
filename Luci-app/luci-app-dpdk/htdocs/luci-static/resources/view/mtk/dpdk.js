@@ -333,7 +333,7 @@ return view.extend({
 		const guardText=div(''), eipModules=div('dp-flow-grid'), eipCounters=div('dp-rules');
 		function panel(name,title,status,children) {
 			const attrs={'class':'dp-fold dp-'+name};
-			// Apply the responsive default once. Polling must respect manual toggles.
+			// Initially collapsed on every screen. Polling must respect manual toggles.
 			return E('details',attrs,[
 				E('summary',{},[label(title),status]),...children
 			]);
