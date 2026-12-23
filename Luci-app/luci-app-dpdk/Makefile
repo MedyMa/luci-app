@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-dpdk
 PKG_VERSION:=1.0
-PKG_RELEASE:=61
+PKG_RELEASE:=62
 PKG_LICENSE:=GPL-2.0-only
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root
 include $(INCLUDE_DIR)/package.mk
@@ -32,6 +32,8 @@ define Package/luci-app-dpdk/install
 	$(INSTALL_DATA) ./root/usr/share/rpcd/ucode/luci.dpdk.rates $(1)/usr/share/rpcd/ucode/
 	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/*.json $(1)/usr/share/rpcd/acl.d/
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/luci.dpdk $(1)/usr/libexec/rpcd/
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./root/etc/uci-defaults/95-dpdk-monitor $(1)/etc/uci-defaults/
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/luci-app-dpdk $(1)/lib/upgrade/keep.d/
 	$(INSTALL_BIN) ./root/etc/init.d/dpdk $(1)/etc/init.d/

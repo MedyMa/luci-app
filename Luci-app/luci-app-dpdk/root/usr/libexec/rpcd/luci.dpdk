@@ -476,10 +476,14 @@ def saved_source():
 
 
 def remember(key):
-    if key not in ('lan', 'wan') or saved_source() == key:
+    if key not in ('off', 'lan', 'wan'):
         return
     # In-place package upgrades can skip rc.common enable. r25 had no START.
-    run(INIT, 'enable')
+    if key != 'off':
+        if not (os.path.islink('/etc/rc.d/S99dpdk') and os.path.islink('/etc/rc.d/K10dpdk')):
+            run(INIT, 'enable')
+        if saved_source() == key:
+            return
     tmp = PREFERENCE + '.' + os.urandom(8).hex()
     with open(tmp, 'xb') as f:
         try:
@@ -2171,10 +2175,9 @@ def call(action, data):
         time.sleep(0.1)
         for _ in range(8):
             if service()[0] == 'normal' and not pair_active():
-                try:
-                    os.unlink(PREFERENCE)
-                except FileNotFoundError:
-                    pass
+                # Extraction overlays an existing configuration. An omitted
+                # file would leave a previous LAN/WAN selection intact.
+                remember('off')
                 return {}
             time.sleep(0.15)
         raise ValueError

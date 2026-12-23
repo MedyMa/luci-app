@@ -334,7 +334,6 @@ return view.extend({
 		function panel(name,title,status,children) {
 			const attrs={'class':'dp-fold dp-'+name};
 			// Apply the responsive default once. Polling must respect manual toggles.
-			if (window.matchMedia('(min-width: 52.01rem)').matches) attrs.open='';
 			return E('details',attrs,[
 				E('summary',{},[label(title),status]),...children
 			]);

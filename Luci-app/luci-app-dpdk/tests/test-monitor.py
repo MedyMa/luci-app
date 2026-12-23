@@ -7,7 +7,7 @@ import runpy
 import subprocess
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 root = Path(__file__).resolve().parents[1]
 rpc = runpy.run_path(str(root / 'root/usr/libexec/rpcd/luci.dpdk'))
@@ -41,6 +41,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert rpc['saved_source']() is None
     rpc['remember']('wan')
     assert pref.read_bytes() == b'wan\n'
+    env['run'].reset_mock()
+    with patch.object(env['os'].path, 'islink', return_value=False):
+        rpc['remember']('wan')
+    env['run'].assert_called_once_with(env['INIT'], 'enable')
+    env['run'].reset_mock()
+    with patch.object(env['os'].path, 'islink', return_value=True):
+        rpc['remember']('wan')
+    env['run'].assert_not_called()
     env['status'] = lambda: dict(mode='normal', engine=True, conflicts=[])
     rpc['restore']()
     env['run'].assert_called_with(env['INIT'], 'start', 'monitor', 'wan')
@@ -51,7 +59,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert pref.exists()
     env['service'] = lambda: ('normal', None)
     rpc['call']('stop', {})
-    assert not pref.exists() and rpc['snapshot']() == {'monitoring': False}
+    assert pref.read_bytes() == b'off\n' and rpc['saved_source']() is None
+    env['run'].reset_mock()
+    rpc['restore']()
+    env['run'].assert_not_called()
+    assert rpc['snapshot']() == {'monitoring': False}
     print('PASS remembered role, boot restore, failed stop retains, confirmed stop clears')
 
     # Cancel an in-flight boot attempt and time out a missing netifd role.
@@ -70,7 +82,8 @@ with tempfile.TemporaryDirectory() as tmp:
     env['get_source']=cancel
     rpc['restore']()
     env['run'].assert_not_called()
-    assert not pref.exists()
+    assert pref.read_bytes() == b'off\n'
+    pref.unlink()
     pref.symlink_to(cache)
     assert rpc['saved_source']() is None
     pref.unlink()

@@ -37,6 +37,8 @@ async function run(browser,width) {
    sampled,history:{lan:history},conflicts:[]});
   document.querySelector('main').append(v.render(statusData(20000,[[19000,1000,0]])));
  },js);
+ assert.deepEqual(await page.locator("details").evaluateAll(rows=>rows.map(row=>row.open)),[false,false,false]);
+ await page.locator("details").first().evaluate(row=>{row.open=true;});
  const values=()=>page.evaluate(()=>Array.from(document.querySelectorAll('.dp-stat strong,.dp-legend b'),e=>e.textContent));
  const missing=['—','—','—','—'];
  const initial=await values();
@@ -113,6 +115,7 @@ async function run(browser,width) {
  assert.equal((await cells())[0],'—','sample on foreground before status resolves');
  assert.deepEqual(errors,[]);
  console.log('PASS',width,'measured zero, stalled reads, expired rates, delayed status, history gap, recovery, 8s sample expiry, normal mode saved LAN, duplicate tick, clock rollback, usage timeout, suspended timers');
+ assert.equal(await page.locator("details").first().evaluate(row=>row.open),true);
  await page.close();
 }
 (async()=>{

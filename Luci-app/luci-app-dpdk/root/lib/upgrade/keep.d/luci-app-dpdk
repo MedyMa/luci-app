@@ -1,1 +1,3 @@
 /etc/dpdk-monitor
+/etc/rc.d/S99dpdk
+/etc/rc.d/K10dpdk

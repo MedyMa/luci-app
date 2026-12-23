@@ -257,6 +257,9 @@ def set_mode(mode):
 
 
 def apply(mode, allow_load, boot=False):
+    if boot and mode == 'auto' and os.path.lexists(GUARD):
+        return 'interrupted'
+    guarded = False
     current = status(diagnostics=False)
     if not current['loaded']:
         if mode == 'cpu':
@@ -269,19 +272,14 @@ def apply(mode, allow_load, boot=False):
             return current['block']
         # A hard reset during unattended module insertion must not loop.
         if boot:
-            if os.path.lexists(GUARD):
-                return 'interrupted'
             with open(GUARD, 'x') as marker:
                 os.fsync(marker.fileno())
             sync_etc()
-        try:
-            error = load()
-            if error:
-                return error
-            current = status(diagnostics=False)
-        finally:
-            if boot:
-                clear_guard()
+            guarded = True
+        error = load()
+        if error:
+            return error
+        current = status(diagnostics=False)
     previous = current.get('mode')
     if not previous:
         return 'legacy'
@@ -298,6 +296,9 @@ def apply(mode, allow_load, boot=False):
             return 'health'
         if not boot:
             save('mode', mode)
+        elif guarded:
+            # Keep the interlock through the final readback and self-test.
+            clear_guard()
         success = True
         return ''
     finally:
@@ -752,7 +753,10 @@ def main():
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['restore']:
+        import signal
         import subprocess
+        # Keep the persistent interlock on timeout. procd does not respawn.
+        signal.alarm(45)
         try:
             error = run_locked('restore', {})
         except (OSError, ValueError, subprocess.SubprocessError):

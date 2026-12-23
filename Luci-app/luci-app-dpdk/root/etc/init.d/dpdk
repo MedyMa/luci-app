@@ -3,8 +3,17 @@
 USE_PROCD=1
 START=99
 STOP=10
+monitor_saved() {
+	local role
+	[ -f /etc/dpdk-monitor ] && [ ! -L /etc/dpdk-monitor ] || return 1
+	# Skip the restore worker entirely for the explicit off record.
+	# The worker still validates the exact bytes and current netifd role.
+	[ "$(wc -c < /etc/dpdk-monitor)" = 4 ] || return 1
+	IFS= read -r role < /etc/dpdk-monitor || return 1
+	case "$role" in lan|wan) return 0 ;; *) return 1 ;; esac
+}
 boot() {
-	[ -f /etc/dpdk-monitor ] && [ ! -L /etc/dpdk-monitor ] || return 0
+	monitor_saved || return 0
 	start restore
 }
 start_service() {
@@ -18,7 +27,7 @@ start_service() {
 	# Package postinst uses a plain start after stopping the old instance.
 	# Reuse the guarded boot path only for an enabled, saved monitor.
 	if [ "$#" -eq 0 ]; then
-		enabled && [ -f /etc/dpdk-monitor ] && [ ! -L /etc/dpdk-monitor ] || return 0
+		enabled && monitor_saved || return 0
 		set -- restore
 	fi
 	if [ "$1" = restore ]; then
