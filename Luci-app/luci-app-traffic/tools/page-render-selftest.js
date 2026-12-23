@@ -481,10 +481,9 @@ const bare=(()=>{
 chk(bare.length===0, `所有选择器都以 tf-* 约束（未约束 ${bare.length} 条${bare.length?': '+bare.slice(0,3).join(' / '):''}）`);
 chk(/appearance:none/.test(css), '下拉框去掉了原生外观（才能自绘圆角箭头）');
 chk(/data:image\/svg\+xml/.test(css), '用了内联 SVG 箭头（无额外请求）');
-const darkRules=(css.match(/\.dark \.tf-page \.tf-range/g)||[]).length;
-chk(darkRules>=1, '深色模式箭头单独覆盖');
-chk(!/\.tf-page, \[data-darkmode[^{]*\.tf-range/.test(css), '深色后代选择器没有错误地只作用于列表最后一项');
-
+chk(css.includes('mask:var(--tf-chevron)') && css.includes('background:currentColor') &&
+    css.includes('.tf-range::after{color:var(--tf-dim);}') && (css.match(/--tf-dim:/g)||[]).length>=2,
+    '下拉和展开箭头共用图形，颜色跟随深浅主题');
 console.log('=== 权威总量：有 iface 用接口计数，无 iface 回退归属值 ===');
 // 页面此前把各应用归属字节的求和当作「总计」显示。开流卸载时 netfilter/conntrack
 // 被绕过，那个求和只有实际承载量的百分之几（实测 147 MiB vs 2579 MiB），而页面上

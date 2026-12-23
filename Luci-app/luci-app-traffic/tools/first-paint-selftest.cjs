@@ -58,12 +58,13 @@ async function test(browser,width) {
   window.readings=()=>[v.totalEl.textContent,v.sumBits?.[1].v,v.sumBits?.[3].v,v.windowNote.textContent,v.rateDown.textContent];
   window.rerun=()=>Promise.all([v.refresh(),v.pollLive(),v.pollTops(),v.pollMirror(),v.loadSeries()]);
   window.cards=()=>[v.topsCardEl,v.mirrorCard];
+  window.hardwareOpen=()=>[!!v.topsCardEl.querySelector('.tf-tops-metrics')?.getClientRects().length,v.mirrorCard.open];
   window.reply={...good(),getSummary:'wait'};
   await v.load();
   document.getElementById('mount').append(v.render());
   pollers.forEach(p=>p.fn());
  },traffic);
- const first=await page.evaluate(()=>({calls,readings:readings(),open:cards().map(c=>c.open),ready:cards().map(c=>c.style.display!=='none'&&!!c.querySelector('.tf-tops-value'))}));
+ const first=await page.evaluate(()=>({calls,readings:readings(),open:hardwareOpen(),ready:cards().map(c=>c.style.display!=='none'&&!!c.querySelector('.tf-tops-value'))}));
  assert.deepEqual(first.calls.map(c=>c[0]).sort(),['getHourlyChunk','getLive','getNpuStatus','getSeries','getSummary','snapshot']);
  assert(first.calls.every(c=>c[1]&&c[2]));
  assert.deepEqual(first.readings.slice(0,3),['2.00 KiB','44 B','1']);
@@ -103,7 +104,19 @@ async function test(browser,width) {
   return result;
  });
  assert.deepEqual(gap,[['0','0 · 0 B'],['—','—'],['—','—'],['0','0 · 0 B']]);
- await page.evaluate(()=>cards().forEach(c=>c.open=!c.open));
+ const tops=page.locator('section.tf-tops-card');
+ const title=tops.locator('.tf-tops-title');
+ const toggle=tops.locator('button.tf-tops-toggle');
+ assert.equal(await toggle.isVisible(),!desktop);
+ assert.equal(await title.evaluate(n=>getComputedStyle(n,'::before').content==='none'),desktop);
+ assert.equal(await tops.locator('summary').count(),0);
+ assert.equal(await tops.getByRole('button').count(),desktop?0:1);
+ assert.equal(await tops.locator('.tf-tops-head').evaluate(h=>h.tabIndex),-1);
+ if(desktop) assert.notEqual(await title.evaluate(n=>getComputedStyle(n).cursor),'pointer');
+ await page.evaluate(()=>{v.topsCardEl.querySelector('.tf-tops-head').click();});
+ assert.deepEqual(await page.evaluate(()=>hardwareOpen()),[desktop,desktop]);
+ if(!desktop) await toggle.evaluate(b=>b.click());
+ await page.evaluate(()=>v.mirrorCard.querySelector('summary').click());
  await page.clock.runFor(4600);
  assert.match(await page.evaluate(()=>v.windowNote.textContent),/Status unavailable/);
  await page.evaluate(async()=>{
@@ -124,7 +137,12 @@ async function test(browser,width) {
  assert.equal(await page.evaluate(()=>v.rateDown.textContent),'—');
  assert.equal(await page.evaluate(()=>v.mirrorFields.values[0].textContent),'—');
  await page.evaluate(async()=>{reply=good();await rerun();});
- assert.deepEqual(await page.evaluate(()=>cards().map(c=>c.open)),[!desktop,!desktop]);
+ assert.deepEqual(await page.evaluate(()=>hardwareOpen()),[true,!desktop]);
+ await page.setViewportSize({width:desktop?390:1280,height:860});
+ assert.equal(await toggle.isVisible(),desktop);
+ assert.deepEqual(await page.evaluate(()=>hardwareOpen()),[!desktop,!desktop]);
+ await page.setViewportSize({width,height:860});
+ assert.deepEqual(await page.evaluate(()=>hardwareOpen()),[true,!desktop]);
  assert.deepEqual(await page.evaluate(()=>readings()),['2.00 KiB','44 B','1','','0.00 Mbps']);
  await page.evaluate(async()=>{
   reply.getHourlyChunk='error';v.setRange('12');await v.refresh();
@@ -170,7 +188,8 @@ async function test(browser,width) {
   await v.refresh();
  });
  assert.equal(await page.evaluate(()=>v.totalEl.textContent),'—');
- assert.match(await page.evaluate(()=>v.topsCardEl.textContent),/Status unavailable/);
+ assert.equal(await tops.locator('.tf-tops-state').isVisible(),true);
+ assert.match(await tops.locator('.tf-tops-state').textContent(),/Status unavailable/);
  assert.match(await page.evaluate(()=>v.windowNote.textContent),/unavailable/);
  await page.clock.runFor(5000);
  await page.evaluate(async()=>{
@@ -179,7 +198,7 @@ async function test(browser,width) {
   await Promise.all([v.summaryRequest,v.historyRequest]);
  });
  assert.deepEqual(await page.evaluate(()=>readings()),['2.00 KiB','44 B','1','','0.00 Mbps']);
- assert.deepEqual(await page.evaluate(()=>cards().map(c=>c.open)),[desktop,desktop]);
+ assert.deepEqual(await page.evaluate(()=>hardwareOpen()),[desktop,desktop]);
  await page.evaluate(async()=>{
   reply.getHourlyChunk=part([{...bucket(0),clients:[],apps:[]}]);await v.refresh();
  });

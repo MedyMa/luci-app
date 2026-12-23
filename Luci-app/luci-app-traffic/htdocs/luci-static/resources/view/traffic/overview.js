@@ -614,18 +614,34 @@ function makeDonut(items, total) {
 	return svg;
 }
 
-// Apply the responsive default once. Polls update the contents, never the user's choice.
+// TOPS is a static section on wide screens. The mobile button and its
+// expanded state survive polling and viewport changes.
+function hardwareHead(card, title, extra, mirror) {
+	var parts = [ el('span', { 'class': 'tf-tops-title' }, [ title ]) ];
+	if (card.topsToggle) parts.unshift(card.topsToggle);
+	return el(card.topsToggle ? 'div' : 'summary',
+		{ 'class': 'tf-tops-head' + (mirror ? ' tf-mirror-head' : '') }, parts.concat(extra));
+}
+
 function hardwareNote(card, title, state) {
-	dom.content(card, [ el('summary', { 'class':'tf-tops-head' }, [
-		el('span', { 'class':'tf-tops-title' }, [title]),
-		el('span', { 'class':'tf-tops-subtitle' }, [state])
+	dom.content(card, [ hardwareHead(card, title, [
+		el('span', { 'class': 'tf-tops-state' }, [ state ])
 	]) ]);
 	card.style.display = '';
 }
 
-function hardwareCard(title) {
-	var card = el('details', { 'class': 'tf-card tf-tops-card' });
-	card.open = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 52rem)').matches);
+function hardwareCard(title, tops) {
+	var card = el(tops ? 'section' : 'details', { 'class': 'tf-card tf-tops-card' });
+	if (tops) {
+		card.topsToggle = el('button', { type: 'button', 'class': 'tf-tops-toggle',
+			'aria-label': title, 'aria-expanded': 'false', click: function() {
+				var open = card.classList.toggle('tf-tops-open');
+				card.topsToggle.setAttribute('aria-expanded', String(open));
+			} });
+	}
+	else {
+		card.open = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 52rem)').matches);
+	}
 	hardwareNote(card, title, _('Loading…'));
 	return card;
 }
@@ -946,7 +962,7 @@ function makeRow(name, bucket, child, grouped) {
 	var icon = makeIcon(name);
 	var nameEl = el('span', { 'class': 'tf-app-name', 'title': name }, [ name ]);
 	var toggle = grouped ? el('button', { 'class': 'tf-disclose', 'type': 'button',
-		'aria-label': _('Show domains'), 'aria-expanded': 'false' }, [ '▸' ]) : null;
+		'aria-label': _('Show domains'), 'aria-expanded': 'false' }) : null;
 	var cells = {
 		total: el('td', { 'class': 'tf-num tf-total' }),
 		down:  el('td', { 'class': 'tf-num tf-down' }),
@@ -1268,7 +1284,7 @@ return view.extend({
 		 * comment on.  Hidden until there is something to say. */
 		this.diagCardEl = el('div', { 'class': 'tf-card tf-diag-card' }, [ this.diagEl ]);
 		this.diagCardEl.style.display = 'none';
-		this.topsCardEl = hardwareCard(_('NPU / TOPS'));
+		this.topsCardEl = hardwareCard(_('NPU / TOPS'), true);
 		this.topsHeader = null;
 		// The 2s mirror poll owns this value; keep the node across 5s TOPS redraws.
 		this.topsReturnsEl = el('span', {}, [ '—' ]);
@@ -1304,10 +1320,10 @@ return view.extend({
 					el('div', { 'class': 'tf-hero-cap' }, [ _('TX packets') ]),
 					this.totalEl,
 					el('div', { 'class': 'tf-rate tf-rate-down' }, [
-						el('span', { 'class': 'tf-rate-arrow' }, [ '↓' ]), this.rateDown
+						rateArrow(false), this.rateDown
 					]),
 					el('div', { 'class': 'tf-rate tf-rate-up' }, [
-						el('span', { 'class': 'tf-rate-arrow' }, [ '↑' ]), this.rateUp
+						rateArrow(true), this.rateUp
 					]),
 					el('div', { 'class': 'tf-rate tf-packets' }, [ this.packetsDown ]),
 					el('div', { 'class': 'tf-rate tf-packets' }, [ this.packetsUp ])
@@ -1525,14 +1541,14 @@ return view.extend({
 				var anchor = el('span', { 'class': 'tf-mirror-anchor' }, [ help ]);
 				var pinned = false;
 				// Keep the hint above the sampling grid. When the card is at
-				// the top of the viewport, use a separate line in its header.
+				// the top of the viewport, place it below the header.
 				function placeHint() {
 					if (hint.hidden) return;
 					var header = anchor.parentNode;
 					var above = header.getBoundingClientRect().top >= hint.offsetHeight + 12;
 					hint.classList.toggle('tf-above', above);
 					var left = help.offsetLeft + (help.offsetWidth - hint.offsetWidth) / 2;
-					hint.style.left = above ? Math.max(0, Math.min(left, header.clientWidth - hint.offsetWidth)) + 'px' : '';
+					hint.style.left = Math.max(0, Math.min(left, header.clientWidth - hint.offsetWidth)) + 'px';
 				}
 				function dismiss(e) {
 					if (e.key === 'Escape' || (e.type === 'pointerdown' && !anchor.contains(e.target) && !hint.contains(e.target))) closeHint();
@@ -1569,10 +1585,7 @@ return view.extend({
 					return el('div', { 'class': 'tf-tops-metric' }, content);
 				}
 				dom.content(card, [
-					el('summary', { 'class': 'tf-tops-head tf-mirror-head' }, [
-						el('span', { 'class': 'tf-tops-title' }, [ _('DPDK passive sample') ]),
-						anchor, fields.caption, hint
-					]),
+					hardwareHead(card, _('DPDK passive sample'), [ anchor, fields.caption, hint ], true),
 					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(metric))
 				]);
 			}
@@ -1656,15 +1669,12 @@ return view.extend({
 		};
 		var firmware = !m.present ? _('Not loaded') : !m.readable ? _('Status unavailable') :
 			m.ready ? _('Ready') : _('Not ready');
-		// Keep the focused summary in the DOM during the five-second refresh.
+		// Keep the header and its mobile focus across five-second refreshes.
 		if (!this.topsHeader) {
 			this.topsHeader = { badge: el('span'), body: el('div') };
 			dom.content(this.topsCardEl, [
-				el('summary', { 'class': 'tf-tops-head' }, [
-					el('span', {}, [
-						el('span', { 'class': 'tf-tops-title' }, [ _('NPU / TOPS') ]),
-						el('span', { 'class': 'tf-tops-subtitle' }, [ _('Tunnel acceleration') ])
-					]),
+				hardwareHead(this.topsCardEl, _('NPU / TOPS'), [
+					el('span', { 'class': 'tf-tops-subtitle' }, [ _('Tunnel acceleration') ]),
 					this.topsHeader.badge
 				]),
 				this.topsHeader.body
@@ -2797,12 +2807,16 @@ return view.extend({
 	handleReset: null
 });
 
-/* Chevron for the pill select, as an inline SVG so no extra request is needed.
- * Quotes are percent-encoded, which keeps the whole thing free of characters
- * that would have to be escaped inside the CSS and JS strings. */
-function CHEVRON(color) {
+function rateArrow(up) {
+	return S('svg', { 'class': 'tf-rate-arrow', viewBox: '0 0 16 16', 'aria-hidden': 'true',
+		fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+		[ S('path', { d: up ? 'M8 14V2M3.5 6.5L8 2l4.5 4.5' : 'M8 2v12M3.5 9.5L8 14l4.5-4.5' }) ]);
+}
+
+// The same centered, symmetric stroke for disclosures and the range picker.
+function chevronMask() {
 	return 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27' +
-		' viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27' + encodeURIComponent(color) + '%27' +
+		' viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27black%27' +
 		' stroke-width=%272.5%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E' +
 		'%3Cpolyline points=%276 9 12 15 18 9%27/%3E%3C/svg%3E';
 }
@@ -2888,13 +2902,6 @@ function injectCss() {
 	if (document.getElementById('tf-css')) return;
 
 	var DARK = '.dark .tf-page, [data-darkmode="true"] .tf-page, [data-theme="dark"] .tf-page, .tf-page.tf-dark';
-	/* A comma-separated selector list cannot be extended by appending a
-	 * descendant: only the last one would get it.  Anything that needs to be
-	 * scoped to dark mode expands the list one selector at a time. */
-	var DARK_ONE = [ '.dark .tf-page', '[data-darkmode="true"] .tf-page', '[data-theme="dark"] .tf-page', '.tf-page.tf-dark' ];
-	var darkOf = function(sel) {
-		return DARK_ONE.map(function(d) { return d + ' ' + sel; }).join(',');
-	};
 	var css = [
 		'.tf-page{--tf-accent:var(--primary,#00b4ff);--tf-accent2:#7c5cff;',
 		/* The card surface, the two traffic colours and the secondary text are the
@@ -2902,6 +2909,7 @@ function injectCss() {
 		 * 8-digit hex the design shows (#FFFFFFCC, #2C2C2ECC): the colours are
 		 * identical and rgba() is what every browser this page targets
 		 * understands, including the older Safari the layout works around. */
+		'--tf-chevron:center/contain no-repeat url("' + chevronMask() + '");',
 		'--tf-card:rgba(255,255,255,.8);--tf-card-brd:rgba(255,255,255,.75);',
 		'--tf-chip:rgba(140,160,180,.16);--tf-menu:rgba(255,255,255,.99);',
 		/* Every line, tint and shadow on this page comes from a variable, so a
@@ -2967,18 +2975,38 @@ function injectCss() {
 		/* TOPS belongs to the same card surface; avoid theme h3/table headers
 		 * which otherwise turn the compact status pane into a second banner. */
 		'.tf-page .tf-tops-card{order:4;flex:0 0 100%;max-width:100%;}',
-		'.tf-page .tf-tops-head{display:flex;gap:.4rem;align-items:center;min-height:2.75rem;list-style:none;cursor:pointer;}',
-		'.tf-page .tf-tops-head::-webkit-details-marker{display:none;}',
+		'.tf-page .tf-tops-head{position:relative;display:flex;gap:.4rem;align-items:center;min-height:2.75rem;list-style:none;}',
+		'.tf-page summary.tf-tops-head{cursor:pointer;}',
+		'.tf-page summary.tf-tops-head::-webkit-details-marker{display:none;}',
 		'.tf-page .tf-tops-head:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
-		'.tf-page .tf-tops-head::before{content:"";flex:none;width:.45rem;height:.45rem;border:solid currentColor;',
-		'border-width:0 2px 2px 0;transform:rotate(-45deg);margin-right:.25rem;}',
-		'.tf-page .tf-tops-card[open]>.tf-tops-head{margin-bottom:.9rem;}',
-		'.tf-page .tf-tops-card[open]>.tf-tops-head::before{transform:rotate(45deg);}',
-		'.tf-page .tf-tops-head>.tf-tops-badge{margin-left:auto;}',
-		'.tf-page .tf-tops-head .tf-tops-title{display:block;}',
-		'@media(max-width:52rem){.tf-page .tf-tops-card:not([open]){padding-block:.35rem;}',
-		'.tf-page .tf-tops-card:not([open]) .tf-tops-head>span>.tf-tops-subtitle{display:none;}}',
-		'.tf-page .tf-mirror-head{position:relative;flex-wrap:wrap;}',
+		'.tf-page .tf-tops-card[open]>.tf-tops-head,.tf-page section.tf-tops-card>.tf-tops-head:not(:last-child){margin-bottom:.9rem;}',
+		'.tf-page .tf-tops-head>.tf-tops-state{max-width:45vw;overflow-wrap:anywhere;}',
+		'.tf-page section.tf-tops-card>.tf-tops-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 .4rem;}',
+		'.tf-page section.tf-tops-card .tf-tops-subtitle{grid-column:1;overflow-wrap:anywhere;}',
+		'.tf-page section.tf-tops-card .tf-tops-badge{grid-column:2;grid-row:1/3;justify-self:end;max-width:12rem;overflow-wrap:anywhere;}',
+		'.tf-page button.tf-tops-toggle{display:none;}',
+		'.tf-page .tf-tops-head .tf-tops-title{display:flex;align-items:center;min-width:0;overflow-wrap:anywhere;}',
+		'.tf-page .tf-tops-title::before,',
+		'.tf-page .tf-disclose::before,.tf-page .tf-range::after{content:"";display:block;flex:none;',
+		'width:1rem;height:1rem;background:currentColor;mask:var(--tf-chevron);-webkit-mask:var(--tf-chevron);transform:rotate(-90deg);}',
+		'.tf-page .tf-tops-title::before{margin-right:.4rem;}',
+		'.tf-page details[open]>.tf-tops-head .tf-tops-title::before,.tf-page .tf-tops-open .tf-tops-title::before,',
+		'.tf-page .tf-disclose[aria-expanded="true"]::before,.tf-page .tf-range::after{transform:none;}',
+		'.tf-page .tf-range::after{color:var(--tf-dim);}',
+		'.tf-page .tf-range[aria-expanded="true"]::after{transform:rotate(180deg);}',
+		'@media(max-width:52rem){',
+		'.tf-page details.tf-tops-card:not([open]),.tf-page section.tf-tops-card:not(.tf-tops-open){padding-block:.35rem;}',
+		'.tf-page section.tf-tops-card .tf-tops-subtitle{padding-left:1.4rem;}',
+		'.tf-page section.tf-tops-card .tf-tops-badge{max-width:34vw;}',
+		'.tf-page section.tf-tops-card:not(.tf-tops-open)>.tf-tops-head{margin-bottom:0;}',
+		'.tf-page section.tf-tops-card:not(.tf-tops-open)>.tf-tops-head~*,',
+		'.tf-page section.tf-tops-card:not(.tf-tops-open) .tf-tops-subtitle{display:none;}',
+		'.tf-page button.tf-tops-toggle{position:absolute;inset:0;display:block;width:100%;height:100%;',
+		'margin:0;padding:0;border:0;background:none;box-shadow:none;cursor:pointer;}',
+		'.tf-page .tf-tops-toggle:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
+		'}',
+		'@media not all and (max-width:52rem){.tf-page section.tf-tops-card .tf-tops-title::before{content:none;}}',
+		'.tf-page .tf-mirror-head{flex-wrap:wrap;}',
 		'.tf-page .tf-mirror-head .tf-tops-subtitle{margin-left:auto;overflow-wrap:anywhere;}',
 		'.tf-page .tf-mirror-anchor{display:inline-flex;}',
 		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-fg);font:500 1rem/1 sans-serif;',
@@ -2986,36 +3014,19 @@ function injectCss() {
 		'.tf-page button.tf-mirror-help:hover,.tf-page button.tf-mirror-help[aria-expanded="true"]{color:var(--tf-down);background:var(--tf-chip);}',
 		'.tf-page button.tf-mirror-help:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
 		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
-		'.tf-page .tf-mirror-tip.tf-above{position:absolute;bottom:calc(100% + 6px);z-index:30;}',
+		'.tf-page .tf-mirror-tip.tf-above{top:auto;bottom:calc(100% + 6px);}',
 		'.tf-page .tf-mirror-tip {',
-		'flex:none; width:23rem; max-width:100%;',
-		'--tip-paper:#f7faff; --tip-tint:rgba(247,250,255,.72); --tip-edge:rgba(255,255,255,.88);',
-		'--tip-shadow:rgba(26,52,88,.15); color:var(--tip-ink,#162439); background:var(--tip-paper);',
-		'box-sizing:border-box; padding:10px 13px; border:1px solid var(--tip-line,rgba(114,139,174,.28)); border-radius:13px;',
-		'box-shadow:0 9px 28px var(--tip-shadow),0 2px 6px rgba(12,25,46,.06),inset 0 1px 0 var(--tip-edge);',
+		'position:absolute;top:calc(100% + 6px);z-index:30;width:23rem;max-width:100%;',
+		'color:var(--text-strong,CanvasText); background:transparent;',
+		'box-sizing:border-box; padding:10px 13px; border:1px solid color-mix(in srgb,currentColor 18%,transparent); border-radius:13px;',
+		'box-shadow:0 8px 24px rgba(0,0,0,.14),inset 0 1px 0 rgba(255,255,255,.22);',
+		'-webkit-backdrop-filter:blur(22px) saturate(135%); backdrop-filter:blur(22px) saturate(135%);',
 		'font:400 13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;',
 		'text-align:start; overflow-wrap:anywhere; white-space:normal;',
 		'}',
-		darkOf('.tf-mirror-tip') + '{',
-		'--tip-paper:#192331; --tip-tint:rgba(19,29,43,.78); --tip-edge:rgba(255,255,255,.15);',
-		'--tip-shadow:rgba(0,0,0,.32); --tip-ink:#f3f7ff; --tip-line:rgba(196,218,247,.21);',
-		'}',
-		'@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {',
-		'@media not all and (prefers-reduced-transparency:reduce) {',
-		'.tf-page .tf-mirror-tip {',
-		'background:linear-gradient(145deg,rgba(255,255,255,.12),transparent 52%),var(--tip-tint);',
-		'-webkit-backdrop-filter:blur(20px) saturate(155%); backdrop-filter:blur(20px) saturate(155%);',
-		'}',
-		'}',
-		'}',
-		'@media (prefers-contrast:more) or (forced-colors:active) {',
-		'.tf-page .tf-mirror-tip {',
-		'color:CanvasText; background:Canvas; border-color:CanvasText; box-shadow:none;',
-		'-webkit-backdrop-filter:none; backdrop-filter:none;',
-		'}',
-		'}',
+		'@media (forced-colors:active){.tf-page .tf-mirror-tip{border-color:CanvasText;box-shadow:none;}}',
 		'.tf-page .tf-tops-title{font-size:1.05rem;font-weight:650;line-height:1.5;}',
-		'.tf-page .tf-tops-subtitle,.tf-page .tf-tops-note{font-size:.78rem;color:var(--tf-dim);}',
+		'.tf-page .tf-tops-state,.tf-page .tf-tops-subtitle,.tf-page .tf-tops-note{font-size:.78rem;color:var(--tf-dim);}',
 		'.tf-page .tf-tops-badge{display:inline-block;border-radius:999px;background:var(--tf-chip);',
 		'color:var(--tf-dim);font-size:.73rem;font-weight:500;padding:.25rem .65rem;line-height:1.45;}',
 		'.tf-page .tf-tops-ready{color:var(--tf-tops-ok);background:var(--tf-area-up);}',
@@ -3095,7 +3106,7 @@ function injectCss() {
 		'.tf-page .tf-rate{display:flex;align-items:baseline;gap:.35rem;font-size:1.05rem;',
 		'font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums;}',
 		'.tf-page .tf-rate b{font-size:1.05rem;font-weight:600;}',
-		'.tf-page .tf-rate-arrow{font-size:1rem;}',
+		'.tf-page .tf-rate-arrow{display:block;flex:none;align-self:center;width:.9em;height:.9em;}',
 		'.tf-page .tf-rate-down .tf-rate-arrow,.tf-page .tf-rate-down b{color:var(--tf-down);}',
 		'.tf-page .tf-rate-up .tf-rate-arrow,.tf-page .tf-rate-up b{color:var(--tf-up);}',
 		'.tf-page .tf-hero-ctl small:empty{display:none;}',
@@ -3315,9 +3326,9 @@ function injectCss() {
 		 * what "NetEase…" next to a wide 总量 column was. */
 		'.tf-page .tf-app-name{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
 		'.tf-page .tf-service-group .tf-app-name{flex:0 1 auto;}',
-		'.tf-page .tf-disclose{width:16px;height:22px;flex:0 0 16px;padding:0;border:0;',
-		'background:transparent;color:var(--tf-dim);cursor:pointer;font-size:1rem;line-height:1;}',
-		'.tf-page .tf-disclose[aria-expanded="true"]{transform:rotate(90deg);}',
+		'.tf-page button.tf-disclose{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1.25rem;',
+		'width:1.25rem;height:1.5rem;min-height:0;padding:0;margin:0;border:0;box-shadow:none;',
+		'background:none;color:var(--tf-dim);cursor:pointer;}',
 		'.tf-page .tf-disclose:focus-visible{outline:2px solid var(--tf-down);border-radius:3px;}',
 		'.tf-page .tf-domain-child>.tf-app{padding-left:2rem;}',
 		'.tf-page .tf-domain-child .tf-app-name{color:var(--tf-dim);font-size:.82rem;}',
@@ -3360,10 +3371,8 @@ function injectCss() {
 		'.tf-page .tf-range{display:inline-flex;align-items:center;font-family:inherit;',
 		'text-align:left;',
 		'-webkit-appearance:none;appearance:none;min-width:9.5rem;',
-		'height:2.05rem;padding:0 2.05rem 0 .9rem;font-size:.82rem;line-height:2.05rem;',
-		'color:var(--tf-fg);background-color:var(--tf-chip);',
-		'background-image:url("' + CHEVRON('#6b7c8c') + '");',
-		'background-repeat:no-repeat;background-position:right .72rem center;background-size:.95rem;',
+		'height:2.05rem;padding:0 .7rem 0 .9rem;gap:.35rem;font-size:.82rem;line-height:2.05rem;',
+		'color:var(--tf-fg);background:var(--tf-chip);',
 		'border:1px solid var(--tf-line);border-radius:999px!important;box-shadow:none;cursor:pointer;',
 		'transition:background-color .15s,border-color .15s,box-shadow .15s;}',
 		'.tf-page .tf-dd{position:relative;display:inline-flex;}',
@@ -3416,7 +3425,6 @@ function injectCss() {
 		'--tf-shadow:0 6px 22px rgba(0,0,0,.35);',
 		'--tf-down:#55c7ff;--tf-up:#42d993;--tf-tops-ok:#66deb0;',
 		'--tf-area-down:rgba(85,199,255,.18);--tf-area-up:rgba(66,217,147,.15);}',
-		darkOf('.tf-range') + '{background-image:url("' + CHEVRON('#a9b6c2') + '");}',
 		/* Layout by width rather than by device: the cards stack as soon as they
 		 * cannot both fit, and the two columns a phone cannot spare (the busiest
 		 * client and the device count) drop out there instead of squeezing the
