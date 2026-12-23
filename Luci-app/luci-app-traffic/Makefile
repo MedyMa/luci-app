@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-traffic
 PKG_VERSION:=2.0.1
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=Apache-2.0
 LUCI_PKGARCH:=all
 
@@ -16,7 +16,7 @@ define Build/Prepare/$(PKG_NAME)
 	find $(PKG_BUILD_DIR)/htdocs $(PKG_BUILD_DIR)/root/www -type d -exec chmod 0755 {} +
 	find $(PKG_BUILD_DIR)/htdocs $(PKG_BUILD_DIR)/root/www -type f -exec chmod 0644 {} +
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/uci-defaults/40_luci-traffic
-	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/traffic
+	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/traffic $(PKG_BUILD_DIR)/root/etc/init.d/traffic-boot
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/libexec/rpcd/luci.traffic
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/share/traffic/collector.sh
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/share/traffic/fetch-icons.sh
@@ -43,6 +43,7 @@ define Package/$(PKG_NAME)/prerm
 if [ -x /etc/init.d/traffic ]; then
     /etc/init.d/traffic stop >/dev/null 2>&1 || exit 1
     /etc/init.d/traffic disable >/dev/null 2>&1 || exit 1
+    [ ! -x /etc/init.d/traffic-boot ] || /etc/init.d/traffic-boot disable >/dev/null 2>&1 || exit 1
 fi
 # An incomplete legacy install can have a ledger but no retire helper.
 # Never remove such a ledger or move any CX0 guard away from its path.
@@ -80,6 +81,7 @@ define Package/$(PKG_NAME)/postinst
 if [ -z "$$IPKG_INSTROOT" ]; then
 	[ -f /etc/uci-defaults/40_luci-traffic ] && chmod 0755 /etc/uci-defaults/40_luci-traffic
 	[ -f /etc/init.d/traffic ] && chmod 0755 /etc/init.d/traffic
+	[ ! -x /etc/init.d/traffic-boot ] || /etc/init.d/traffic-boot enable >/dev/null 2>&1 || exit 1
 	[ -f /usr/libexec/rpcd/luci.traffic ] && chmod 0755 /usr/libexec/rpcd/luci.traffic
 	[ -f /usr/share/traffic/collector.sh ] && chmod 0755 /usr/share/traffic/collector.sh
 	rm -rf /tmp/luci-modulecache/ /var/luci-modulecache/

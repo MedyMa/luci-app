@@ -6,6 +6,7 @@ import stat
 
 READY = '/tmp/mtk-boot-ready'
 PREINIT = '/tmp/mtk-preinit-ok'
+FITRW_BOOT = '/tmp/traffic-fitrw-boot'
 APPROVAL = '/tmp/traffic-cx0/approved-boot'
 UNSETTLED = ('/tmp/.mtk-restore', '/tmp/mtk-nvme-reboot', '/tmp/mtk-upgrade-intent',
              '/tmp/mtk-restore-failed', '/tmp/mtk-pending', '/tmp/mtk-cleanup',
@@ -61,7 +62,7 @@ def mounts():
         target = fields[4]
         require(target not in (b'/overlay/upper', b'/overlay/work', b'/overlay/.fs_state',
                                b'/etc', b'/etc/config', b'/etc/traffic', b'/tmp/traffic-cx0',
-                               b'/tmp/mtk-boot-ready', b'/tmp/mtk-preinit-ok'))
+                               b'/tmp/mtk-boot-ready', b'/tmp/mtk-preinit-ok', b'/tmp/traffic-fitrw-boot'))
         if target not in (b'/', b'/overlay', b'/tmp'):
             continue
         require(target not in result and fields[5].split(b',')[0] == b'rw')
@@ -82,9 +83,16 @@ def proof():
     temp = entries[b'/tmp']
     require(temp[2:4] == ('/', 'tmpfs'))
     device = os.stat('/tmp').st_dev
-    pre = record(PREINIT, b'', (0o600, 0o644, 0o640), device)
-    done = record(READY, b'', (0o600, 0o644, 0o640), device)
     root = entries[b'/']
+    # Current stock fitrw boots have no vendor restore scripts. Require
+    # a distinct late-boot witness and the full mount checks below. Never
+    # use it for NVMe or to complete a partial legacy pair.
+    if root[3] == 'overlay' and absent(PREINIT) and absent(READY):
+        pre = 'stock-fitrw'
+        done = record(FITRW_BOOT, (boot + '\n').encode('ascii'), (0o600,), device)
+    else:
+        pre = record(PREINIT, b'', (0o600, 0o644, 0o640), device)
+        done = record(READY, b'', (0o600, 0o644, 0o640), device)
     if root[3] == 'overlay':
         overlay = entries[b'/overlay']
         require(root[2] == '/' and root[4] == 'overlayfs:/overlay'
