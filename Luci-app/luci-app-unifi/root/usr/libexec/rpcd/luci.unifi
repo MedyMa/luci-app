@@ -14,6 +14,7 @@ from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL,
                    contact_record, endpoint, firmware_version, inform_mac, inform_receipt, local, locked,
                    recover_pairing, recovery_requested, rejected_pairing, run, state_for)
 import direct_wifi
+import luci_gateway
 from direct_wifi import network_interfaces, provision_uplinks, ubus
 from luci_signal import radio_signals
 from luci_retries import confirm_mlo_samples, station_retries
@@ -32,11 +33,20 @@ from wired_host import status as wired_host_status
 from wlan import valid_wlan_id
 
 METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
+           "assist": {}, "gateway_info": {}, "gateway_change": {"action":"", "value":""},
            "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
            "set_model": {"mac": "", "previous": "", "model": "", "revision": ""}, "recover_adoption": {"url": "", "mac": ""}}
-FLAGS = ("enabled", "wired_host", "auto_provision")
+FLAGS = ("enabled", "wired_host", "auto_provision", "npu_assist")
+ASSIST = "/etc/init.d/unifi-assist"
 OPTIONS = ("inform_url", "management_network", "provision_network", "firmware_version", "wlan_id")
 INIT = "/etc/init.d/be14-ucg"
+
+
+def assist():
+    if not settings()["npu_assist"]:
+        return {"enabled": False}
+    import luci_assist
+    return {"enabled": True, **luci_assist.cached()}
 
 
 def settings():
@@ -519,6 +529,8 @@ def configure(args):
     with locked(blocking=False):
         old = settings()
         previous = json.loads(args["previous"])
+        if isinstance(previous, dict) and "npu_assist" not in previous and "npu_assist" not in change:
+            previous["npu_assist"] = change["npu_assist"] = old["npu_assist"]
         # An open tab from the previous release has no dedicated uplink field.
         if isinstance(previous, dict) and "provision_network" not in previous and "provision_network" not in change:
             previous["provision_network"] = change["provision_network"] = old["provision_network"]
@@ -531,7 +543,9 @@ def configure(args):
             def uci(*cmd):
                 run(["/sbin/uci", "-t", delta, *cmd])
             for key in OPTIONS + FLAGS:
-                if change[key] != old[key]:
+                if key == "npu_assist" and old[key] and change[key] is False:
+                    uci("delete", "be14_ucg.main.npu_assist")
+                elif change[key] != old[key]:
                     value = str(int(change[key])) if key in FLAGS else change[key]
                     uci("set", "be14_ucg.main." + key + "=" + value)
             if old["sections"] != change["sections"]:
@@ -543,8 +557,14 @@ def configure(args):
                 uci("commit", "be14_ucg")
     # procd reconciles instances from the current UCI config, even if a later save won the race.
     try:
-        run([INIT, "enable"])
-        run([INIT, "reload"])
+        if change["npu_assist"] != old["npu_assist"] or change == old:
+            # apk upgrades can skip registration of a newly added init script.
+            if change["npu_assist"]:
+                run([ASSIST, "enable"])
+            run([ASSIST, "reload"])
+        if any(change[k] != old[k] for k in old if k != "npu_assist") or change == old:
+            run([INIT, "enable"])
+            run([INIT, "reload"])
     except (OSError, subprocess.SubprocessError):
         return {"error": "service", "saved": True, "inform_url": change["inform_url"]}
     return {"saved": True, "inform_url": change["inform_url"]}
@@ -594,6 +614,12 @@ if __name__ == "__main__":
                 result = status(request.get("radio_details") is True, request.get("client_details") is True)
             elif sys.argv[2] == "station_hints":
                 result = station_hints()
+            elif sys.argv[2] == "assist":
+                result = assist()
+            elif sys.argv[2] == "gateway_info":
+                result = luci_gateway.describe()
+            elif sys.argv[2] == "gateway_change":
+                result = luci_gateway.change(request["action"],request["value"])
             elif sys.argv[2] == "direct_info":
                 result = direct_wifi.info()
             elif sys.argv[2] == "direct_apply":

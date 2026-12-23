@@ -1,0 +1,398 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only, opt-in local observations. Never append these bytes to Inform."""
+
+import contextlib
+import fcntl
+import ipaddress as ip
+import json
+import os
+import re
+import runpy
+import signal
+import subprocess
+import tempfile
+import time
+from collections import defaultdict
+from pathlib import Path
+
+TRAFFIC = Path("/tmp/traffic/window.json")
+DPDK = "/usr/libexec/rpcd/luci.dpdk"
+CACHE = Path("/var/run/unifi-assist.json")
+INTERVAL = 15
+
+ERRORS = (
+    ValueError,
+    OSError,
+    KeyError,
+    TypeError,
+    IndexError,
+    AttributeError,
+    OverflowError,
+    ImportError,
+    RecursionError,
+    subprocess.SubprocessError,
+)
+
+
+def count(n):
+    if type(n) is not int or not 0 <= n < 2**53:
+        raise ValueError("invalid counter")
+    return n
+
+
+def mac(value):
+    if (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-fA-F][02468aAcCeE](?::[0-9a-fA-F]{2}){5}", value)
+        and value != "00:00:00:00:00:00"
+    ):
+        return value.lower()
+    return None
+
+
+def label(value):
+    if isinstance(value, str) and 0 < len(value) <= 96 and value.isprintable():
+        return value.strip()
+    return ""
+
+
+def window(data, now, tick):
+    """Use a single reconciled Traffic interval. Repeated polls never accrue bytes."""
+    start, end, expires, ms, stamp, up, down = (
+        count(data[k])
+        for k in (
+            "start",
+            "end",
+            "expires",
+            "interval_ms",
+            "sample_mono_ms",
+            "up",
+            "down",
+        )
+    )
+    rows = data["rows"]
+    age = tick - stamp
+    if (
+        count(data["schema"]) != 1
+        or data["source"] != "conntrack"
+        or data["coverage"] not in ("observed", "limited")
+        or not 0 < start < end <= now < expires
+        or not 0 < stamp <= tick
+        or not 0 < ms <= 300000
+        or abs((end - start) * 1000 - ms) > 2000
+        or age >= min(90000, (expires - end) * 1000)
+        or abs((now - end) * 1000 - age) > 3000
+        or not isinstance(rows, list)
+        or len(rows) > 49
+    ):
+        raise ValueError("expired or unsupported interval")
+    sums = [0, 0]
+    unattributed = 0
+    owners = {}
+    for row in rows:
+        a, b = count(row["up"]), count(row["down"])
+        sums[0] += a
+        sums[1] += b
+        owner = mac(row.get("mac"))
+        if not owner or row.get("evidence") in ("overflow", "unconfirmed"):
+            unattributed += a + b
+            continue
+        item = owners.setdefault(
+            owner,
+            {
+                "up": 0,
+                "down": 0,
+                "apps": defaultdict(int),
+                "name": label(row.get("device")),
+            },
+        )
+        item["up"] += a
+        item["down"] += b
+        # No websites, destinations or exported DPI IDs. Never invent an app from port 443.
+        app = (
+            label(row.get("application"))
+            if row.get("evidence") in ("client_dns", "flow_hint", "label_only")
+            else ""
+        )
+        name = app or (
+            label(row.get("protocol")) if row.get("evidence") == "transport" else ""
+        )
+        item["apps"][name] += a + b
+    if sums != [up, down]:
+        raise ValueError("window totals disagree")
+    for obj in owners.values():
+        obj["apps"] = sorted(obj["apps"].items(), key=lambda x: -x[1])
+    stats = {
+        "ms": ms,
+        "end": end,
+        "remaining": min(
+            (expires - now) * 1000, (expires - end) * 1000 - age, 90000 - age
+        ),
+        "total": count(up + down),
+        "skipped": unattributed,
+        "limited": data["coverage"] != "observed",
+    }
+    # CT writeback is already included in total. An absent or damaged partition
+    # can never establish a hardware zero or invalidate application accounting.
+    with contextlib.suppress(*ERRORS):
+        proof = data["ct_sources"]
+        if count(proof["schema"]) == 1 and proof["coverage"] in ("observed", "partial"):
+            parts = [
+                tuple(
+                    count(proof[d][k]) for k in ("software", "ppe_written", "unknown")
+                )
+                for d in ("up", "down")
+            ]
+            if list(map(sum, parts)) == sums:
+                stats["writeback"] = sum(p[1] for p in parts)
+    return stats, owners
+
+
+def command(*args):
+    data = json.loads(
+        subprocess.check_output(
+            ["/sbin/ip", "-j", *args], timeout=1, stderr=subprocess.DEVNULL
+        )
+    )
+    if not isinstance(data, list) or len(data) > 4096:
+        raise ValueError("unexpected address table")
+    return data
+
+
+def addresses():
+    return [
+        ip.ip_interface((r["local"], r["prefixlen"]))
+        for link in command("addr", "show", "dev", "br-lan")
+        for r in link["addr_info"]
+        if r.get("scope") == "global" and r["prefixlen"] > 0
+    ]
+
+
+def bindings():
+    return routes(
+        command("neigh", "show", "dev", "br-lan"),
+        command("-6", "route", "show", "dev", "br-lan"),
+    )
+
+
+def routes(neighbours, entries):
+    direct, delegated = {}, {}
+    for row in neighbours:
+        hw = mac(row.get("lladdr"))
+        if hw and set(row.get("state", [])) & {
+            "REACHABLE",
+            "DELAY",
+            "STALE",
+            "PROBE",
+            "PERMANENT",
+        }:
+            addr = ip.ip_address(row["dst"])
+            if direct.setdefault(addr, hw) != hw:
+                direct[addr] = None
+    for route in entries:
+        dst = route.get("dst")
+        if not dst or dst == "default":
+            continue
+        net = ip.ip_network(dst)
+        if net.version != 6 or net.prefixlen < 32 or net.is_link_local:
+            continue
+        # A more specific on-link or unresolved route blocks an enclosing delegation.
+        via = ip.ip_address(route["gateway"]) if "gateway" in route else None
+        hw = direct.get(via) if via and via.is_link_local else None
+        if delegated.setdefault(net, hw) != hw:
+            delegated[net] = None
+    return direct, delegated
+
+
+def owner_for(address, table):
+    direct, prefixes = table
+    if address in direct:
+        return direct[address]
+    if address.version == 6:
+        best = max(
+            (n for n in prefixes if address in n),
+            key=lambda n: n.prefixlen,
+            default=None,
+        )
+        return prefixes.get(best)
+    return None
+
+
+def sample(api, mode, pid, lan):
+    # Reuse the installed DPDK verifier and load guards. Never start its
+    # monitor, change firmware, arm PS/RX or contend for an active window.
+    if mode == "monitor":
+        record = api["current_sample"](pid, local=True)
+        if not record or count(record["age_ms"]) > 3000:
+            raise ValueError("no current monitor sample")
+        return record["stats"]["ppe_delta"], record["client_bytes"]
+    if mode != "normal" or not lan:
+        raise ValueError("no local observation")
+    load_at = time.monotonic()
+    load = api["live_load"]()
+    with open(api["PPE_WINDOW"], encoding="ascii") as stream:
+        fcntl.ioctl(stream, 0x5277)
+        time.sleep(1)
+        raw = stream.read(196609)
+    split = {}
+    report = api["ppe_window"](
+        raw,
+        load,
+        lan,
+        flow={"enabled": False, "rule_bank": ""},
+        client_bytes=split,
+        load_at=load_at,
+        stopping=lambda: False,
+    )
+    return report, split
+
+
+def hardware(report, split, before, after, lan):
+    ms, npu, cpu, records, total, skipped, unknown, missed = (
+        count(report[k])
+        for k in (
+            "ms",
+            "npu",
+            "cpu",
+            "records",
+            "total",
+            "skipped",
+            "unknown",
+            "missed",
+        )
+    )
+    if (
+        not 0 < ms <= 5000
+        or npu + cpu != records
+        or records > 1024
+        or len(split) > 1024
+        or report["lan"] is not True
+        or (report.get("cx0_disabled") and npu)
+    ):
+        raise ValueError("invalid PPE sample")
+    clients = {}
+    rest = total - skipped - unknown
+    omitted = skipped + unknown
+    for raw, pair in split.items():
+        addr = ip.ip_address(raw)
+        up, down = map(count, pair)
+        rest -= up + down
+        owner = owner_for(addr, before)
+        if (
+            not owner
+            or owner != owner_for(addr, after)
+            or not any(addr in iface.network for iface in lan)
+            or any(addr == iface.ip for iface in lan)
+        ):
+            omitted += up + down
+            continue
+        values = clients.setdefault(owner, [0, 0])
+        values[0] += up
+        values[1] += down
+    if rest:
+        raise ValueError("PPE totals disagree")
+    return {
+        "ms": ms,
+        "npu": npu,
+        "cpu": cpu,
+        "skipped": omitted,
+        "missed": missed,
+    }, clients
+
+
+def observe(api):
+    mode, pid = api["service"]()
+    lan = addresses()
+    before = bindings()
+    report, split = sample(api, mode, pid, lan)
+    if api["service"]() != (mode, pid) or addresses() != lan:
+        raise ValueError("topology changed")
+    return hardware(report, split, before, bindings(), lan)
+
+
+def boottime():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+
+
+def snapshot(api):
+    out = {"stamp": boottime()}
+    traffic = {}
+    counters = {}
+    if api:
+        with contextlib.suppress(*ERRORS):
+            out["hardware"], counters = observe(api)
+    with contextlib.suppress(*ERRORS):
+        with TRAFFIC.open("rb") as stream:
+            raw = stream.read(56001)
+        if len(raw) <= 56000:
+            out["traffic"], traffic = window(
+                json.loads(raw), int(time.time()), boottime()
+            )
+    for owner, pair in counters.items():
+        traffic.setdefault(owner, {})["ppe"] = pair
+    rows = sorted(
+        traffic.items(),
+        key=lambda pair: -(pair[1].get("up", 0) + pair[1].get("down", 0)),
+    )
+    out["devices"] = [dict(mac=hw, **data) for hw, data in rows[:64]]
+    out["truncated"] = len(rows) > 64
+    return out
+
+
+def cached():
+    with contextlib.suppress(*ERRORS):
+        with CACHE.open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return {}
+        result = json.loads(raw)
+        age = boottime() - count(result.pop("stamp"))
+        if not 0 <= age < 2 * INTERVAL * 1000:
+            return {}
+        result["age_ms"] = age
+        if "traffic" in result and count(result["traffic"]["remaining"]) <= age:
+            del result["traffic"]
+            result["devices"] = [
+                {"mac": r["mac"], "ppe": r["ppe"]}
+                for r in result["devices"]
+                if "ppe" in r
+            ]
+        return result
+    return {}
+
+
+def publish(data):
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=CACHE.parent, prefix=".uf-assist-", delete=False
+    ) as stream:
+        try:
+            json.dump(
+                data, stream, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
+            stream.close()
+            os.replace(stream.name, CACHE)
+        finally:
+            Path(stream.name).unlink(missing_ok=True)
+
+
+def stop(*_):
+    raise SystemExit
+
+
+def worker():
+    signal.signal(signal.SIGTERM, stop)
+    api = None
+    with contextlib.suppress(*ERRORS):
+        # Same router's installed DPDK helper. Use only observation functions.
+        api = runpy.run_path(DPDK)
+    try:
+        while True:
+            start = time.monotonic()
+            publish(snapshot(api))
+            time.sleep(max(1, INTERVAL - (time.monotonic() - start)))
+    finally:
+        CACHE.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    worker()

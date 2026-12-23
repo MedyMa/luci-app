@@ -733,3 +733,141 @@ msgstr "无线数据暂不可用"
 
 msgid "Wi-Fi download / upload"
 msgstr "无线下载 / 上传"
+
+msgid "Internet usage and applications"
+msgstr "互联网用量与应用统计"
+
+msgid "Could not apply changes. Check the R4 uplink, PassWall and local Wi-Fi settings."
+msgstr "应用失败，请检查 R4 上联、PassWall 和本地无线配置。"
+
+msgid "A Wi-Fi change is waiting for confirmation. It will roll back automatically."
+msgstr "无线切换正在等待确认，超时将自动回退。"
+
+msgid "Use UCG Default for all three local Wi-Fi networks"
+msgstr "三个本地 Wi-Fi 使用 UCG 的 Default 网络"
+
+msgid "Clients use 192.168.1.x and UCG accounting. No VLAN or VPN is required. Without a VPN policy, clients bypass R4 PassWall."
+msgstr "终端将获取 192.168.1.x 地址，由 UCG 统计流量。无需新建 VLAN 或 VPN。未配置回送策略时，流量不经过 R4 的 PassWall。"
+
+msgid "Requires three local R4 radios on LAN, a native UCG uplink and no controller provisioning."
+msgstr "需使用 R4 本地三频无线、直连 UCG 的原生上联，并关闭控制器下发。"
+
+msgid "PPE enabled"
+msgstr "PPE 已启用"
+
+msgid "PPE unavailable"
+msgstr "PPE 不可用"
+
+msgid "NPU ready"
+msgstr "NPU 已就绪"
+
+msgid "NPU unavailable"
+msgstr "NPU 不可用"
+
+msgid "WireGuard runs in software"
+msgstr "WireGuard 由软件处理"
+
+msgid "Recent WireGuard handshake"
+msgstr "WireGuard 近期握手成功"
+
+msgid "Waiting for a UCG handshake"
+msgstr "等待 UCG 握手"
+
+msgid "Return tunnel stopped"
+msgstr "回送隧道已停止"
+
+msgid "Disconnect PassWall return"
+msgstr "断开 PassWall 回送"
+
+msgid "Optional PassWall return"
+msgstr "配置 PassWall 回送（可选）"
+
+msgid "Remove the UCG policy first. Stop the R4 tunnel and forget the paired public key?"
+msgstr "请先移除 UCG 回送策略。确定停止 R4 隧道并删除配对的客户端公钥吗？"
+
+msgid "Pair and start"
+msgstr "配对并启动"
+
+msgid "Enter the UCG client public key only."
+msgstr "仅填写 UCG 客户端公钥。"
+
+msgid "Create one UCG WireGuard client in Manual mode. Generate keys on the UCG."
+msgstr "在 UCG 新建一个 WireGuard 客户端，选择手动配置，在 UCG 上生成密钥对。"
+
+msgid "Public Server Key"
+msgstr "R4 服务端公钥（Public Server Key）"
+
+msgid "UCG client public key"
+msgstr "UCG 客户端公钥（Public Key）"
+
+msgid "Select only the intended client devices on the UCG. Exclude the R4 and avoid routing the entire Default network into the tunnel. IPv4 only."
+msgstr "仅在 UCG 上选择需要回送的终端。请排除 R4，避免将整个 Default 网络送进隧道。仅支持 IPv4。"
+
+msgid "Applying configuration changes…"
+msgstr "正在应用配置…"
+
+msgid "Waiting for the radios and management connection. Retry or allow automatic rollback."
+msgstr "等待无线和管理连接恢复。请重试或等待超时自动回退。"
+
+msgid "Check client access. Automatic rollback in %ds."
+msgstr "请确认设备能正常上网。%d 秒后将恢复原设置。"
+
+msgid "Revert now"
+msgstr "立即回退"
+
+msgid "Keep changes"
+msgstr "保留更改"
+
+msgid "Gateway"
+msgstr "网关联动"
+
+msgid "Switch Wi-Fi to UCG Default?"
+msgstr "将 Wi-Fi 切换到 UCG Default？"
+
+msgid "Restore Wi-Fi to R4 LAN?"
+msgstr "将 Wi-Fi 恢复到 R4 LAN？"
+
+msgid "Switch to Default"
+msgstr "切换到 Default"
+
+msgid "Restore R4 LAN"
+msgstr "恢复 R4 LAN"
+
+msgid "Check Wi-Fi connectivity"
+msgstr "检查 Wi-Fi 连接"
+
+msgid "Disconnect"
+msgstr "断开连接"
+
+msgid "Devices on all three bands will reconnect. Use wired or remote management."
+msgstr "三个频段的设备都将重连。请使用有线或远程管理。"
+
+msgid "Traffic bypasses PassWall unless a return policy is set on the UCG."
+msgstr "未配置 UCG 回送策略时，流量不经过 PassWall。"
+
+msgid "Confirm within 100 seconds."
+msgstr "请在 100 秒内确认。"
+
+msgid "Otherwise, the previous settings will be restored."
+msgstr "超时将自动恢复原设置。"
+
+msgid "Wi-Fi link"
+msgstr "无线连接"
+
+msgid "VPN policy"
+msgstr "分流策略"
+
+msgid "Timeout"
+msgstr "限时确认"
+
+msgid "Automatic rollback if not confirmed in 100 seconds."
+msgstr "100 秒内未确认，将自动恢复原设置。"
+
+msgid "NPU-assisted traffic statistics"
+msgstr "启用 NPU 辅助统计"
+
+msgid "The R4 uses PPE samples and verified NPU calculations. Traffic identifies applications locally."
+msgstr "R4 使用 PPE 采样和 NPU 辅助计数，Traffic 在本地识别应用。"
+
+msgid "Includes wired clients. Does not send application usage to the UCG or change routing."
+msgstr "包含有线设备。应用用量仅在本机统计，不上传至 UCG，不改变网络路由。"
