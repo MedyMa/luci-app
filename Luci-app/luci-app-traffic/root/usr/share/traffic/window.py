@@ -221,8 +221,11 @@ def publish(mode, interval):
             if kind == 'overflow':
                 combine(omitted, values)
                 continue
-            owner = current.get(address(ip))
-            prior = old.get(address(ip))
+            # owners() already validated and expanded every current key.
+            # Only compact or unknown addresses need another parse.
+            client = ip if ip in current else address(ip)
+            owner = current.get(client)
+            prior = old.get(client)
             confirmed = owner and prior and prior[0] == owner[0]
             hw, device, wifi = owner if confirmed else (None, None, None)
             if confirmed and prior[2] != wifi:

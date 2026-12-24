@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional per-round enrichment. Never owns a byte counter."""
 from contextlib import ExitStack, contextmanager
-import base64
-import datetime
 import errno
 import fcntl
 import glob
@@ -110,7 +108,7 @@ def affiliates(dev, now, stations):
             if owner and result.get(owner, owner) == owner}
 
 
-def devices(dev, now, neighbours=None):
+def devices(dev, now, neighbours=None, dump=''):
     current, leases, names, aliases = {}, {}, {}, {}
     # UCI static hosts are metadata only. Never contact a DNS server.
     static = {}
@@ -134,8 +132,12 @@ def devices(dev, now, neighbours=None):
                 add(current, address(row[0]), mac(row[3]))
         except (IndexError, ValueError):
             continue
-    for line in command('ip', '-6', 'neigh', 'show', 'dev', dev).splitlines():
+    shared = dump.startswith('dump:')
+    ndp = dump[5:] if shared else command('ip', '-6', 'neigh', 'show', 'dev', dev)
+    for line in ndp.splitlines():
         row = line.split()
+        if shared and (len(row) < 5 or row[1] != 'dev' or row[2] != dev):
+            continue
         try:
             if 'lladdr' in row and not {'FAILED', 'INCOMPLETE', 'NOARP'}.intersection(row):
                 add(current, address(row[0]), mac(row[row.index('lladdr')+1]))
@@ -247,6 +249,11 @@ def tail(path, cursor):
 
 
 def adguard(records, now):
+    if not records:
+        return
+    import base64
+    import datetime
+
     for line in records:
         try:
             if len(line) > 65536:
@@ -844,6 +851,28 @@ def scope_hosts(directory, rows, state, now):
         pending[key] = (host, until)
     if not pending:
         return
+    ids = None
+    for key, (host, until) in pending.items():
+        name = '|'.join(key)
+        old = previous.get(name)
+        if old and old[0] == until:
+            ident = old[1]
+        else:
+            # Read the delta once, only if an observation needs a new binding.
+            if ids is None:
+                ids = flow_ids(directory, pending)
+            if key not in ids:
+                continue
+            ident = ids[key]
+        if name not in saved and len(saved) >= 8192:
+            continue
+        saved[name] = [until, ident]
+        if ident:
+            src, dst, sp, dp = key
+            yield src, host, dst, sp, dp, ident
+
+
+def flow_ids(directory, pending):
     ids = {}
     try:
         with open(directory + '/flow.delta') as stream:
@@ -859,26 +888,12 @@ def scope_hosts(directory, rows, state, now):
                         continue
                 key = (src, dst, fields[3], fields[5])
                 if key in pending:
+                    # Two lifetimes with the same tuple in this scan are ambiguous.
                     ident = fields[7] if len(fields) == 8 else 'legacy'
                     add(ids, key, ident)
     except OSError:
         ids.clear()
-    for key, (host, until) in pending.items():
-        name = '|'.join(key)
-        old = previous.get(name)
-        if old and old[0] == until:
-            ident = old[1]
-        elif key in ids:
-            # Two lifetimes with the same tuple in this scan are ambiguous.
-            ident = ids[key]
-        else:
-            continue
-        if name not in saved and len(saved) >= 8192:
-            continue
-        saved[name] = [until, ident]
-        if ident:
-            src, dst, sp, dp = key
-            yield src, host, dst, sp, dp, ident
+    return ids
 
 
 def dual_stack_dns(rows, neighbours, state, conflicts, now):
@@ -920,7 +935,7 @@ def dual_stack_dns(rows, neighbours, state, conflicts, now):
     return aliases
 
 
-def enrich(directory, mode, dev, agh, log, limit):
+def enrich(directory, mode, dev, agh, log, limit, dump=''):
     os.umask(0o077)
     now = time.time()
     path = directory + '/identity.json'
@@ -937,7 +952,7 @@ def enrich(directory, mode, dev, agh, log, limit):
     if read(control) != [dev, mode, token]:
         save(control, [dev, mode, token])
     neighbours = {}
-    clients = devices(dev, now, neighbours)
+    clients = devices(dev, now, neighbours, dump)
     old = state.get('clients', {})
     # Keep previous owners through short gaps in neighbour visibility.
     old = {ip: item for ip, item in old.items() if now < item[1] <= now + 600}
@@ -995,7 +1010,7 @@ def enrich(directory, mode, dev, agh, log, limit):
     rules = cx0(directory, receipt, guards=(BOOT_GUARD, HARD_FAULT))
     write(directory+'/cx0.tsv', rules)
     write(directory+'/dnsmap.tsv', scoped)
-    print(json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':')))
+    return json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':'))
 
 
 if __name__ == '__main__':
@@ -1003,4 +1018,19 @@ if __name__ == '__main__':
         if not retire():
             sys.exit('traffic: guard busy or incomplete, check preserved state before reinstall')
         sys.exit(0)
-    enrich(*sys.argv[1:])
+    started = time.monotonic()
+    receipt = enrich(*sys.argv[1:7], dump=os.environ.pop('TRAFFIC_NEIGH6', ''))
+    prefix = ''
+    if len(sys.argv) == 9 and sys.argv[7] == '--idle-window':
+        # Leave a full two seconds for the standalone helper if enrichment
+        # was slow. Never retry a partially published window for this tick.
+        if time.monotonic() - started < .75:
+            try:
+                from window import publish
+                os.chdir(sys.argv[1])
+                publish(sys.argv[2], int(sys.argv[8]))
+            except Exception:
+                prefix = 'failed:'
+            else:
+                prefix = 'window:'
+    print(prefix + receipt)

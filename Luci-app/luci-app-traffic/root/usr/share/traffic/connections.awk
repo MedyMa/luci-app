@@ -13,6 +13,8 @@ function subtract(a,b,    i,j,v,borrow,out,order) {
     return out=="" ? "0" : out
 }
 function diff(a,b) {
+    # Prefix both strings: numeric equality rounds distinct u64 counters.
+    if(("x" a)==("x" b))return 0
     # Only the delta is numeric. Both inputs fit exactly below 16 digits.
     if(length(a)<=15 && length(b)<=15 && dec(a) && dec(b))return a-b
     return subtract(a,b)+0
@@ -28,12 +30,15 @@ function fits(total,sw,ppe) {
 function split_credit(    prior,x,s1,s2,h1,h2,good) {
     sw1=sw2=hw1=hw2=0
     if(!fields_src && !(key in tags))return
-    prior=tags[key]; delete tags[key]
     if(fields_src!=5 || srcver!="1" || nids!=1 || nzones>1 || id=="0" || !dec(id) ||
        nt!=2 || npt!=2 || !fits(b1,so,ho) || !fits(b2,sr,hr) || stale) {
-        rejected++; return
+        delete tags[key]; rejected++; return
     }
     tagged++
+    # Only bypass the delta checks on an entirely unchanged credit.
+    # A late PPE write on an idle flow must still be reconciled.
+    if(!d1 && !d2 && (key in tags) && tags[key]==(so ":" sr ":" ho ":" hr))return
+    prior=tags[key]
     good=source_window && (!(key in prev1) || when[key]==previous_mono || (key in observed))
     if(!(key in prev1) && cmp(id,high)>0 && have_tags && !migration)prior="0:0:0:0"
     tags[key]=so ":" sr ":" ho ":" hr
@@ -64,18 +69,27 @@ function closed_key() {
     return id "|" $1 "|" $4 "|" src "|" dst "|" zone "|" (($4==6 || $4==17)?sport "|" dport:"|")
 }
 function restore_closed(n,    i,v,t) {
+    if(have_cursor) { bad=1; return }
     cursor=f[2]+0; have_cursor=1
+    closed_line=line; oldest=cursor
     for(i=3;i<=n;i++) {
-        if(i>4098 || split(f[i],v,"[|]")!=9 || !dec(v[1]) || !dec(v[2]) ||
+        if(i>4098 || split(f[i],v,"|")!=9 || !dec(v[1]) || !dec(v[2]) ||
            v[1]+0>cursor || cursor-v[1]>=4096 || !proto_num(v[4])) { bad=1; return }
         t="id:" v[2]
         if(t in retired) { bad=1; return }
         retired[t]=substr(f[i],length(v[1])+2); closed_at[t]=v[1]+0
+        if(closed_at[t]<oldest)oldest=closed_at[t]
     }
 }
 function save_closed(    current,t,bound,forgotten) {
     current=ring?ring_seq:cursor
     bound=ring?capacity:4096
+    # An idle ring can still hold thousands of records. Reuse the validated
+    # row only if neither the cursor nor the retention boundary changed it.
+    if(have_cursor && current==cursor && oldest>current-bound && !received) {
+        print closed_line > newst
+        return
+    }
     printf "@closed\t%.0f",current > newst
     for(t in retired) {
         if(closed_at[t]>current-bound)
@@ -173,6 +187,10 @@ function save(k,    confirmed,extra) {
     saved++
 }
 BEGIN {
+    # Ignore unrelated proc tokens without walking the entire decoder.
+    # Bare names of known fields still go through malformed-input checks.
+    fields=split("src dst sport dport bytes packets bytes_total packets_total traffic_id zone zone-orig ct_src sw_orig sw_reply ppe_orig ppe_reply closed_seq",names," ")
+    for(i=1;i<=fields;i++)tracked[names[i]]=1
     lossy["icmp"]=1; lossy["icmpv6"]=58; lossy["gre"]=47
     lossy["dccp"]=33; lossy["sctp"]=132; lossy["udplite"]=136
     protocol["tcp"]=6; protocol["udp"]=17
@@ -251,12 +269,13 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         # Avoid rebuilding an associative array for every token. Preserve
         # the strict duplicate and malformed-field checks on unusual input.
         t=$i; pos=index(t,"=")
+        field=pos?substr(t,1,pos-1):t
+        if(!(field in tracked))continue
         if(pos) {
-            field=substr(t,1,pos-1); v=substr(t,pos+1); fields_t=2
+            v=substr(t,pos+1); fields_t=2
             if(index(v,"=")) { fields_t=split(t,a,"="); v=a[2] }
         } else {
-            if(t ~ /^[0-9]/ || t ~ /^\[/)continue
-            field=t; v=""; fields_t=1
+            v=""; fields_t=1
         }
         if(field=="src") { if(src=="")src=v; else rs=v }
         else if(field=="dst") { if(dst=="")dst=v; else rd=v }
@@ -268,17 +287,17 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         else if(field=="packets_total") { npt++; if(!uint(v))malformed=1; if(npt==1)tp1=v; else tp2=v }
         else if(field=="traffic_id") { nids+=fields_t==2?1:2; if(!uint(v))malformed=1; else id=v }
         else if(field=="zone" || field=="zone-orig") { nzones+=fields_t==2?1:2; if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=field=="zone-orig" } }
-        else if(field=="ct_src" || field=="sw_orig" || field=="sw_reply" || field=="ppe_orig" || field=="ppe_reply") {
+        else if(field=="closed_seq") {
+            if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
+            seq=v+0
+        }
+        else {
             fields_src+=fields_t==2?1:10
             if(field=="ct_src")srcver=v
             else if(field=="sw_orig")so=v
             else if(field=="sw_reply")sr=v
             else if(field=="ppe_orig")ho=v
             else hr=v
-        }
-        else if(field=="closed_seq") {
-            if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
-            seq=v+0
         }
     }
     if(nids>1 || nzones>1) { bad=1; next }
@@ -358,19 +377,11 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
     if(!seq && proto!="tcp" && proto!="udp")remember_terminal(key)
     if(!seq&&(key in live))next
     if(!(key in observed)&&++observed_count>65536) { bad=1; exit 2 }
-    # DNAT clients live in the reply source tuple. Keep the original connection
-    # identity for the baseline; only attribution uses the translated LAN end.
-    asrc=src; adst=dst; asp=sport; adp=dport
-    if(!lan(src)&&!lan(dst)) {
-        if(lan(rs)&&!(rs in self)) { adst=rs; adp=rsp }
-        else if(lan(rd)&&!(rd in self)) { asrc=rd; asp=rdp }
-    }
-    attribution=$1 "|" proto "|" asrc "|" asp "|" adst "|" adp suffix
-    d1=b1+0; d2=b2+0; dp1=p1+0; dp2=p2+0
-    elapsed=(key in when)&&when[key]>0?mono-when[key]:sample_dt
-    rate_ok=have_sample&&elapsed>0&&elapsed<=60000
+    # Packet baselines are persisted for compatibility and zone migration.
+    # Only byte deltas feed the ledger and the transferring connection count.
+    rate_ok=have_sample
     if(key in prev1) {
-        if(oldmode[key]!=""&&oldmode[key]!=mode) { d1=0; d2=0; dp1=0; dp2=0; rate_ok=0 }
+        if(oldmode[key]!=""&&oldmode[key]!=mode) { d1=0; d2=0; rate_ok=0 }
         else {
             d1=diff(b1,prev1[key]); d2=diff(b2,prev2[key])
             if(d1<0||d2<0) {
@@ -385,26 +396,40 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
                 }
                 rate_ok=0; resets++; stale=1
             }
-            dp1=uint(pp1[key])?diff(p1,pp1[key]):-1
-            dp2=uint(pp2[key])?diff(p2,pp2[key]):-1
         }
     } else {
         if(id=="")rate_ok=0
         if(migration||(id!=""&&cmp(id,floor_id)<=0)) {
-            d1=0; d2=0; dp1=0; dp2=0; rate_ok=0
+            d1=0; d2=0; rate_ok=0
             if(!migration)baseline_lost++
-        } else new_seen++
+        } else { d1=b1+0; d2=b2+0; new_seen++ }
     }
     split_credit()
     if(dec(id) && cmp(id,max_id)>0)max_id=id
     if(d1+d2>0) {
+        elapsed=(key in when)&&when[key]>0?mono-when[key]:sample_dt
+        rate_ok=rate_ok&&elapsed>0&&elapsed<=60000
+        # DNAT only affects attribution. Keep the original lifetime key
+        # for state and avoid resolving endpoints for idle connections.
+        asrc=src; adst=dst; attribution=key
+        from_lan=lan(src)
+        to_lan=from_lan && !(src in self) ? 0 : lan(dst)
+        if(!from_lan && !to_lan) {
+            if(!(rs in self) && lan(rs)) {
+                adst=rs; to_lan=1
+                attribution=$1 "|" proto "|" src "|" sport "|" rs "|" rsp suffix
+            } else if(!(rd in self) && lan(rd)) {
+                asrc=rd; from_lan=1
+                attribution=$1 "|" proto "|" rd "|" rdp "|" dst "|" dport suffix
+            }
+        }
         soft1+=sw1; soft2+=sw2; hard1+=hw1; hard2+=hw2
         other1+=d1-sw1-hw1; other2+=d2-sw2-hw2
         # Advance the original lifetime even when attribution is impossible.
         # Unknown directions are original/reply, never inferred WAN up/down.
         activity[key]=at
         observed_bytes+=d1+d2
-        client=(lan(asrc) && !(asrc in self)) || (lan(adst) && !(adst in self))
+        client=(from_lan && !(asrc in self)) || (to_lan && !(adst in self))
         if(conflict(src) || conflict(dst) || conflict(rs) || conflict(rd) ||
            (!client && !(src in self))) {
             unknown_orig+=d1; unknown_reply+=d2

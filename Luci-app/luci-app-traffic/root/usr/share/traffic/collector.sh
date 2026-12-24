@@ -530,7 +530,8 @@ identification_mode() {
 }
 
 identify() {
-    local dev result
+    local dev result neighbours=
+    WINDOW_DONE=0
     identification_mode
     CFG_QUERYLOG=
     CFG_DNSLOG=
@@ -546,11 +547,21 @@ identify() {
         [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
     fi
     dev=${ROUND_LAN_DEV:-$(detect_lan_dev)}
-    if result=$(TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
+    # Reuse the dump that produced the veto list. Keep large dumps out
+    # of execve and let the helper request a device-only view instead.
+    if [ -n "${ROUND_LAN_DEV:-}" ] && [ "$CFG_VETO6" != all ] && [ "${#NEIGH6_SNAPSHOT}" -le 32768 ]; then
+        neighbours="dump:$NEIGH6_SNAPSHOT"
+    fi
+    if result=$(TRAFFIC_NEIGH6="$neighbours" TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
         timeout 3 python3 -BS "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
-        "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX") && [ -n "$result" ]; then
+        "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" "$@") && [ -n "$result" ]; then
+        case "$result" in
+            window:*) WINDOW_DONE=1; result=${result#window:} ;;
+            failed:*) WINDOW_DONE=failed; result=${result#failed:} ;;
+        esac
         IDENTITY=$result
     else
+        WINDOW_DONE=failed
         IDENTITY='{"sources":[],"cx0":0,"unavailable":true}'
         : > "$STATE_DIR/dnsmap.tsv"
         : > "$STATE_DIR/devices.tsv"
@@ -1582,7 +1593,7 @@ classify() {
         if ((getline generation < epoch) > 0 && generation!="") {
             if ((getline l < pins)>0 && l==generation) {
                 while ((getline l < pins)>0) {
-                    split(l,f,"\t"); pinned[f[1]]=f[2]; strong[f[1]]=f[3]
+                    split(l,f,"\t"); pinned[f[1]]=f[2]; strong[f[1]]=f[3]; have_pins=1
                 }
                 close(pins)
             }
@@ -1612,8 +1623,10 @@ classify() {
         close(rules)
         while ((getline l < tot) > 0) { split(l, f, "\t"); up[f[1]] = f[2] + 0; dn[f[1]] = f[3] + 0 }
         close(tot)
-        while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0; cdown[f[1]]=f[3]+0; cup[f[1]]=f[4]+0 }
-        close(cli)
+        if (!acct) {
+            while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0; cdown[f[1]]=f[3]+0; cup[f[1]]=f[4]+0 }
+            close(cli)
+        }
         if ((getline l < rt) > 0) rb_total = l + 0        # router.tsv is a single running total
         close(rt)
         if ((getline l < st) > 0) { split(l, f, "\t"); m_c = f[1] + 0; m_g = f[2] + 0; k_b = f[3] + 0; k_o = f[4] + 0 }
@@ -1680,7 +1693,9 @@ classify() {
             else if (pair in hints) dom=hints[pair]
             if (!strong[$1] && (pair in hints) && hints[pair]!=dom) dom="-"
             if (generation!="" && k[8] ~ /^id:[0-9]+$/ && dom!="" &&
-                (strong[$1] || !(pair in indirect) || dom=="-")) pinned[$1]=dom
+                (strong[$1] || !(pair in indirect) || dom=="-")) {
+                pinned[$1]=dom; have_pins=1
+            }
             if (dom=="-") dom=""
             if (dom!="") {
                 # A catalogue label can agree across aliases without proving
@@ -1732,7 +1747,7 @@ classify() {
     END {
         if (generation!="") {
             print generation > nextpins
-            while ((getline l < active)>0) {
+            while (have_pins && (getline l < active)>0) {
                 # @closed alone can contain 2048 retired identities.
                 if (substr(l,1,1)=="@") continue
                 sep=index(l,"\t")
@@ -2452,7 +2467,8 @@ write_summary() {
         # Preserve the previous selection order, including ties. Index the
         # maximum in each block so large catalogues need no full rescan per row.
         awk -F'\t' -v acagg="$STATE_DIR/ac.agg" -v leases="$STATE_DIR/devices.tsv" \
-            -v top="$CFG_TOP_APPS" "$SUMMARY_AWK"'
+            -v top="$CFG_TOP_APPS" -v client_top="$CFG_TOP_CLIENTS" \
+            -v device_file="$STATE_DIR/device-totals.tsv" -v counters="$STATE_DIR/stat.tsv" "$SUMMARY_AWK"'
           function best_in(first,last,    p,best) {
               best=first
               for (p=first+1;p<=last;p++) if (val[p]>val[best]) best=p
@@ -2483,6 +2499,8 @@ write_summary() {
           {
               if ($1=="" || !amount($2) || !amount($3)) next
               t = $2 + $3
+              total_up += $2; total_down += $3
+              if ($1=="Other") other += t
               if (t <= 0) next
               n++; key[n] = $1; val[n] = t; upv[n] = $2; dnv[n] = $3
           }
@@ -2514,24 +2532,15 @@ write_summary() {
                   printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f,\"clients\":%.0f,\"top\":\"%s\",\"top_bytes\":%.0f%s}",
                          label(key[i]), dnv[i], upv[i], acn[key[i]], label(disp), wb, (key[i] in proto) ? ",\"proto\":1" : ""
               }
-          }' "$totals" 2>/dev/null
-        printf '],"clients":['
-        # same trick for the busiest clients
-        awk -F'\t' -v leases="$STATE_DIR/devices.tsv" -v top="$CFG_TOP_CLIENTS" "$SUMMARY_AWK"'
-          BEGIN {
-              while ((getline l < leases) > 0) {
-                  if (split(l, f, "\t")==4) lname[f[1]]=f[3]
-              }
-              close(leases)
+              # Reuse the same device names and validated application totals.
+              printf "],\"clients\":["
               n = 0
-          }
-          {
-              b = $2 + 0
-              if (b <= 0) next
-              n++; cip[n] = $1; cby[n] = b
-          }
-          END {
-              k = (n < top) ? n : top
+              while ((getline l < device_file) > 0) {
+                  if (split(l,f,"\t")!=2 || f[2]+0<=0) continue
+                  n++; cip[n]=f[1]; cby[n]=f[2]+0
+              }
+              close(device_file)
+              k = (n < client_top) ? n : client_top
               for (i = 1; i <= k; i++) {
                   m = i
                   for (j = i + 1; j <= n; j++) if (cby[j] > cby[m]) m = j
@@ -2541,26 +2550,18 @@ write_summary() {
                   if (i > 1) printf ","
                   printf "{\"ip\":\"%s\",\"name\":\"%s\",\"bytes\":%.0f}", label(cip[i]), label(disp), cby[i]
               }
-          }' "$STATE_DIR/device-totals.tsv" 2>/dev/null
-        printf '],"totals":{'
-        awk -F'\t' "$SUMMARY_AWK"'
-        {
-            if ($1=="" || !amount($2) || !amount($3)) next
-            up += $2; down += $3
-            if ($1 == "Other") ou += $2 + $3
-        } END {
-            printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f", down, up, ou
-        }' "$totals" 2>/dev/null
+              printf "],\"totals\":{\"down\":%.0f,\"up\":%.0f,\"other\":%.0f",total_down,total_up,other
+              # Legacy files may contain just one zero on the first line.
+              if ((getline l < counters)>0) {
+                  split(l,counts,"\t")
+                  for (i=1;i<=4;i++) if (!amount(counts[i])) counts[i]=0
+                  printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", counts[1],counts[2],counts[3],counts[4]
+              }
+              close(counters)
+          }' "$totals" 2>/dev/null || return 1
         [ -z "$client_bytes" ] || printf ',"client_bytes":%s' "$client_bytes"
         printf ',"router":%s' "$router"
         [ -z "$devices" ] || printf ',"client_count":%s' "$devices"
-        # The second field preserves legacy counters. New cross-client matches are forbidden.
-        # Older empty sessions stored four separate lines of zeroes.
-        awk -F'\t' "$SUMMARY_AWK"'NR == 1 {
-            for (i=1;i<=4;i++) if (!amount($i)) $i=0
-            printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4
-        }' \
-            "$STATE_DIR/stat.tsv" 2>/dev/null
         printf '}}\n'
     } > "$STATE_DIR/summary.json.new" 2>/dev/null \
         && mv -f "$STATE_DIR/summary.json.new" "$STATE_DIR/summary.json"
@@ -2640,16 +2641,29 @@ collect_rounds() {
         # window rather than two.
         iface_account
         poll_alerts
-        identify
-        resolve_names
         WINDOW_FILE=
         if [ "$WINDOW_OK" = 1 ] && (umask 077; : > "$STATE_DIR/window.tsv"); then
             WINDOW_FILE="$STATE_DIR/window.tsv"
         fi
         CLIENT_CT_OK=0
-        if classify; then CLIENT_CT_OK=$CT_CONTIGUOUS; fi
-        if [ "$CLIENT_CT_OK" != 1 ] || [ -z "$WINDOW_FILE" ] ||
-           ! timeout 2 python3 -BS "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; then
+        # The no-delta branch of classify needs no identity or DNS hints.
+        # Let the same interpreter publish its validated empty window.
+        if [ "$CT_CONTIGUOUS" = 1 ] && [ -n "$WINDOW_FILE" ] && [ ! -s "$STATE_DIR/flow.delta" ]; then
+            if classify; then
+                CLIENT_CT_OK=1
+                identify --idle-window "$CFG_INTERVAL"
+            else
+                identify
+            fi
+            resolve_names
+        else
+            identify
+            resolve_names
+            if classify; then CLIENT_CT_OK=$CT_CONTIGUOUS; fi
+        fi
+        if [ "$CLIENT_CT_OK" != 1 ] || [ -z "$WINDOW_FILE" ] || [ "$WINDOW_DONE" = failed ] ||
+           { [ "$WINDOW_DONE" != 1 ] &&
+             ! timeout 2 python3 -BS "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; }; then
             rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
         fi
         rm -f "$STATE_DIR/window.tsv"
