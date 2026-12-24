@@ -1170,7 +1170,7 @@ function makeChart(series, interval, stats) {
 
 	if (split) svg.appendChild(S('text', {
 		'x': W - pad.r / 2, 'y': (y(split) + y(top)) / 2, 'text-anchor': 'middle',
-		'class': 'tf-chart-tick', 'text': '//'
+		'class': 'tf-chart-break', 'text': '//'
 	}));
 
 	/* A smooth curve through the samples rather than a chain of straight
@@ -1272,7 +1272,7 @@ function makeChart(series, interval, stats) {
 			svg.appendChild(S('text', {
 				'x': Math.max(pad.l + 30, Math.min(W - pad.r - 30, mx)),
 				'y': my - 10, 'text-anchor': 'middle',
-				'class': 'tf-chart-tick', 'text': fmtRate(found.value)
+				'class': 'tf-peak-label', 'text': fmtRate(found.value)
 			}));
 		}
 		svg.appendChild(S('path', {
@@ -3270,7 +3270,7 @@ function injectCss() {
 		'.tf-page .tf-chart-legend .tf-lg-up i{background:var(--tf-up);}',
 		'.tf-page .tf-chart-svg{display:block;width:100%;height:auto;}',
 		'.tf-page .tf-chart-mesh{stroke:var(--tf-mesh);stroke-width:1;opacity:.78;}',
-		'.tf-page .tf-chart-tick{font-size:9px;fill:var(--tf-dim);}',
+		'.tf-page .tf-peak-label,.tf-page .tf-chart-break,.tf-page .tf-chart-tick{font-size:9px;fill:var(--tf-dim);}',
 		'.tf-page .tf-chart{position:relative;background:var(--tf-plot);border-radius:6px;padding:.35rem;}',
 		'.tf-page .tf-chart-empty{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);',
 		'text-align:center;color:var(--tf-dim);font-size:.85rem;pointer-events:none;}',

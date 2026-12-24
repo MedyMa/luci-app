@@ -41,7 +41,7 @@ available sources. Counters remain available when observations fail.
    complete fallback. The collector samples every `traffic.settings.interval`
    seconds (default 10). An optional bounded `/proc/net/nf_conntrack_closed`
    snapshot supplies final counters and short connections between scans.
-   On firmware with `/proc/net/nf_conntrack_closed_recent`, Traffic r13 and
+   On firmware with `/proc/net/nf_conntrack_closed_recent`, Traffic 2.0.1-r13 and
    later read the newest records first and stop at the last committed sequence. The
    initial scan establishes a baseline. A gap or ring overflow still reduces
    coverage, and an incomplete or out-of-order update cannot advance the cursor.
@@ -225,9 +225,9 @@ device and prefix are detected automatically. The package requires
 
 ## Versioning
 
-Package revisions increment `PKG_RELEASE` within the 2.0.1 line. The build
+Package revisions increment `PKG_RELEASE` within the 2.0.2 line. The build
 injects the complete version into the collector and the status strip.
-Starting in r14, each round derives its local hour from the recorded Unix
+Starting in 2.0.1-r14, each round derives its local hour from the recorded Unix
 timestamp. The sample, hourly archive, live row and summary share that time.
 
 ## Configuration
@@ -436,9 +436,9 @@ separated in name order, which is likewise rank-independent.
   survive a reboot; the 10 s tier is session state in `/tmp`. A quiet round is
   recorded as a zero point rather than skipped. Points use actual timestamps;
   missing intervals break the curve and its fill. The curves show interval
-  averages. From r15 the vertical axis also covers measured one-second peaks.
+  averages. From 2.0.1-r15 the vertical axis also covers measured one-second peaks.
   Coloured triangles mark each direction's highest sample in its time bucket.
-  From r16, if at least ten intervals have traffic and 90% of those intervals
+  From 2.0.1-r16, if at least ten intervals have traffic and 90% of those intervals
   fit in the bottom sixteenth of the scale, a labelled logarithmic axis
   expands low rates while retaining zero. Both curves, peak markers and ticks
   use the same mapping. Otherwise, when the full scale exceeds four times the
