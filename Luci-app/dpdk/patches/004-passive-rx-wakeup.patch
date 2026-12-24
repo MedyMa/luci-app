@@ -1,0 +1,42 @@
+--- a/drivers/net/af_packet/rte_eth_af_packet.c
++++ b/drivers/net/af_packet/rte_eth_af_packet.c
+@@ -67 +67,2 @@
+-	uint64_t no_buffer;
++	uint64_t no_buffer;
++	uint64_t socket_packets;
+@@ -205,5 +206,26 @@
++/* The static monitor borrows queue zero only while the port is started.
++ * Waiting never consumes a frame or resets PACKET_STATISTICS. */
++int mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets);
++
++int
++mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets)
++{
++	const struct rte_eth_dev *dev;
++	const struct pkt_rx_queue *q;
++
++	if (!rte_eth_dev_is_valid_port(port_id))
++		return -1;
++	dev = &rte_eth_devices[port_id];
++	if (dev->rx_pkt_burst != eth_af_packet_rx || !dev->data ||
++	    dev->data->nb_rx_queues != 1 || !dev->data->rx_queues)
++		return -1;
++	q = dev->data->rx_queues[0];
++	if (q && packets) *packets = q->socket_packets;
++	return q ? q->sockfd : -1;
++}
++
+ /*
+  * Check if there is an available frame in the ring
+  */
+ static inline bool
+ tx_ring_status_available(uint32_t tp_status)
+@@ -437 +459,3 @@
+-		q->drops += stats.tp_drops;
++		/* One read-clear interval. Linux tp_packets already includes drops. */
++		q->drops = stats.tp_drops;
++		q->socket_packets = stats.tp_packets;
+@@ -475 +499,2 @@
+-		internal->rx_queue[i].no_buffer = 0;
++		internal->rx_queue[i].no_buffer = 0;
++		internal->rx_queue[i].socket_packets = 0;

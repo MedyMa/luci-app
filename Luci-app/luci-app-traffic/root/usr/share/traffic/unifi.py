@@ -4,7 +4,6 @@ import json
 import os
 import stat
 import sys
-import tempfile
 
 CATALOG = '/etc/traffic/unifi-applications.json'
 LIMIT = 32768
@@ -89,6 +88,7 @@ def load(path=CATALOG):
 
 
 def install(pages, dest=CATALOG):
+    import tempfile
     entries, total = [], None
     for page in pages:
         if not isinstance(page, dict) or not isinstance(page.get('data'), list):

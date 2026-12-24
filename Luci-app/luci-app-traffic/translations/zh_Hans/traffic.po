@@ -786,11 +786,14 @@ msgstr "采样帧数"
 msgid "Sampled bytes"
 msgstr "采样流量"
 
-msgid "NPU classified frames"
-msgstr "NPU 分类帧数"
+msgid "CX0 verified L2 frames"
+msgstr "CX0 已核验帧头"
 
-msgid "CPU classified frames"
-msgstr "CPU 分类帧数"
+msgid "CPU-only L2 frames"
+msgstr "仅 CPU 分类帧头"
+
+msgid "CX0 self-check in progress, sampling has not started"
+msgstr "CX0 自检中，本轮尚未采样"
 
 msgid "Capture socket drops"
 msgstr "采样丢帧"
@@ -807,8 +810,47 @@ msgstr "TOPS 隧道回送 CPU（帧 · 流量）"
 msgid "During the latest DPDK sample"
 msgstr "最近一次 DPDK 采样期间"
 
-msgid "High NPU load, slower sampling"
-msgstr "NPU 高负载，降低采样频率"
+msgid "NPU load protection, slower sampling"
+msgstr "NPU 负载保护，降低采样频率"
+
+msgid "Per-core load unavailable, slower sampling"
+msgstr "分核负载缺测，降低采样频率"
+
+msgid "Capture drops, slower sampling"
+msgstr "采样丢帧，降低采样频率"
+
+msgid "Slower sampling"
+msgstr "已降低采样频率"
+
+msgid "Traffic classification"
+msgstr "流量分类"
+
+msgid "Approval required for this boot"
+msgstr "本次启动尚未授权"
+
+msgid "Persistent root unconfirmed"
+msgstr "持久化根文件系统未确认"
+
+msgid "No eligible connections"
+msgstr "本轮无符合条件的连接"
+
+msgid "Incomplete connection snapshot"
+msgstr "连接快照不完整"
+
+msgid "Load or MCU check blocked submission"
+msgstr "负载或 MCU 检查未通过"
+
+msgid "Classifier busy"
+msgstr "分类器忙"
+
+msgid "Classifier suspended after a fault"
+msgstr "分类器因故障暂停"
+
+msgid "%s verified entries"
+msgstr "已核验 %s 条"
+
+msgid "No verified result"
+msgstr "本轮无已核验结果"
 
 msgid "Parsed five-tuple frames"
 msgstr "五元组解析帧数"
@@ -821,6 +863,12 @@ msgstr "CX0 校验通过帧数"
 
 msgid "Throttled tuple frames"
 msgstr "限流转 CPU 帧数"
+
+msgid "CX0 self-check failed, using CPU"
+msgstr "CX0 自检失败，已转 CPU"
+
+msgid "L2 submission or verification failed, using CPU"
+msgstr "帧头提交或核验失败，已转 CPU"
 
 msgid "Tuple verification failed, using CPU"
 msgstr "五元组校验异常，已转 CPU"

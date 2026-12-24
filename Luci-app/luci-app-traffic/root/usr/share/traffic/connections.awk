@@ -19,7 +19,9 @@ function diff(a,b) {
 }
 function dec(s) { return uint(s) && (length(s)==1 || substr(s,1,1)!="0") }
 function fits(total,sw,ppe) {
-    return dec(total) && dec(sw) && dec(ppe) && cmp(total,sw)>=0 && cmp(subtract(total,sw),ppe)>=0
+    if(!dec(total) || !dec(sw) || !dec(ppe))return 0
+    if(length(total)<=15 && length(sw)<=15 && length(ppe)<=15)return total-sw>=ppe+0
+    return cmp(total,sw)>=0 && cmp(subtract(total,sw),ppe)>=0
 }
 # Keep source attribution strictly inside CT. A late PPE write belongs to
 # the window that received the credit. A missing proof is never software.
@@ -212,11 +214,17 @@ BEGIN {
     source_window=contiguous && prior_clean && sample_dt>0 && sample_dt<=(2*poll_interval+5)*1000
 }
 /^schema=/ {
-    if($0 !~ /^schema=1 sequence=[0-9]+ capacity=[0-9]+ scope=init_net unit=ct_lifetime( gaps=[0-9]+)?$/) { bad=1; next }
+    # Only the dedicated last input may short-read a descending snapshot.
+    # Require its explicit order marker and a gap counter before trusting it.
+    if(ring) { bad=1; next }
+    descending=(recent!="" && FILENAME==recent)
+    if(descending) {
+        if($0 !~ /^schema=1 sequence=[0-9]+ capacity=[0-9]+ scope=init_net unit=ct_lifetime gaps=[0-9]+ order=desc$/) { bad=1; next }
+    } else if($0 !~ /^schema=1 sequence=[0-9]+ capacity=[0-9]+ scope=init_net unit=ct_lifetime( gaps=[0-9]+)?$/) { bad=1; next }
     split($2,a,"="); ring_seq=a[2]+0; split($3,a,"="); capacity=a[2]+0
     if(capacity<1||capacity>4096||ring_seq<cursor) { bad=1; next }
     ring=1
-    if(NF==6) {
+    if(NF>=6) {
         split($6,a,"="); current_gaps=a[2]+0
         gap_events=have_cursor?current_gaps-old_gaps:0
         if(gap_events<0) { bad=1; next }
@@ -224,13 +232,14 @@ BEGIN {
     if(!have_cursor)cursor=ring_seq
     lost=ring_seq-capacity-cursor; if(lost<0)lost=0
     expected=ring_seq-cursor; if(expected>capacity)expected=capacity
+    if(descending && !expected)exit
     next
 }
 # The kernel repeats the entire terminal ring, even when no connections
 # closed. Bypass per-field decoding only for an unambiguous schema-1 replay.
 # Extra identity, zone or sequence fields must still hit the strict parser.
-ring && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && substr($(NF-1),12)+0<=cursor {
-    if ($0 ~ /^ipv[46] [0-9]+ (tcp|udp|unknown) [0-9]+ 0 CLOSED ((src|dst|sport|dport)=[0-9a-fA-F:.]+ )+traffic_id=[0-9]+ (packets_total=[0-9]+ bytes_total=[0-9]+ )+zone=[0-9]+ closed_seq=[0-9]+ closed_mono_ms=[0-9]+$/) next
+ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && substr($(NF-1),12)+0<=cursor {
+    if ($0 ~ /^ipv[46] [0-9]+ (tcp|udp|unknown) [0-9]+ 0 CLOSED ((src|dst|sport|dport)=[0-9a-fA-F:.]+ )+(ct_src=1 sw_orig=[0-9]+ sw_reply=[0-9]+ ppe_orig=[0-9]+ ppe_reply=[0-9]+ )?traffic_id=[0-9]+ (packets_total=[0-9]+ bytes_total=[0-9]+ )+zone=[0-9]+ closed_seq=[0-9]+ closed_mono_ms=[0-9]+$/) next
 }
 {
     src=""; dst=""; sport=""; dport=""; rs=""; rd=""; rsp=""; rdp=""
@@ -239,31 +248,41 @@ ring && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && substr($(NF-1),1
     nb=0; nt=0; np=0; npt=0; malformed=0; id=""; zone="0"; seq=0
     b1="0"; b2="0"; p1="0"; p2="0"; tb1=""; tb2=""; tp1=""; tp2=""
     for(i=1;i<=NF;i++) {
-        t=$i; fields_t=split(t,a,"="); v=a[2]
-        if(a[1]=="src") { if(src=="")src=v; else rs=v }
-        else if(a[1]=="dst") { if(dst=="")dst=v; else rd=v }
-        else if(a[1]=="sport") { if(sport=="")sport=v; else rsp=v }
-        else if(a[1]=="dport") { if(dport=="")dport=v; else rdp=v }
-        else if(a[1]=="bytes") { nb++; if(!uint(v))malformed=1; if(nb==1)b1=v; else b2=v }
-        else if(a[1]=="packets") { np++; if(!uint(v))malformed=1; if(np==1)p1=v; else p2=v }
-        else if(a[1]=="bytes_total") { nt++; if(!uint(v))malformed=1; if(nt==1)tb1=v; else tb2=v }
-        else if(a[1]=="packets_total") { npt++; if(!uint(v))malformed=1; if(npt==1)tp1=v; else tp2=v }
-        else if(a[1]=="traffic_id") { nids+=fields_t==2?1:2; if(!uint(v))malformed=1; else id=v }
-        else if(a[1]=="zone" || a[1]=="zone-orig") { nzones+=fields_t==2?1:2; if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=a[1]=="zone-orig" } }
-        else if(a[1]=="ct_src" || a[1]=="sw_orig" || a[1]=="sw_reply" || a[1]=="ppe_orig" || a[1]=="ppe_reply") {
+        # Avoid rebuilding an associative array for every token. Preserve
+        # the strict duplicate and malformed-field checks on unusual input.
+        t=$i; pos=index(t,"=")
+        if(pos) {
+            field=substr(t,1,pos-1); v=substr(t,pos+1); fields_t=2
+            if(index(v,"=")) { fields_t=split(t,a,"="); v=a[2] }
+        } else {
+            if(t ~ /^[0-9]/ || t ~ /^\[/)continue
+            field=t; v=""; fields_t=1
+        }
+        if(field=="src") { if(src=="")src=v; else rs=v }
+        else if(field=="dst") { if(dst=="")dst=v; else rd=v }
+        else if(field=="sport") { if(sport=="")sport=v; else rsp=v }
+        else if(field=="dport") { if(dport=="")dport=v; else rdp=v }
+        else if(field=="bytes") { nb++; if(!uint(v))malformed=1; if(nb==1)b1=v; else b2=v }
+        else if(field=="packets") { np++; if(!uint(v))malformed=1; if(np==1)p1=v; else p2=v }
+        else if(field=="bytes_total") { nt++; if(!uint(v))malformed=1; if(nt==1)tb1=v; else tb2=v }
+        else if(field=="packets_total") { npt++; if(!uint(v))malformed=1; if(npt==1)tp1=v; else tp2=v }
+        else if(field=="traffic_id") { nids+=fields_t==2?1:2; if(!uint(v))malformed=1; else id=v }
+        else if(field=="zone" || field=="zone-orig") { nzones+=fields_t==2?1:2; if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=field=="zone-orig" } }
+        else if(field=="ct_src" || field=="sw_orig" || field=="sw_reply" || field=="ppe_orig" || field=="ppe_reply") {
             fields_src+=fields_t==2?1:10
-            if(a[1]=="ct_src")srcver=v
-            else if(a[1]=="sw_orig")so=v
-            else if(a[1]=="sw_reply")sr=v
-            else if(a[1]=="ppe_orig")ho=v
+            if(field=="ct_src")srcver=v
+            else if(field=="sw_orig")so=v
+            else if(field=="sw_reply")sr=v
+            else if(field=="ppe_orig")ho=v
             else hr=v
         }
-        else if(a[1]=="closed_seq") {
+        else if(field=="closed_seq") {
             if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
             seq=v+0
         }
     }
     if(nids>1 || nzones>1) { bad=1; next }
+    if(descending && ($6!="CLOSED" || !seq || seq!=ring_seq-received)) { bad=1; exit }
     if(seq) {
         if(!ring||seq>ring_seq||id=="") { bad=1; next }
         if(seq<=cursor)next
@@ -409,6 +428,7 @@ ring && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && substr($(NF-1),1
             if(was_active[key])active_count--
             if(was_packet_lifetime[key])packet_lifetime--
         }
+        if(descending && received==expected)exit
         next
     }
     live[key]=1; live_count++
@@ -417,7 +437,7 @@ ring && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && substr($(NF-1),1
 
 }
 END {
-    if(ring&&received!=expected)bad=1
+    if((recent!="" && !descending) || (ring && received!=expected))bad=1
     if(bad) {
         print "{\"available\":false,\"coverage\":\"incomplete_snapshot\",\"sampled_at\":" number(at) "}" > status
         exit 2

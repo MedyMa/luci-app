@@ -1467,14 +1467,15 @@ return view.extend({
 		var started = performance.now();
 		// An expired sample loses its numbers, not its place in the page.
 		// Only an explicit stop or sustained unavailability collapses it.
-		var stale = L.bind(function() {
+		var stale = L.bind(function(reason) {
 			if (this.mirrorCard !== card) return;
 			this.mirrorUntil = 0;
 			clearTimeout(this.mirrorExpiry);
-			if (!this.mirrorFields || this.mirrorFields.card !== card) return hardwareNote(card, _('DPDK passive sample'), _('Status unavailable'));
 			setText(this.topsReturnsEl, '—');
-			this.mirrorFields.caption.textContent = _('Snapshot out of date') + ' · ' + lastSeen(this.mirrorAt);
+			if (!this.mirrorFields || this.mirrorFields.card !== card) return hardwareNote(card, _('DPDK passive sample'), reason || _('Status unavailable'));
+			this.mirrorFields.caption.textContent = reason || _('Snapshot out of date') + ' · ' + lastSeen(this.mirrorAt);
 			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
+			if (reason) card.style.display = '';
 		}, this);
 		var stop = L.bind(function() {
 			if (this.mirrorCard !== card) return;
@@ -1490,6 +1491,8 @@ return view.extend({
 		return timed(callDpdkSnapshot, 1800).then(L.bind(function(r) {
 			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
 			if (r && r.ok === true && r.monitoring === false) return stop();
+			if (r && r.ok === true && r.monitoring === true && r.probing === true)
+				return stale(_('CX0 self-check in progress, sampling has not started'));
 			// current_sample() rejected the record (e.g. link changed or sample
 			// expired). This successful reply invalidates the previous numbers.
 			if (r && r.ok === true && r.monitoring === true && !r.stats) return stale();
@@ -1512,11 +1515,19 @@ return view.extend({
 			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
 				['IPv4', s.ipv4], ['IPv6', s.ipv6], ['ARP', s.arp], ['VLAN', s.tagged]];
 			var hasNpu = Number.isSafeInteger(s.npu_frames) && s.npu_frames >= 0 && s.npu_frames <= s.frames;
+			if (s.cpu_frames !== undefined && (!hasNpu || !counter(s.cpu_frames) ||
+			    s.cpu_frames + s.npu_frames !== s.frames)) throw new Error('Inconsistent frame counts');
 			var drops = Number.isSafeInteger(s.socket_drops) && s.socket_drops >= 0 && s.socket_drops <= 4294967295;
+			var loss = '—';
+			if (drops && counter(s.socket_packets) && s.socket_packets > 0 &&
+			    s.socket_packets <= 4294967295 && s.socket_packets >= s.socket_drops + s.frames) {
+				var pct = 100 * s.socket_drops / s.socket_packets;
+				loss = !s.socket_drops ? '0%' : pct < 0.001 ? '<0.001%' : pct.toFixed(3) + '%';
+			}
 			var truncated = Number.isSafeInteger(s.truncated) && s.truncated >= 0 && s.truncated <= s.frames;
-			metrics.push([_('NPU classified frames'), hasNpu ? s.npu_frames : '—'],
-				[_('CPU classified frames'), hasNpu ? s.frames - s.npu_frames : '—'],
-				[_('Capture socket drops'), drops ? s.socket_drops : '—'],
+			metrics.push([_('CX0 verified L2 frames'), hasNpu ? s.npu_frames : '—'],
+				[_('CPU-only L2 frames'), hasNpu ? s.frames - s.npu_frames : '—'],
+				[_('Capture socket drops'), drops ? s.socket_drops + ' · ' + loss : '—'],
 				[_('Truncated copies'), truncated ? s.truncated : '—']);
 			// Tuple metrics describe subsets of this sample, never additional bytes.
 			var flow = s.flow;
@@ -1533,12 +1544,21 @@ return view.extend({
 				caption += ' · ' + _('Rule file unavailable or invalid');
 			if (s.ppe_delta && s.ppe_delta.cx0_disabled === true)
 				caption += ' · ' + _('PPE verification failed, using CPU');
+			if (s.classifier_reason === 'probe_failed')
+				caption += ' · ' + _('CX0 self-check failed, using CPU');
+			if (s.classifier_reason === 'batch_failed')
+				caption += ' · ' + _('L2 submission or verification failed, using CPU');
 			if (tuples && flow.errors) caption += ' · ' + _('Tuple verification failed, using CPU');
 			var d = s.tops_returns;
 			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
 				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
 			setText(this.topsReturnsEl, returns ? d.frames + ' · ' + fmtBytes(d.bytes) : '—');
-			if (s.reduced === true) caption += ' · ' + _('High NPU load, slower sampling');
+			if (s.reduced === true) {
+				var reduced = s.reduced_reason === 'cooling' ? _('NPU load protection, slower sampling') :
+					s.reduced_reason === 'load_unknown' ? _('Per-core load unavailable, slower sampling') :
+					s.reduced_reason === 'rx_pressure' && s.socket_drops > 0 ? _('Capture drops, slower sampling') : _('Slower sampling');
+				caption += ' · ' + reduced;
+			}
 
 			var fields = this.mirrorFields;
 			if (!fields || fields.card !== card) {
@@ -2138,6 +2158,26 @@ return view.extend({
 		}
 		if (!s.acct && s.acct_error)
 			diag.push({ cap: _('Counter error'), val: s.acct_error, warn: true });
+		// The collector receipt belongs to one CT window. Do not infer it
+		// from DPDK frame counts, firmware readiness or a five-core average.
+		var cx = s.evidence && s.evidence.classifier;
+		if (!warn && age >= 0 && cx && typeof cx.state === 'string' &&
+		    (cx.state === 'verified' || (this.lastTops && this.lastTops.present))) {
+			var reason = {
+				boot_approval_required: _('Approval required for this boot'),
+				root_unconfirmed: _('Persistent root unconfirmed'),
+				no_sample: _('No eligible connections'),
+				incomplete: _('Incomplete connection snapshot'),
+				load_or_mcu_unavailable: _('Load or MCU check blocked submission'),
+				busy: _('Classifier busy'),
+				quarantined: _('Classifier suspended after a fault')
+			};
+			var receipt = cx.state === 'verified' && counter(cx.accepted) && cx.accepted > 0 &&
+				cx.accepted <= 32 && (cx.abi === 'ACC6' || (cx.abi === 'FLOW' && cx.accepted <= 8));
+			var info = receipt ? cx.abi + ' · ' + _('%s verified entries').replace('%s', String(cx.accepted)) :
+				Object.prototype.hasOwnProperty.call(reason, cx.state) ? reason[cx.state] : _('No verified result');
+			diag.push({ cap: _('Traffic classification') + ' · CX0', val: info, warn: cx.state === 'quarantined' });
+		}
 		/* The counters hang on the netfilter hooks and the firewall offloads: the
 		 * forwarded traffic bypasses them, so the attribution is a fraction of
 		 * what the box actually carried.  Said out loud, because nothing else on

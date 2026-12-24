@@ -106,7 +106,10 @@ int main(int argc, char **argv)
         snprintf(buf[i],sizeof(buf[i]),"%s",opts[i]);
         args[i]=buf[i];
     }
-    if (rte_eal_init(RTE_DIM(args)-1-mirror,args)<0) return 1;
+    /* AF_PACKET binds during EAL init. Finish the known-answer probes
+     * before the socket can accumulate a burst during those sleeps. */
+    if (mirror && !quit) monitor_prepare(&quit);
+    if (quit || rte_eal_init(RTE_DIM(args)-1-mirror,args)<0) return 1;
     int result=1;
     unsigned started=0;
     struct rte_mempool *pool=rte_pktmbuf_pool_create("dpdk_pool",1023,0,0,RTE_MBUF_DEFAULT_BUF_SIZE,SOCKET_ID_ANY);

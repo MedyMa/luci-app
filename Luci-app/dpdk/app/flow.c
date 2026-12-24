@@ -96,7 +96,7 @@ static int parse(struct dpdk_tuple *t, const unsigned char *p, unsigned cap, uns
  * unaligned lengths. Rule IDs are one-based and ordered by file position. */
 static unsigned reference(const struct dpdk_tuple *t)
 {
-    for (unsigned i = 0; i < DPDK_RULES; i++) {
+    for (unsigned i = 0; i < rule_count; i++) {
         const struct dpdk_rule *r = &batch.rule[i];
         if (r->family != t->family || (r->proto && r->proto != t->proto) ||
             memcmp(t->dport, r->first, 2) < 0 || memcmp(t->dport, r->last, 2) > 0)
@@ -169,12 +169,15 @@ void flow_flush(int *fd)
 {
     unsigned n = batch.count, ids = 0;
     if (!n) return;
-    uint64_t start = stamp();
+    /* Time the CPU reference only when we can submit a matching batch. */
+    uint64_t start = *fd >= 0 && next_try != UINT64_MAX ? stamp() : 0;
+    int attempt = start && !stats.mismatch && start >= next_try && start < cx0_until;
     for (unsigned i = 0; i < n; i++)
         ids |= reference(&batch.tuple[i]) << (4*i);
-    uint64_t host = stamp() - start;
-    if (*fd >= 0 && !stats.mismatch && start >= next_try && cx0_allowed()) {
-        start = stamp();
+    uint64_t submit = attempt ? stamp() : 0;
+    if (submit >= start && submit && submit < cx0_until) {
+        uint64_t host = submit - start;
+        start = submit;
         int rc = ioctl(*fd, DPDK_FLOW_CLASSIFY, &batch);
         int error = errno;
         uint64_t elapsed = stamp() - start;

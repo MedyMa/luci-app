@@ -6,7 +6,7 @@ import sys
 import time
 
 import unifi
-from identity import address, hostname, mac, read, save
+from observations import address, hostname, mac, read, save
 
 LIMIT = 48
 

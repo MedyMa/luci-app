@@ -387,7 +387,7 @@ return view.extend({
 		}},Object.entries(modes).map(([value,[name]])=>E('option',{value},name)));
 		const badge=label('','dp-current');
 		const sampleTitle=label('—'), sampleTime=label('—');
-		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','NPU 分类','CPU 分类'];
+		const sampleLabels=['帧数','流量','IPv4','IPv6','ARP','VLAN','CX0 已核验','仅 CPU 分类'];
 		const sampleValues=sampleLabels.map(()=>label('—'));
 		const metrics=div('dp-flow-grid'), rules=div('dp-rules');
 		const pathScope='全机抽样，来源可能重叠，不计入接口流量。';
@@ -688,6 +688,7 @@ return view.extend({
 			const pairReady=ports.every(p=>p?.ready&&p.unaddressed===true);
 			const active=c.mode==='isolated'&&!c.hnat&&!blocks.length&&online&&c.pair_active===true&&pairReady&&c.uio;
 			const monitoring=c.mode==='monitor';
+			const probing=monitoring && c.probing===true;
 			const known=['normal','monitor','isolated'].includes(c.mode);
 			const warning=c.mode==='conflict'||(online&&!active);
 			const current=!c.ok?'连接中断':c.mode==='conflict'?'服务冲突':online&&!active?'独立网口未就绪':known?modes[c.mode][0]:'状态未知';
@@ -722,7 +723,7 @@ return view.extend({
 			}
 			if (headline.textContent!==current) headline.textContent=current;
 			headline.className='dp-status'+(warning?' dp-error':known?' dp-live':'');
-			badge.textContent=!known?'':online?(active?'双口已接入':'检查链路后重启转发'):monitoring?(c.monitor?'采样中':'等待中'):c.saved_source?'下次启动恢复 '+c.saved_source.toUpperCase()+' 监测':'';
+			badge.textContent=!known?'':online?(active?'双口已接入':'检查链路后重启转发'):probing?'CX0 自检中':monitoring?(c.monitor?'采样中':'等待中'):c.saved_source?'下次启动恢复 '+c.saved_source.toUpperCase()+' 监测':'';
 			if (c.mode==='conflict' && !dirty) select.value='normal';
 			if (known && (!dirty || select.value===c.mode)) {
 				if (select.value!==c.mode) select.value=c.mode;
@@ -731,15 +732,39 @@ return view.extend({
 			// Keep the same cells during a gap. Never reuse the previous interface's values.
 			if (c.ok) stats.hidden=!monitoring;
 			{
-				const m=c.ok && monitoring && p ? c.monitor?.stats : null;
+				const m=c.ok && monitoring && !probing && p ? c.monitor?.stats : null;
 				const n=m?.npu_frames, classified=valid(n) && valid(m?.frames) && n<=m.frames;
 				setText(sampleTitle,p && monitoring?p.name:'—');
-				setText(sampleTime,valid(m?.duration_ms)?m.duration_ms+' ms':'等待采样');
+				setText(sampleTime,probing?'本轮尚未采样':valid(m?.duration_ms)?m.duration_ms+' ms':'等待采样');
 				const values=[m?.frames,bytes(m?.bytes),m?.ipv4,m?.ipv6,m?.arp,m?.tagged,
 					classified?n:null,classified?m.frames-n:null];
 				values.forEach((v,i)=>setText(sampleValues[i],i===1?v:valid(v)?num(v)+(i>=6?' 帧':''):'—'));
 				const delta=m?.tops_returns, notes=[];
 				const flow=m?.flow, detail=[];
+				if (classified) {
+					const share=m.frames ? ((m.frames-n)*100/m.frames).toFixed(2)+'%' : '—';
+					detail.push('仅 CPU 分类占比 '+share+' · CX0 批次也由 CPU 逐帧计算参考结果，核验帧数不代表 CPU 节省量');
+				}
+				if (m?.rx_wait==='socket' || m?.rx_wait==='timer')
+					detail.push('空闲接收 · '+(m.rx_wait==='socket'?'有包唤醒':'定时轮询'));
+				if (m) {
+					const total=m.socket_packets, lost=m.socket_drops;
+					const known=valid(total) && total>0 && valid(lost) && total>=lost+m.frames;
+					const pct=known ? 100*lost/total : null;
+					const loss=!known?'—':!lost?'0%':pct<0.001?'<0.001%':pct.toFixed(3)+'%';
+					detail.push('采样套接字丢帧率 '+loss+(known?' · '+num(lost)+' / '+num(total)+' 帧':''));
+				}
+				const reason = {
+					load_gate:'本轮未获负载许可', unavailable:'镜像设备不可用',
+					probe_busy:'自检时邮箱忙', probe_failed:'自检请求或校验失败',
+					expired:'负载读数过期', batch_failed:'帧头提交或校验失败',
+					flow_failed:'五元组提交或校验失败'
+				}[m?.classifier_reason];
+				if (reason) notes.push('CX0 · '+reason+'，由 CPU 接手');
+				if (valid(m?.l2_busy_frames) && valid(m.l2_deferred_frames) &&
+					(m.l2_busy_frames || m.l2_deferred_frames))
+					detail.push('帧头由 CPU 处理 · 邮箱忙 '+num(m.l2_busy_frames)+
+						' 帧 · 提交间隔内 '+num(m.l2_deferred_frames)+' 帧');
 				if (flow?.invalid) notes.push('五元组规则读取失败或格式无效');
 				const grid=!stats.hidden ? [] : null;
 				const active=flow?.enabled && [flow.packets,flow.verified,flow.hits].every(valid);
@@ -776,7 +801,8 @@ return view.extend({
 				quality.set(!c.ok?'状态读取失败':!m?'等待采样':valid(m.truncated)?'截断 '+num(m.truncated)+' 帧':'截断 —');
 				if (m?.socket_drops>0) notes.push('采样丢帧 '+num(m.socket_drops));
 				if (m?.limited) notes.push('已达上限');
-				if (m?.reduced) notes.push('NPU 高负载，降低采样频率');
+				if (m?.reduced) notes.push(({load_unknown:'分核负载缺测', cooling:'NPU 负载保护',
+					rx_pressure:'接收压力'}[m.reduced_reason] || '采样受限')+'，降低采样频率');
 				if (valid(delta?.frames) && valid(delta?.bytes))
 					notes.push('同期 TOPS 隧道回送 '+num(delta.frames)+' 帧 · '+bytes(delta.bytes));
 				pathsHelp.set([pathScope,...notes,...detail].join('\n'));
@@ -795,9 +821,9 @@ return view.extend({
 				policy?.mode==='off'?'分流保护未启用':'—';
 			setText(guardState,protection);
 			setText(guardText,policy?'上次失效的硬件流 · '+(valid(policy.retired)?num(policy.retired)+' 条':'—'):'暂无 HNAT 分流保护数据');
-			const sample=monitoring&&p?c.monitor?.stats:null;
-			const cx0=!sample?'等待采样':sample.classifier==='fallback'?'已转 CPU':
-				sample.npu_frames>0?'分类中':sample.classifier==='ready'?'已就绪':
+			const sample=monitoring&&!probing&&p?c.monitor?.stats:null;
+			const cx0=probing?'自检中':!sample?'等待采样':sample.classifier==='fallback'?'已转 CPU':
+				sample.npu_frames>0?'已核验':sample.classifier==='ready'?'已就绪':
 				sample.classifier==='cpu'?'CPU 分类':'—';
 			const uio=!c.ok?'—':active?'已接入':c.uio?'已注册':
 				online?'未就绪':'未启用';

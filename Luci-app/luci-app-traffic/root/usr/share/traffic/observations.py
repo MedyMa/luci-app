@@ -10,6 +10,22 @@ import sys
 import time
 
 
+def read(path, default=None):
+    try:
+        with open(path) as stream:
+            return json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return default
+
+
+def mac(value):
+    value = value.lower()
+    if (re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', value) and
+            value != '00:00:00:00:00:00' and not int(value[:2], 16) & 1):
+        return value
+    raise ValueError('MAC')
+
+
 def address(value):
     if isinstance(value, str) and '%' in value:
         raise ValueError('scoped address')

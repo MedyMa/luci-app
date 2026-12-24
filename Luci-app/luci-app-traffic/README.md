@@ -41,6 +41,10 @@ available sources. Counters remain available when observations fail.
    complete fallback. The collector samples every `traffic.settings.interval`
    seconds (default 10). An optional bounded `/proc/net/nf_conntrack_closed`
    snapshot supplies final counters and short connections between scans.
+   On firmware with `/proc/net/nf_conntrack_closed_recent`, r13 reads the
+   newest records first and stops at the previous committed sequence. The
+   initial scan establishes a baseline. A gap or ring overflow still reduces
+   coverage, and an incomplete or out-of-order update cannot advance the cursor.
 2. **Domains** come from validated per-client A/AAAA replies, including
    CNAME chain expiry. The optional LAN observer matches visible HTTP Host
    and TLS ClientHello SNI to the outbound TCP tuple. It stores no payload,
@@ -186,6 +190,14 @@ Peak load at 95% pauses work. Recovery requires all five cores below 90%.
 Uncertain exchanges leave a veto across restarts. Removing a veto requires
 independent recovery verification.
 No NPU firmware or forwarding mode is loaded or changed by Traffic.
+On devices reporting TOPS, the Traffic classification note shows the latest
+collector receipt or the reason submission was skipped. Verified ACC6 or
+FLOW entries describe a bounded subset of connection deltas. The counts
+are independent of DPDK mirror frames and the PPE forwarding rate.
+With DPDK r18, the mirror card also shows the capture socket drop rate.
+It uses the kernel socket packet count, including drops and queued frames.
+An absent or empty denominator leaves the rate unknown. Mirror counts do
+not feed the WAN chart, connection totals or PPE writeback ledger.
 
 Flow state lives in `/tmp/traffic`. Once an hour the traffic of that hour is
 appended to `<datadir>/hourly.tsv`, which is the persistent history. The live

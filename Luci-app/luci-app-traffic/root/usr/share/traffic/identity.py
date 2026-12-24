@@ -15,15 +15,7 @@ import struct
 import subprocess
 import sys
 import time
-from observations import address, dns, hostname, save
-
-
-def read(path, default=None):
-    try:
-        with open(path) as stream:
-            return json.load(stream)
-    except (OSError, ValueError, RecursionError):
-        return default
+from observations import address, dns, hostname, mac, read, save
 
 
 def write(path, rows):
@@ -38,14 +30,6 @@ def command(*args):
         return subprocess.check_output(args, timeout=.25, stderr=subprocess.DEVNULL).decode('utf-8', 'replace')
     except (subprocess.SubprocessError, OSError):
         return ''
-
-
-def mac(value):
-    value = value.lower()
-    if (re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', value) and
-            value != '00:00:00:00:00:00' and not int(value[:2], 16) & 1):
-        return value
-    raise ValueError('MAC')
 
 
 def lines(path):

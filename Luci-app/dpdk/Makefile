@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=dpdk
 PKG_VERSION:=24.11.8
-PKG_RELEASE:=17
+PKG_RELEASE:=18
 PKG_SOURCE:=dpdk-$(PKG_VERSION).tar.xz
 PKG_SOURCE_URL:=https://fast.dpdk.org/rel/
 PKG_HASH:=f3dbfac841b2db8e53a97d68a5e14ebc943327a955f0afb97f8c14f544fbc4aa
