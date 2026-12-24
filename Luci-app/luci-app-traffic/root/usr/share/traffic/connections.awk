@@ -2,15 +2,21 @@
 # Optional final CT records recover connections between live snapshots.
 function uint(s) { return s ~ /^[0-9]+$/ && length(s)<=20 && (length(s)<20 || ("x" s)<="x18446744073709551615") }
 function cmp(a,b) { if(length(a)!=length(b))return length(a)>length(b)?1:-1; return ("x" a)==("x" b)?0:(("x" a)>("x" b)?1:-1) }
-function subtract(a,b,    i,j,v,borrow,out) {
+function subtract(a,b,    i,j,v,borrow,out,order) {
     # Subtract decimal strings before converting the small interval to double.
-    if(cmp(a,b)<0)return -1
+    order=cmp(a,b)
+    if(order<0)return -1
+    if(!order)return "0"
     borrow=0; out=""; j=length(b)
     for(i=length(a);i>0;i--) { v=substr(a,i,1)-(j>0?substr(b,j--,1):0)-borrow; borrow=v<0; if(borrow)v+=10; out=v out }
     sub(/^0+/, "", out)
     return out=="" ? "0" : out
 }
-function diff(a,b) { return subtract(a,b)+0 }
+function diff(a,b) {
+    # Only the delta is numeric. Both inputs fit exactly below 16 digits.
+    if(length(a)<=15 && length(b)<=15 && dec(a) && dec(b))return a-b
+    return subtract(a,b)+0
+}
 function dec(s) { return uint(s) && (length(s)==1 || substr(s,1,1)!="0") }
 function fits(total,sw,ppe) {
     return dec(total) && dec(sw) && dec(ppe) && cmp(total,sw)>=0 && cmp(subtract(total,sw),ppe)>=0
@@ -219,6 +225,12 @@ BEGIN {
     lost=ring_seq-capacity-cursor; if(lost<0)lost=0
     expected=ring_seq-cursor; if(expected>capacity)expected=capacity
     next
+}
+# The kernel repeats the entire terminal ring, even when no connections
+# closed. Bypass per-field decoding only for an unambiguous schema-1 replay.
+# Extra identity, zone or sequence fields must still hit the strict parser.
+ring && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && substr($(NF-1),12)+0<=cursor {
+    if ($0 ~ /^ipv[46] [0-9]+ (tcp|udp|unknown) [0-9]+ 0 CLOSED ((src|dst|sport|dport)=[0-9a-fA-F:.]+ )+traffic_id=[0-9]+ (packets_total=[0-9]+ bytes_total=[0-9]+ )+zone=[0-9]+ closed_seq=[0-9]+ closed_mono_ms=[0-9]+$/) next
 }
 {
     src=""; dst=""; sport=""; dport=""; rs=""; rd=""; rsp=""; rdp=""

@@ -7,10 +7,10 @@
 var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
 var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus', reject: true, nobatch: true });
 var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary', reject: true, nobatch: true });
-var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', reject: true, nobatch: true, params: [ 'hours', 'cursor', 'offset' ] });
+var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', reject: true, nobatch: true, params: [ 'hours', 'cursor', 'offset', 'revision' ] });
 var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', reject: true, nobatch: true, params: [ 'range' ] });
 var callResolveNow = rpc.declare({ object: 'luci.traffic', method: 'resolveNow' });
-var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive', reject: true, nobatch: true });
+var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive', reject: true, nobatch: true, params: [ 'compact' ] });
 
 // Keep a stalled RPC out of the other pollers. Late settlements have no
 // side effects. A chunked transfer gets a separate deadline per chunk.
@@ -44,12 +44,16 @@ function npuPercent(milli) {
 }
 
 /* Reassemble the complete snapshot before exposing any totals to the view. */
-function callHourly(hours, current) {
-	var chunks = [], cursor = '', offset = 0, total = null;
+function callHourly(hours, current, known) {
+	var chunks = [], cursor = '', offset = 0, total = null, revision = '';
 	function next() {
-		return timed(function() { return callHourlyChunk(hours, cursor, offset); }).then(function(p) {
+		return timed(function() { return callHourlyChunk(hours, cursor, offset, offset ? '' : known || ''); }).then(function(p) {
 			if (current && !current()) throw new Error('Range changed');
 			if (p && p.error) throw new Error(p.error);
+			if (p && p.unchanged === true) {
+				if (offset || !known || p.revision !== known) throw new Error('Invalid history revision');
+				return null;
+			}
 			if (!p || typeof p.cursor !== 'string' || !p.cursor ||
 				(cursor && p.cursor !== cursor) || p.offset !== offset ||
 				!Number.isInteger(p.total) || p.total < 1 || p.total > 67108864 ||
@@ -60,6 +64,7 @@ function callHourly(hours, current) {
 				p.next > p.total || p.done !== (p.next === p.total) ||
 				(!p.done && raw.length !== 32768)) throw new Error('Incomplete history chunk');
 			for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+			if (!offset && typeof p.revision === 'string' && p.revision.length <= 64) revision = p.revision;
 			chunks.push(bytes); cursor = p.cursor; total = p.total; offset = p.next;
 			if (!p.done) return next();
 			var all = new Uint8Array(total), at = 0;
@@ -71,6 +76,7 @@ function callHourly(hours, current) {
 					(b.clients == null || Array.isArray(b.clients)) &&
 					(b.iface || b.apps || b.clients);
 			})) throw new Error('Invalid history snapshot');
+			if (revision) result.revision = revision;
 			return result;
 		});
 	}
@@ -1237,6 +1243,10 @@ return view.extend({
 
 	render: function() {
 		this.summary = null;
+		// History revision belongs to the rendered DOM, not a previous view.
+		this.historyRequest = null;
+		this.historyAt = null;
+		this.historyRevision = '';
 		this.historyState = _('Loading…');
 		this.summaryState = _('Loading…');
 		var self = this;
@@ -1756,6 +1766,7 @@ return view.extend({
 		this.range = v;
 		this.historyRequest = null;
 		this.historyAt = null;
+		this.historyRevision = '';
 		this.historyState = _('Loading…');
 		this.archiveEmpty = false;
 		this.lastSig = null;
@@ -1898,8 +1909,11 @@ return view.extend({
 		if (range === 'session') return this.summaryRequest;
 		if (!this.historyRequest) {
 			var current = function() { return self.historyRequest === request && self.range === range; };
-			var request = this.historyRequest = callHourly(Number(range), current).then(function(h) {
-				if (!current()) return;
+			// Recheck the archive periodically even if the collector is stopped.
+			var age = Date.now() - this.historyAt;
+			var known = age >= 0 && age < 30000 ? this.historyRevision : '';
+			var request = this.historyRequest = callHourly(Number(range), current, known).then(function(h) {
+				if (!current() || h === null) return;
 				if (h.hours.length) {
 					self.renderHourly(h);
 					self.donutCardEl.hidden = false;
@@ -1909,9 +1923,13 @@ return view.extend({
 				self.archiveEmpty = !self.archHours;
 				self.historyState = self.archiveEmpty ? _('No samples yet') : '';
 				self.historyAt = self.archiveEmpty ? null : Date.now();
+				self.historyRevision = h.revision || '';
 			}).catch(function() {
-				if (current()) self.historyState = _('History unavailable') +
-					(self.historyAt ? ' · ' + lastSeen(self.historyAt) : '');
+				if (current()) {
+					self.historyRevision = '';
+					self.historyState = _('History unavailable') +
+						(self.historyAt ? ' · ' + lastSeen(self.historyAt) : '');
+				}
 			}).then(function() {
 				if (!current()) return;
 				self.historyRequest = null;
@@ -2172,7 +2190,7 @@ return view.extend({
 			setText(self.liveNote, 'WAN · ' + _('Status unavailable'));
 		}
 		if (document.hidden) { clear(); return Promise.resolve(); }
-		return timed(callLive, 1500).then(function(r) {
+		return timed(function() { return callLive(1); }, 1500).then(function(r) {
 			if (seq !== self.liveSeq) return;
 			var m = realtimeModel(r);
 			if ((r && r.ready === 0) || (m && !m.fresh)) return clear();

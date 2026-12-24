@@ -1,12 +1,8 @@
 #!/bin/sh
 # rpcd backend for luci-app-traffic.
 #
-# The collector already writes everything the UI needs into
-# /tmp/traffic/summary.json, so this backend stays thin: it re-emits that
-# snapshot (which also validates it, because jshn has to parse it), aggregates
-# the hourly history on demand, and handles identification settings.
-
-. /usr/share/libubox/jshn.sh
+# Frequent polling methods read atomic snapshots directly. Load jshn
+# only for methods that need shell-side JSON handling.
 
 STATE_DIR=${STATE_DIR:-/tmp/traffic}
 
@@ -328,6 +324,18 @@ history_revision() {
 	printf '%s' "$n"
 }
 
+# A sequence is meaningful only within one boot and one requested range.
+# Never advertise a reusable response before the first committed publication.
+history_token() {
+	local boot
+	case "$1" in ''|*[!0-9]*|????*) return 1 ;; esac
+	case "$2" in ''|0*|*[!0-9]*|????????????????????*) return 1 ;; esac
+	[ "$1" -gt 0 ] && [ "$1" -le 168 ] || return 1
+	read -r boot 2>/dev/null < "${TRAFFIC_BOOT_ID:-/proc/sys/kernel/random/boot_id}" || return 1
+	case "$boot" in *[!0-9a-f-]*) return 1 ;; esac
+	[ "${#boot}" -eq 36 ] && printf '%s:%s:%s' "$boot" "$1" "$2"
+}
+
 hourly_snapshot() {
 	local seq attempt
 	mkdir -p "$STATE_DIR" || return 1
@@ -336,8 +344,11 @@ hourly_snapshot() {
 	# Never add an old current hour to a newly appended archive. A reader
 	# racing promotion may retry once, then leave the previous UI intact.
 	for attempt in 1 2; do
-		seq=$(history_revision) && get_hourly "$1" > "$HOURLY_FILE" &&
-			[ "$seq" = "$(history_revision)" ] && return 0
+		if seq=$(history_revision) && get_hourly "$1" > "$HOURLY_FILE" &&
+		   [ "$seq" = "$(history_revision)" ]; then
+			HOURLY_SEQ=$seq
+			return 0
+		fi
 	done
 	rm -f "$HOURLY_FILE"
 	return 1
@@ -354,6 +365,7 @@ get_hourly_safe() {
 }
 
 get_hourly_chunk() {
+	local revision= seq
 	local cursor="$2" offset="${3:-0}" total data next done=false
 	case "$offset" in ''|0[0-9]*|*[!0-9]*) printf '{"error":"Invalid history offset"}\n'; return ;; esac
 	# Bound arithmetic as well as the response; never accept a path from a caller.
@@ -361,7 +373,13 @@ get_hourly_chunk() {
 	[ "$((offset % 32768))" -eq 0 ] || { printf '{"error":"Invalid history offset"}\n'; return; }
 	if [ -z "$cursor" ]; then
 		[ "$offset" -eq 0 ] || { printf '{"error":"Invalid initial offset"}\n'; return; }
+		if [ -n "$4" ] && seq=$(history_revision) && revision=$(history_token "$1" "$seq") &&
+		   [ "$4" = "$revision" ]; then
+			printf '{"unchanged":true,"revision":"%s"}\n' "$revision"
+			return
+		fi
 		hourly_snapshot "$1" || { printf '{"error":"History snapshot failed"}\n'; return; }
+		revision=$(history_token "$1" "$HOURLY_SEQ") || revision=
 		cursor=${HOURLY_FILE##*/}
 	else
 		case "$cursor" in
@@ -380,86 +398,52 @@ get_hourly_chunk() {
 	data=$(dd if="$HOURLY_FILE" bs=32768 skip="$((offset / 32768))" count=1 2>/dev/null | base64 | tr -d '\n\r')
 	next=$((offset + 32768)); [ "$next" -le "$total" ] || next=$total
 	[ "$next" -lt "$total" ] || done=true
-	printf '{"cursor":"%s","offset":%s,"next":%s,"total":%s,"done":%s,"data":"%s"}\n' \
-		"$cursor" "$offset" "$next" "$total" "$done" "$data"
+	printf '{"cursor":"%s","offset":%s,"next":%s,"total":%s,"done":%s,"revision":"%s","data":"%s"}\n' \
+		"$cursor" "$offset" "$next" "$total" "$done" "$revision" "$data"
 	[ "$done" != true ] || rm -f "$HOURLY_FILE"
 }
 
 # Wake both workers from one boot-qualified monotonic observation.
 get_live() {
-	local sample at mono uptime age helper="${SELF_DIR:-/usr/share/traffic}/live-watch.sh"
-	if [ ! -r "$helper" ] || ! . "$helper" || ! live_touch; then
-		printf '{"ready":0,"bps_down":0,"bps_up":0,"source":""}\n'
-		return
+	local helper="${SELF_DIR:-/usr/share/traffic}/live-watch.sh"
+	if [ -r "$helper" ] && . "$helper" && live_touch && [ -r "$STATE_DIR/live.json" ]; then
+		# Buffer the single line in awk. Shell read and parameter expansion
+		# otherwise walk the entire chart every second for every viewer.
+		# Derive age from the same open file as the returned sample.
+		awk -v now="$live_ms" -v request="$input" '
+			NR == 1 {
+				header=substr($0,1,64)
+				if (!match(header,/^\{"at":[1-9][0-9]*,"monotonic_ms":(0|[1-9][0-9]*),/) ||
+				    substr($0,length($0))!="}") exit 1
+				split(substr(header,1,RLENGTH),f,/[:,]/)
+				if (length(f[2])>12 || length(f[4])>15) exit 1
+				age=now-f[4]
+				if (age<0 || age>=5000) exit 1
+				# The overview only displays the current rates and PPS.
+				# Unqualified calls still receive the complete five-minute chart.
+				end=length($0)
+				if (request ~ /[,{][[:space:]]*"compact"[[:space:]]*:[[:space:]]*1[[:space:]]*[,}]/) {
+					pos=index($0,",\"series\":[")
+					if (pos) end=pos
+				}
+				printf "%s,\"age_ms\":%.0f}\n",substr($0,1,end-1),age
+				exit
+			}
+			END { if (!NR) exit 1 }
+		' "$STATE_DIR/live.json" 2>/dev/null && return
 	fi
-	uptime=$live_ms
-	# live.sh writes one compact JSON line with the timestamp first. Read it
-	# once, so its age check and returned rates belong to the same snapshot.
-	# An unwatched sampler leaves its old file behind; waking it does not make
-	# that old rate a current observation.
-	if [ -r "$STATE_DIR/live.json" ] && IFS= read -r sample < "$STATE_DIR/live.json"; then
-		# Use the same boot clock as live.sh. Never renew an old sample
-		# when a browser polls again or the router adjusts its wall clock.
-		case "$sample" in
-			\{\"at\":*,\"monotonic_ms\":*,*\})
-				at=${sample#\{\"at\":}; at=${at%%,*}
-				mono=${sample#*,\"monotonic_ms\":}; mono=${mono%%,*}
-				;;
-			*) at=; mono= ;;
-		esac
-		case "$at:$mono" in
-			:*|*:|*:*:*|*[!0-9:]*|0*|*:0[0-9]*) ;;
-			*)
-				if [ -n "$uptime" ] && [ "${#mono}" -le 15 ] && [ "${#at}" -le 12 ] &&
-				   [ "$uptime" -ge "$mono" ] 2>/dev/null; then
-					age=$((uptime - mono))
-					if [ "$age" -lt 5000 ]; then
-						printf '%s,"age_ms":%s}\n' "${sample%\}}" "$age"
-						return
-					fi
-				fi
-				;;
-		esac
-	fi
-	# No current sample. Do not present this baseline as a measured zero.
 	printf '{"ready":0,"bps_down":0,"bps_up":0,"source":""}\n'
 }
 
-# Refresh a cold cache once, even before the next watched collector cycle.
+# The cache helper already decodes and validates the snapshot. Return its
+# result directly instead of expanding the same tree into shell variables.
 get_npu_status() {
-    local status schema npu_type tunnels_type accounting_type tick kind helper
-    helper="${SELF_DIR:-/usr/share/traffic}/npu-cache.py"
-    if [ -x /usr/bin/mtk-tops-status ] && [ -r "$helper" ] && [ -d "$STATE_DIR" ]; then
-        python3 -BS "$helper" "$STATE_DIR" /usr/bin/mtk-tops-status read 2>/dev/null || :
-    fi
-    if [ ! -r "$STATE_DIR/npu.json" ]; then
-        printf '{"available":false,"coverage":"collector_pending"}\n'
-        return
-    fi
-    status=$(head -c 131073 "$STATE_DIR/npu.json" 2>/dev/null)
-    if [ "${#status}" -le 131072 ] && jshn -r "$status" >/dev/null 2>&1 && json_load "$status" 2>/dev/null; then
-        json_get_var schema schema
-        json_get_type npu_type npu
-        json_get_type tunnels_type tunnels
-        json_get_type accounting_type accounting
-        case "$schema:$npu_type:$tunnels_type:$accounting_type" in
-            2:object:object:object|3:object:object:object|4:object:object:object)
-                json_get_type kind sample_mono_ms
-                if [ -z "$kind" ]; then
-                    printf '%s\n' "$status"
-                    return
-                fi
-                json_get_var tick sample_mono_ms
-                helper="${SELF_DIR:-/usr/share/traffic}/live-watch.sh"
-                if [ "$kind" = int ] && [ -r "$helper" ] && . "$helper" && live_clock &&
-                   [ "$tick" -ge 0 ] && [ "$tick" -le "$live_ms" ]; then
-                    printf '%s,"age_ms":%s}\n' "${status%\}}" "$((live_ms - tick))"
-                    return
-                fi ;;
-
-        esac
-    fi
-    printf '{"available":false,"coverage":"collector_invalid"}\n'
+	local helper="${SELF_DIR:-/usr/share/traffic}/npu-cache.py"
+	if [ -r "$helper" ] && [ -d "$STATE_DIR" ] &&
+	   { [ -x /usr/bin/mtk-tops-status ] || [ -r "$STATE_DIR/npu.json" ]; }; then
+		python3 -BS "$helper" "$STATE_DIR" /usr/bin/mtk-tops-status rpc 2>/dev/null && return
+	fi
+	printf '{"available":false,"coverage":"collector_pending"}\n'
 }
 
 # Bound responses and age them on the router clock, including after a crash.
@@ -499,13 +483,29 @@ get_window() {
 	printf '{"coverage":"unavailable","rows":[]}\n'
 }
 
+# rpcd sends the method in argv and its parameters as one line on stdin.
+case "$1" in
+	call)
+		read -r input
+		case "$2" in
+			getSummary) get_summary; exit $? ;;
+			getLive) get_live; exit $? ;;
+			getNpuStatus) get_npu_status; exit $? ;;
+		esac
+		;;
+esac
+
+. /usr/share/libubox/jshn.sh
+
 case "$1" in
 	list)
 		json_init
 		json_add_object "getSummary"; json_close_object
 		json_add_object "getWindow"; json_close_object
 		json_add_object "getPathTotals"; json_close_object
-		json_add_object "getLive"; json_close_object
+		json_add_object "getLive"
+		json_add_string "compact" "integer"
+		json_close_object
 		json_add_object "getNpuStatus"; json_close_object
 		json_add_object "getHourly"
 		json_add_string "hours" "integer"
@@ -514,6 +514,7 @@ case "$1" in
 		json_add_string "hours" "integer"
 		json_add_string "cursor" "string"
 		json_add_string "offset" "integer"
+		json_add_string "revision" "string"
 		json_close_object
 		json_add_object "getSeries"
 		json_add_string "range" "string"
@@ -525,31 +526,21 @@ case "$1" in
 		json_dump
 		;;
 	call)
-		read -r input
-		if [ "$2" = getSummary ]; then get_summary; exit $?; fi
 		json_load "$input" 2>/dev/null
 		json_get_var arg_hours hours
 		json_get_var arg_mode mode
 		json_get_var arg_range range
 		json_get_var arg_cursor cursor
 		json_get_var arg_offset offset
-		# rpcd invokes a plugin as "<script> call <method>" and passes the
-		# arguments as a JSON object on stdin, so the method is $2 - it is not
-		# part of that object.  Reading it out of the stdin JSON instead (which
-		# is what this did) matches nothing, because the caller only sends the
-		# parameters, and every call then answers "unknown method" while looking
-		# like a healthy object.
+		json_get_var arg_revision revision
 		case "$2" in
-			getSummary) get_summary ;;
 			getWindow) get_window ;;
 			getPathTotals)
 				python3 -BS /usr/share/traffic/window.py "$STATE_DIR" --path-totals ||
 					printf '{"coverage":"unavailable"}\n'
 				;;
-			getLive)    get_live ;;
-			getNpuStatus) get_npu_status ;;
 			getHourly)  get_hourly_safe "$arg_hours" ;;
-			getHourlyChunk) get_hourly_chunk "$arg_hours" "$arg_cursor" "$arg_offset" ;;
+			getHourlyChunk) get_hourly_chunk "$arg_hours" "$arg_cursor" "$arg_offset" "$arg_revision" ;;
 			getSeries)  get_series "$arg_range" ;;
 			resolveNow) resolve_now ;;
 			setIdentification) set_identification "$arg_mode" ;;

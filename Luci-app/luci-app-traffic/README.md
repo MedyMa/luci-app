@@ -582,18 +582,31 @@ redistributing.
 
 ## Realtime network and counter integrity
 
-The existing application/client list is unchanged. A separate network panel
-shows WAN download/upload in Mbps and RX/TX packets per second, plus a straight
-five-minute curve sampled every second. One procd worker reads the same WAN
-device for every browser. Rates use monotonic elapsed time; missed ticks,
-counter resets and device recreation produce gaps and a fresh baseline.
+The overview shows WAN download/upload in Mbps and RX/TX packets per second.
+It requests `getLive` with `{"compact":1}` to omit the five-minute series from
+each reply. The full series remains available via `ubus call luci.traffic getLive`.
+One procd worker reads the same WAN device for every browser. Rates use
+monotonic elapsed time. Missed ticks, counter resets and device recreation
+produce gaps and a fresh baseline. The sampler checks each history row before
+it can replace an older point. Gaps take up a slot but carry no weight in
+the average.
 Closing the page stops sampling after the 60-second watch expires. The default
 one-second path never scans conntrack, nft rules, PPE flow tables or hardware MIBs.
 
-The regular collector's connection scan retains uint64 counters as decimal
-strings while calculating deltas, including values above JavaScript's exact
-integer range. No separate current-flow table, ranking cache or browser poll
-is created.
+The overview can send the revision of a fully received hourly snapshot on
+the first chunk request. When the boot, time range and published sequence
+still match, rpcd replies with `unchanged` and skips aggregation and transfer.
+The page requests a full snapshot after 30 seconds even if the revision is
+unchanged. Clients that omit the revision always receive a full transfer.
+
+For up to 500 new host names the collector uses a disposable index in RAM.
+It reads only the shards needed for the host names and their suffixes.
+Replacing either catalogue invalidates the index and the resolved names.
+Large batches and incomplete shards use the original TSV lookup.
+
+The connection scan calculates small deltas directly when both counters have
+at most 15 decimal digits. It uses decimal string subtraction for larger
+uint64 values to retain single-byte changes above the exact integer range.
 
 On the matching 24.10 kernel, unique connection IDs prevent a reused tuple from
 inheriting old counters. The optional closed-connection ring recovers final
@@ -652,6 +665,7 @@ Set a rate threshold to zero to disable its alert. Recovery requires the rate to
 | `/usr/share/traffic/connections.awk` | connection deltas and counter quality metadata |
 | `/usr/share/traffic/realtime.sh` | one-second WAN sampling worker |
 | `/tmp/traffic/live.json` | bounded five-minute WAN rates and PPS |
+| `/tmp/traffic/catalog-v1/` | disposable index for application and category rules |
 | `/tmp/traffic/conntrack.json` | bounded private counter coverage diagnostics |
 | `/tmp/traffic/npu.json` | shared optional NPU telemetry cache |
 | `/usr/share/traffic/observations.py` | LAN observations and DNS decoding |

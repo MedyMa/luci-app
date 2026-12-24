@@ -549,7 +549,7 @@ identify() {
     fi
     dev=$(detect_lan_dev)
     if result=$(TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
-        timeout 3 python3 -B "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
+        timeout 3 python3 -BS "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
         "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX") && [ -n "$result" ]; then
         IDENTITY=$result
     else
@@ -574,7 +574,7 @@ identify() {
 # Fingerprint used to notice that the catalogue was replaced under us.
 catalog_fingerprint() {
     if command -v stat >/dev/null 2>&1 && [ -r "$CFG_APPMAP" ] && [ -r "$CFG_CATEGORIES" ]; then
-        stat -c '%i:%Y:%s' "$CFG_APPMAP" "$CFG_CATEGORIES" 2>/dev/null && return
+        stat -L -c '%d:%i:%y:%z:%s' "$CFG_APPMAP" "$CFG_CATEGORIES" 2>/dev/null && return
     fi
     printf '%s:%s\n' \
         "$(wc -c 2>/dev/null < "$CFG_APPMAP" || echo 0)" \
@@ -616,11 +616,75 @@ SITE_AWK='
     }
 '
 
+# Bucket each rule key, including single-label suffixes. The reader
+# still compares full keys, so collisions only cost an extra comparison.
+BUCKET_AWK='
+    function bucket(s,    i,b) {
+        b=length(s)
+        for (i=1;i<=8 && i<=length(s);i++)
+            b=(b*33+index("abcdefghijklmnopqrstuvwxyz0123456789-.",substr(s,i,1)))%64
+        return b
+    }
+'
+
+# The collector lock serializes index writers. Publish the marker last and
+# require a trailer on each shard to detect truncation or partial cleanup.
+build_catalog_index() {
+    local dir="$1"
+    [ -r "$CFG_APPMAP" ] && [ -r "$CFG_CATEGORIES" ] || return 1
+    mkdir -p "$dir" && [ ! -L "$dir" ] || return 1
+    LC_ALL=C awk -F'\t' -v dir="$dir" "$BUCKET_AWK"'
+        BEGIN { for (i=0;i<64;i++) file[i]=dir "/" i ".tsv" }
+        !/^#/ && $1!="" && $2!="" {
+            b=bucket($2)
+            kind=(FILENAME==ARGV[1] ? ($3=="H"?"H":"S") : "C")
+            print kind "\t" $2 "\t" $1 > file[b]
+            count[b]++
+        }
+        END {
+            for (i=0;i<64;i++) {
+                print "#\t" (count[i]+0) > file[i]
+                if (close(file[i])!=0) exit 1
+            }
+        }' "$CFG_APPMAP" "$CFG_CATEGORIES" || return 1
+    printf 'v1\n' > "$dir/ready"
+}
+
 resolve_batch() {
-    awk -v appmap="$CFG_APPMAP" -v catmap="$CFG_CATEGORIES" -v hosts="$1" '
+    local dir="$STATE_DIR/catalog-v1"
+    # Large batches already need most shards. Use the original direct scan
+    # for those, and whenever the disposable index cannot be used.
+    if [ "${2:-501}" -le 500 ] && [ -s "$STATE_DIR/catfp" ] &&
+       { [ -s "$dir/ready" ] || build_catalog_index "$dir"; }; then
+        resolve_rules "$1" "$dir" && return 0
+        rm -f "$dir/ready"
+    fi
+    resolve_rules "$1" ""
+}
+
+resolve_rules() {
+    LC_ALL=C awk -v appmap="$CFG_APPMAP" -v catmap="$CFG_CATEGORIES" -v hosts="$1" -v dir="$2" '
     # The registrable domain: the fallback label when a host name is in neither
     # table.  A small public-suffix list is enough for that.
-    '"$SITE_AWK"'
+    '"$SITE_AWK$BUCKET_AWK"'
+    function load_shard(path,    line,row,n,done,fields) {
+        while ((getline line < path)>0) {
+            if (done) return 0
+            fields=split(line,row,"\t")
+            if (fields==2 && row[1]=="#" && row[2]==(n+0)) {
+                done=1
+                continue
+            }
+            if (fields!=3 || row[1]!~/^[HSC]$/ || row[2]=="" || row[3]=="") return 0
+            n++
+            if (!(row[2] in wanted)) continue
+            if (row[1]=="H") ahost[row[2]]=row[3]
+            else if (row[1]=="S") asuf[row[2]]=row[3]
+            else csuf[row[2]]=row[3]
+        }
+        close(path)
+        return done
+    }
     # Longest suffix that the table knows, walking one label at a time.  This is
     # what keeps the lookup O(labels) instead of a scan over every key.
     function longest(h, tab,   s, i) {
@@ -646,7 +710,12 @@ resolve_batch() {
             }
         }
         close(hosts)
-        while ((getline l < appmap) > 0) {
+        if (dir!="") {
+            for (key in wanted) need[bucket(key)]=1
+            # Never print a partial batch before a retry against the TSVs.
+            for (b in need) if (!load_shard(dir "/" b ".tsv")) exit 1
+        }
+        while (dir=="" && (getline l < appmap) > 0) {
             if (l ~ /^#/ || l == "") continue
             split(l, f, "\t")
             if (nreq<=500 && !(f[2] in wanted)) continue
@@ -655,7 +724,7 @@ resolve_batch() {
             else             asuf[f[2]] = f[1]
         }
         close(appmap)
-        while ((getline l < catmap) > 0) {
+        while (dir=="" && (getline l < catmap) > 0) {
             if (l ~ /^#/ || l == "") continue
             split(l, f, "\t")
             if (nreq<=500 && !(f[2] in wanted)) continue
@@ -679,7 +748,7 @@ resolve_batch() {
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
-    local fp
+    local fp previous= second=
     if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
         printf '0\n' > "$STATE_DIR/pending"
         return 0
@@ -692,11 +761,17 @@ resolve_names() {
     # A replaced catalogue invalidates every cached answer, so start over.  The
     # whole known set is then re-resolved in a single batch.
     fp=$(catalog_fingerprint)
-    if [ "$(cat "$STATE_DIR/catfp" 2>/dev/null)" != "$fp" ]; then
+    if [ -r "$STATE_DIR/catfp" ]; then
+        { IFS= read -r previous; IFS= read -r second; } < "$STATE_DIR/catfp" || :
+        [ -z "$second" ] || previous="$previous
+$second"
+    fi
+    if [ "$previous" != "$fp" ]; then
+        rm -f "$STATE_DIR/catalog-v1/ready" || return 1
         : > "$STATE_DIR/namemap.tsv"
         printf '0\n' > "$STATE_DIR/nmtime"
         rm -f "$STATE_DIR/pins.tsv"
-        printf '%s\n' "$fp" > "$STATE_DIR/catfp"
+        printf '%s\n' "$fp" > "$STATE_DIR/catfp" || return 1
         log "catalogue changed, re-resolving known host names"
     fi
     # Snapshots expire and change order even if their byte length is unchanged.
@@ -718,7 +793,8 @@ resolve_names() {
         local pending now last
         pending=$(wc -l < "$STATE_DIR/newhosts.txt" 2>/dev/null || echo 0)
         now=$(date +%s 2>/dev/null || echo 0)
-        last=$(sed -n '1p' "$STATE_DIR/nmtime" 2>/dev/null)
+        last=
+        IFS= read -r last 2>/dev/null < "$STATE_DIR/nmtime" || :
         case "$last" in ''|*[!0-9]*) last=0 ;; esac
         # Batch idle names, but classify a short connection in its own scan.
         if [ ! -f "$STATE_DIR/resolve.now" ] &&
@@ -728,7 +804,7 @@ resolve_names() {
             return 0
         fi
         rm -f "$STATE_DIR/resolve.now"
-        resolve_batch "$STATE_DIR/newhosts.txt" >> "$STATE_DIR/namemap.tsv" 2>/dev/null
+        resolve_batch "$STATE_DIR/newhosts.txt" "$pending" >> "$STATE_DIR/namemap.tsv" 2>/dev/null || return 1
         printf '%s\n' "$now" > "$STATE_DIR/nmtime.new" && mv -f "$STATE_DIR/nmtime.new" "$STATE_DIR/nmtime"
     fi
     printf '0\n' > "$STATE_DIR/pending"
@@ -1691,7 +1767,10 @@ peak_read() {
     # silence it, and this runs every second - a router that logged a missing
     # file once a tick would write 86400 lines a day about nothing.
     [ -r "$STATE_DIR/live.json" ] || return 0
-    IFS= read -r lj < "$STATE_DIR/live.json" 2>/dev/null || return 0
+    # The timestamp, ready flag and rates precede the five-minute chart.
+    # Stop after the header on BusyBox ash. Fall back on shells without -n.
+    IFS= read -r -n 192 lj 2>/dev/null < "$STATE_DIR/live.json" ||
+        IFS= read -r lj 2>/dev/null < "$STATE_DIR/live.json" || return 0
     case "$lj" in
         *'"ready":1'*) ;;
         *) return 0 ;;
@@ -2157,22 +2236,26 @@ prune_hourly() {
 
 # ---------------------------------------------------------------- snapshot for rpcd
 # Most timestamps and option labels contain no JSON escape characters.
-# Avoid spawning sed for those strings; keep the original parser as the
-# fallback, including its existing treatment of embedded newlines.
+# Keep simple strings on the shell path and sanitize control characters
+# before escaping quotes and backslashes in unusual labels.
 json_escape() {
-    case "$1" in
-        *\\*|*'"'*) printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' ;;
-        *) printf '%s' "$1" ;;
+    local value="$1"
+    case "$value" in
+        *[[:cntrl:]]*) value=$(printf '%s' "$value" | LC_ALL=C tr '[:cntrl:]' ' ') ;;
+    esac
+    case "$value" in
+        *\\*|*'"'*) printf '%s' "$value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' ;;
+        *) printf '%s' "$value" ;;
     esac
 }
 
 summary_self() {
     local input="$1" IFS=' ' n=0 addr
     # Ordinary address labels have no shell wildcard or JSON escape characters.
-    # Keep the existing exact pipeline for unusual configured input.
+    # Normalize unusual configured input before writing a JSON string.
     case "$input" in
         *[!0123456789abcdefABCDEF:.\ ]*)
-            printf '%s' "$input" | tr ' ' '\n' | grep -v '^$' | head -4 | tr '\n' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+            printf '%s' "$input" | tr ' ' '\n' | grep -v '^$' | head -4 | LC_ALL=C tr '[:cntrl:]' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g'
             ;;
         *)
             # The character whitelist makes word splitting safe (no glob).
@@ -2187,16 +2270,38 @@ summary_self() {
     return 0
 }
 
+# Unquoted JSON counters must be canonical. Reject oversized values before
+# passing them to a numeric conversion or to the browser.
+summary_uint() {
+    case "$1" in ''|0?*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 20 ]
+}
+
+SUMMARY_AWK='
+    function amount(v) { return length(v)<=20 && v ~ /^[0-9]+$/ }
+    function label(s,    escaped) {
+        if (s !~ /[[:cntrl:]"\\]/) return s
+        gsub(/[[:cntrl:]]/, " ", s)
+        while (match(s,/["\\]/)) {
+            escaped=escaped substr(s,1,RSTART-1) "\\" substr(s,RSTART,1)
+            s=substr(s,RSTART+1)
+        }
+        return escaped s
+    }
+'
+
 write_summary() {
     local hour flows dnsmap wd wu devices pending rounds router
+    local totals="$STATE_DIR/totals.tsv"
+    [ -f "$totals" ] && [ -r "$totals" ] || totals=/dev/null
     hour=; pending=; rounds=; router=
     [ ! -r "$STATE_DIR/hour" ] || IFS= read -r hour < "$STATE_DIR/hour" || :
     [ ! -r "$STATE_DIR/pending" ] || IFS= read -r pending < "$STATE_DIR/pending" || :
     [ ! -r "$STATE_DIR/rounds" ] || IFS= read -r rounds < "$STATE_DIR/rounds" || :
     [ ! -r "$STATE_DIR/router.tsv" ] || IFS= read -r router < "$STATE_DIR/router.tsv" || :
-    case "$pending" in ''|*[!0-9]*) pending=0 ;; esac
-    case "$rounds" in ''|*[!0-9]*) rounds=0 ;; esac
-    case "$router" in ''|*[!0-9]*) router=0 ;; esac
+    summary_uint "$pending" || pending=0
+    summary_uint "$rounds" || rounds=0
+    summary_uint "$router" || router=0
     # wc -l, not "grep -c . || echo 0": an empty file makes grep print 0 *and*
     # exit non-zero, so the fallback would append a second 0 and the "field":
     # value would end up spanning two lines, which is not valid JSON.
@@ -2207,7 +2312,7 @@ write_summary() {
     devices=
     # Keep the billing ledger address-keyed. Present a confirmed dual-stack
     # station once, using its busiest address as a stable display key.
-    awk -F'\t' -v devices="$STATE_DIR/devices.tsv" '
+    awk -F'\t' -v devices="$STATE_DIR/devices.tsv" "$SUMMARY_AWK"'
         BEGIN {
             while ((getline l < devices)>0) {
                 split(l,f,"\t"); mac[f[1]]=f[2]
@@ -2215,7 +2320,7 @@ write_summary() {
             close(devices)
         }
         {
-            if (!$1 || $2 !~ /^[0-9]+$/) { invalid = 1; next }
+            if (!$1 || !amount($2)) { invalid = 1; next }
             id=($1 in mac)?mac[$1]:$1
             total[id]+=$2
             if ($2>peak[id]) { primary[id]=$1; peak[id]=$2 }
@@ -2252,7 +2357,7 @@ write_summary() {
         [ "$ACCT_ON" = "1" ] && [ "$ACCT_OFFLOAD" = "1" ] && printf ',"acct_offload":1'
         if [ "$ACCT_ON" = "1" ]; then
             printf ',"accounted":{'
-            awk -F'\t' '{ d += $2; u += $3 } END { printf "\"down\":%.0f,\"up\":%.0f}", d + 0, u + 0 }' \
+            awk -F'\t' "$SUMMARY_AWK"'amount($2) && amount($3) { d += $2; u += $3 } END { printf "\"down\":%.0f,\"up\":%.0f}", d + 0, u + 0 }' \
                 "$STATE_DIR/acct.tsv" 2>/dev/null || printf '"down":0,"up":0}'
         fi
         if [ -s "$STATE_DIR/acct.off" ]; then
@@ -2273,8 +2378,8 @@ write_summary() {
         if [ -n "$WAN_IF" ] && [ -s "$STATE_DIR/wan.tsv" ]; then
             wd=0; wu=0
             { read -r wd; read -r wu; } < "$STATE_DIR/wan.tsv"
-            case "$wd" in ''|*[!0-9]*) wd=0 ;; esac
-            case "$wu" in ''|*[!0-9]*) wu=0 ;; esac
+            summary_uint "$wd" || wd=0
+            summary_uint "$wu" || wu=0
             printf ',"iface":{"dev":"%s","down":%s,"up":%s}' "$(json_escape "$WAN_IF")" "$wd" "$wu"
         fi
         # Whether the firewall offloads, always published: the attribution is
@@ -2295,11 +2400,11 @@ write_summary() {
         # three processes on every snapshot, and a snapshot is written on every
         # poll.  A partial selection sort over N is a few thousand comparisons.
         awk -F'\t' -v acagg="$STATE_DIR/ac.agg" -v leases="$STATE_DIR/devices.tsv" \
-            -v top="$CFG_TOP_APPS" '
+            -v top="$CFG_TOP_APPS" "$SUMMARY_AWK"'
           BEGIN {
               while ((getline l < acagg) > 0) {
                   split(l, f, "\t")
-                  if (f[1] == "") continue
+                  if (f[1] == "" || !amount(f[2]) || !amount(f[3])) continue
                   acn[f[1]] = f[2] + 0; acb[f[1]] = f[3] + 0; act[f[1]] = f[4]
               }
               close(acagg)
@@ -2319,6 +2424,7 @@ write_summary() {
               n = 0
           }
           {
+              if ($1=="" || !amount($2) || !amount($3)) next
               t = $2 + $3
               if (t <= 0) next
               n++; key[n] = $1; val[n] = t; upv[n] = $2; dnv[n] = $3
@@ -2338,12 +2444,12 @@ write_summary() {
                   disp = (who in lname) ? lname[who] : who
                   if (i > 1) printf ","
                   printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f,\"clients\":%.0f,\"top\":\"%s\",\"top_bytes\":%.0f%s}",
-                         key[i], dnv[i], upv[i], acn[key[i]], disp, wb, (key[i] in proto) ? ",\"proto\":1" : ""
+                         label(key[i]), dnv[i], upv[i], acn[key[i]], label(disp), wb, (key[i] in proto) ? ",\"proto\":1" : ""
               }
-          }' "$STATE_DIR/totals.tsv" 2>/dev/null
+          }' "$totals" 2>/dev/null
         printf '],"clients":['
         # same trick for the busiest clients
-        awk -F'\t' -v leases="$STATE_DIR/devices.tsv" -v top="$CFG_TOP_CLIENTS" '
+        awk -F'\t' -v leases="$STATE_DIR/devices.tsv" -v top="$CFG_TOP_CLIENTS" "$SUMMARY_AWK"'
           BEGIN {
               while ((getline l < leases) > 0) {
                   if (split(l, f, "\t")==4) lname[f[1]]=f[3]
@@ -2365,31 +2471,35 @@ write_summary() {
                                 ti = cip[i]; cip[i] = cip[m]; cip[m] = ti }
                   disp = (cip[i] in lname) ? lname[cip[i]] : cip[i]
                   if (i > 1) printf ","
-                  printf "{\"ip\":\"%s\",\"name\":\"%s\",\"bytes\":%.0f}", cip[i], disp, cby[i]
+                  printf "{\"ip\":\"%s\",\"name\":\"%s\",\"bytes\":%.0f}", label(cip[i]), label(disp), cby[i]
               }
           }' "$STATE_DIR/device-totals.tsv" 2>/dev/null
         printf '],"totals":{'
-        awk -F'\t' -v clients="$STATE_DIR/clients.tsv" '
+        awk -F'\t' -v clients="$STATE_DIR/clients.tsv" "$SUMMARY_AWK"'
             BEGIN {
                 while ((rc = getline l < clients) > 0) {
                     split(l, f, "\t")
-                    if (!f[1] || f[2] !~ /^[0-9]+$/) invalid = 1
+                    if (!f[1] || !amount(f[2])) invalid = 1
                     client_bytes += f[2] + 0
                 }
                 close(clients)
             }
             {
+            if ($1=="" || !amount($2) || !amount($3)) next
             up += $2; down += $3
             if ($1 == "Other") ou += $2 + $3
         } END {
             printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f", down, up, ou
             if (rc == 0 && !invalid) printf ",\"client_bytes\":%.0f", client_bytes
-        }' "$STATE_DIR/totals.tsv" 2>/dev/null
+        }' "$totals" 2>/dev/null
         printf ',"router":%s' "$router"
         [ -z "$devices" ] || printf ',"client_count":%s' "$devices"
         # The second field preserves legacy counters. New cross-client matches are forbidden.
         # Older empty sessions stored four separate lines of zeroes.
-        awk -F'\t' 'NR == 1 { printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4 }' \
+        awk -F'\t' "$SUMMARY_AWK"'NR == 1 {
+            for (i=1;i<=4;i++) if (!amount($i)) $i=0
+            printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4
+        }' \
             "$STATE_DIR/stat.tsv" 2>/dev/null
         printf '}}\n'
     } > "$STATE_DIR/summary.json.new" 2>/dev/null \
@@ -2460,7 +2570,7 @@ collect_rounds() {
         CLIENT_CT_OK=0
         if classify; then CLIENT_CT_OK=$CT_CONTIGUOUS; fi
         if [ "$CLIENT_CT_OK" != 1 ] || [ -z "$WINDOW_FILE" ] ||
-           ! timeout 2 python3 -B "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; then
+           ! timeout 2 python3 -BS "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; then
             rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
         fi
         rm -f "$STATE_DIR/window.tsv"
@@ -2494,11 +2604,8 @@ collect_rounds() {
             SITE_ICONS_AT=$now
             /bin/sh /usr/share/traffic/website-icons.sh 9>&- >/dev/null 2>&1 &
         fi
-        # The page's realtime meter samples once a second, which is finer than a
-        # round.  This is a tick loop rather than one `sleep $CFG_INTERVAL` so the
-        # sampler can run between rounds.  live.sh exits after two stat() calls
-        # unless the page is open (rpcd writes the timestamp when it polls), so a
-        # router nobody is watching pays nothing for this.
+        # The independent realtime worker publishes at most once a second.
+        # Sample the cached peak on each tick without starting another worker.
         #
         # The deadline is taken from the START of the round, not from the end of
         # the previous tick.  Sleeping a fixed second AFTER the sampler made every
