@@ -3061,8 +3061,8 @@ function injectCss() {
 		'--tf-fg:var(--font-color,#20303d);--tf-dim:#68727c;',
 		'--tf-shadow:0 6px 22px rgba(31,66,102,.10);',
 		'--tf-down:#0a84ff;--tf-up:#30d158;--tf-tops-ok:#16734a;',
-		'--tf-chart-down:#087fa9;--tf-chart-up:#8a46bd;--tf-plot:#f8fafc;--tf-mesh:#dbe3ea;',
-		'--tf-area-down:rgba(8,127,169,.04);--tf-area-up:rgba(138,70,189,.03);',
+		'--tf-plot:#f8fafc;--tf-mesh:#dbe3ea;',
+		'--tf-area-down:rgba(10,132,255,.04);--tf-area-up:rgba(48,209,88,.03);',
 		/* width, not just flex:1: the page is a flex item in the wrapper LuCI
 		 * puts a view in, and as one it was sized by its own content.  With the
 		 * cards laid out inside it that came out circular - the halves took
@@ -3265,7 +3265,6 @@ function injectCss() {
 		 * magnitudes, so without a key a small upload reads as a stray line */
 		'.tf-page .tf-chart-legend{display:flex;gap:.9rem;margin-left:auto;font-size:.76rem;color:var(--tf-dim);}',
 		'.tf-page .tf-chart-legend span{display:inline-flex;align-items:center;gap:.34rem;}',
-		'.tf-page .tf-chart-card{--tf-down:var(--tf-chart-down);--tf-up:var(--tf-chart-up);}',
 		'.tf-page .tf-chart-legend i{width:1rem;height:2px;border-radius:2px;display:inline-block;}',
 		'.tf-page .tf-chart-legend .tf-lg-down i{background:var(--tf-down);}',
 		'.tf-page .tf-chart-legend .tf-lg-up i{background:var(--tf-up);}',
@@ -3568,8 +3567,8 @@ function injectCss() {
 		'--tf-fg:#e6edf3;--tf-dim:#aeb5bc;',
 		'--tf-shadow:0 6px 22px rgba(0,0,0,.35);',
 		'--tf-down:#55c7ff;--tf-up:#42d993;--tf-tops-ok:#66deb0;',
-		'--tf-chart-down:#62c7ee;--tf-chart-up:#bb85e0;--tf-plot:#121416;--tf-mesh:#353a3f;',
-		'--tf-area-down:rgba(98,199,238,.035);--tf-area-up:rgba(187,133,224,.025);}',
+		'--tf-plot:#121416;--tf-mesh:#353a3f;',
+		'--tf-area-down:rgba(85,199,255,.035);--tf-area-up:rgba(66,217,147,.025);}',
 		/* Layout by width rather than by device: the cards stack as soon as they
 		 * cannot both fit, and the two columns a phone cannot spare (the busiest
 		 * client and the device count) drop out there instead of squeezing the
