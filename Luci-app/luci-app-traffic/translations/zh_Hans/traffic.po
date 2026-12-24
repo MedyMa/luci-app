@@ -120,8 +120,12 @@ msgid "Peak (interval avg)"
 msgstr "峰值（区间均值）"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
-msgid "Peak (1 s)"
-msgstr "峰值（1 秒）"
+msgid "%s s interval averages"
+msgstr "曲线为 %s 秒均值"
+
+#: htdocs/luci-static/resources/view/traffic/overview.js
+msgid "Split vertical scale"
+msgstr "纵轴分段显示"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
 msgid "avg down"

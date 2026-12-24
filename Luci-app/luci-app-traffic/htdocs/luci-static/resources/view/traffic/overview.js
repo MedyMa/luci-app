@@ -1052,7 +1052,26 @@ function niceTop(peak) {
  * translucent area, drawn by hand so it needs no chart library and inherits the
  * page's colours.  A flat zero reads as a line on the floor rather than as a
  * gap. */
-function makeChart(series, interval) {
+function chartStats(series) {
+	var stats = { avgMax: 0, down: 0, up: 0, pk: null, pu: null };
+	series.forEach(function(p, index) {
+		stats.down += p.down;
+		stats.up += p.up;
+		stats.avgMax = Math.max(stats.avgMax, p.down, p.up);
+		if (!(p.pn > 0)) return;
+		if (!stats.pk || p.pk > stats.pk.value) stats.pk = { index: index, value: p.pk };
+		if (!stats.pu || p.pu > stats.pu.value) stats.pu = { index: index, value: p.pu };
+	});
+	stats.sampleMax = stats.pk ? Math.max(stats.pk.value, stats.pu.value) : 0;
+	stats.top = niceTop(Math.max(stats.avgMax, stats.sampleMax));
+	// Retain readable interval curves when a short burst would otherwise
+	// compress the entire average scale into less than a quarter of the plot.
+	var avgTop = niceTop(stats.avgMax);
+	stats.split = stats.avgMax > 0 && stats.top > 4 * avgTop ? avgTop : 0;
+	return stats;
+}
+
+function makeChart(series, interval, stats) {
 	var narrow = (typeof window !== 'undefined') && (window.innerWidth || 0) > 0 &&
 		window.innerWidth <= CHART_NARROW_MAX;
 	var pad = narrow ? CHART_NARROW_PAD : CHART_PAD;
@@ -1061,18 +1080,17 @@ function makeChart(series, interval) {
 	var iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
 	var n = series.length;
 
-	var peak = 0;
-	for (var i = 0; i < n; i++) {
-		if (series[i].down > peak) peak = series[i].down;
-		if (series[i].up > peak) peak = series[i].up;
-	}
-	var top = niceTop(peak);
+	var top = stats.top, split = stats.split;
 
 	var start = n && series[0].t, span = n && series[n - 1].t - start;
 	var x = function(k) { return pad.l + (span > 0 ? (series[k].t - start) * iw / span : iw / 2); };
-	var y = function(v) { return pad.t + ih - (Math.max(0, Math.min(1, v / top)) * ih); };
+	var y = function(v) {
+		var ratio = !split ? v / top : v <= split ? 0.7 * v / split :
+			0.7 + 0.3 * (v - split) / (top - split);
+		return pad.t + ih * (1 - ratio);
+	};
 	var chunks = [], chunk = [];
-	for (i = 0; i < n; i++) {
+	for (var i = 0; i < n; i++) {
 		if (chunk.length && interval > 0 &&
 			(series[i].t - series[i - 1].t > interval * 2.5 || series[i].t <= series[i - 1].t)) {
 			chunks.push(chunk); chunk = [];
@@ -1086,8 +1104,9 @@ function makeChart(series, interval) {
 	});
 
 	/* horizontal grid, with the value on each line */
-	for (var gi = 0; gi <= 2; gi++) {
-		var gv = top * (gi / 2), gy = y(gv);
+	var ticks = split ? [0, split / 2, split, top] : [0, top / 2, top];
+	for (var gi = 0; gi < ticks.length; gi++) {
+		var gv = ticks[gi], gy = y(gv);
 		svg.appendChild(S('line', {
 			'x1': pad.l, 'x2': W - pad.r, 'y1': gy, 'y2': gy,
 			'class': 'tf-grid',
@@ -1103,6 +1122,11 @@ function makeChart(series, interval) {
 			'class': 'tf-chart-tick', 'text': fmtRate(gv)
 		}));
 	}
+
+	if (split) svg.appendChild(S('text', {
+		'x': W - pad.r / 2, 'y': (y(split) + y(top)) / 2, 'text-anchor': 'middle',
+		'class': 'tf-chart-tick', 'text': '//'
+	}));
 
 	/* A smooth curve through the samples rather than a chain of straight
 	 * segments.  Monotone cubic interpolation - the same shape d3 calls
@@ -1180,24 +1204,17 @@ function makeChart(series, interval) {
 	if (!n) return svg;
 	path('down');
 	path('up');
-	/* A one-second burst can dwarf the interval average. Keep the measured
-	 * average scale and mark clipped bursts at their containing interval. */
-	var maxima = { pk: null, pu: null };
-	for (i = 0; i < n; i++) {
-		if (!(series[i].pn > 0)) continue;
-		['pk', 'pu'].forEach(function(key) {
-			if (series[i][key] > top && (!maxima[key] || series[i][key] > maxima[key].value))
-				maxima[key] = { index: i, value: series[i][key] };
-		});
-	}
-	[['pk', 'down', -4], ['pu', 'up', 4]].forEach(function(mark) {
-		var found = maxima[mark[0]];
-		if (!found) return;
-		var mx = x(found.index) + mark[2], my = pad.t + 3;
+	// The tip uses the same coordinates as the grid. Keep the two markers
+	// on opposite sides of their tips if they share one time bucket.
+	[['pk', 'down', _('Received')], ['pu', 'up', _('Sent')]].forEach(function(mark) {
+		var found = stats[mark[0]];
+		if (!found || !found.value) return;
+		var mx = x(found.index), my = y(found.value);
+		var above = stats.pk.value >= stats.pu.value ? mark[0] === 'pk' : mark[0] === 'pu';
 		svg.appendChild(S('path', {
-			'd': 'M' + mx.toFixed(1) + ' ' + my + 'l-4 7h8z',
+			'd': 'M' + mx.toFixed(1) + ' ' + my.toFixed(1) + (above ? 'l-4 -7h8z' : 'l-4 7h8z'),
 			'class': 'tf-peak-mark tf-peak-mark-' + mark[1]
-		}, [S('title', { 'text': _('Peak (1 s)') + ': ' + fmtRate(found.value) })]));
+		}, [S('title', { 'text': mark[2] + ' · ' + _('Peak (1 s)') + ' ' + fmtRate(found.value) })]));
 	});
 
 	/* first and last timestamp, so the window is unambiguous */
@@ -1848,7 +1865,8 @@ return view.extend({
 			return { t: Number(p[0]) || 0, down: (Number(p[1]) || 0) / iv, up: (Number(p[2]) || 0) / iv,
 				pk: Number(p[3]) || 0, pu: Number(p[4]) || 0, pn: Number(p[5]) || 0 };
 		});
-		this.chartEl.appendChild(makeChart(series, iv));
+		var stats = chartStats(series);
+		this.chartEl.appendChild(makeChart(series, iv, stats));
 		if (!pts.length) {
 			var empty = el('div', { 'class': 'tf-chart-empty' }, [ _('No samples yet') ]);
 			this.chartEl.appendChild(empty);
@@ -1856,27 +1874,16 @@ return view.extend({
 			return;
 		}
 
-		/* The peak is quoted from the one second samples whenever a point has any,
-		 * and the label says which of the two it is showing.  The highest round
-		 * average is not a peak: a gigabit burst inside one round reads a tenth
-		 * of what it was, which is how a 991 Mbps speed test was published as
-		 * 12.9 MiB/s while the live rate beside it read higher than its own
-		 * "peak".  Where no one second sample exists - nobody had the page open,
-		 * or the router rebooted and the session tier went with it - the round
-		 * average is the only honest number and it is labelled as such. */
-		var peak = 0, peakN = 0, sumD = 0, sumU = 0;
-		series.forEach(function(p) {
-			if (p.down > peak) peak = p.down;
-			if (p.up > peak) peak = p.up;
-			if (p.pk > peak) peak = p.pk;
-			if (p.pu > peak) peak = p.pu;
-			peakN += p.pn;
-			sumD += p.down; sumU += p.up;
-		});
 		var first = series[0].t, last = series[series.length - 1].t;
-		this.chartNote.textContent = (peakN > 0 ? _('Peak (1 s)') : _('Peak (interval avg)')) + ' ' + fmtRate(peak) +
-			' · ' + _('avg down') + ' ' + fmtRate(sumD / series.length) +
-			' / ' + _('up') + ' ' + fmtRate(sumU / series.length) +
+		var notes = [];
+		if (stats.pk) notes.push(_('Peak (1 s)') + ' ' + fmtRate(stats.sampleMax));
+		if (!stats.pk || stats.avgMax > stats.sampleMax)
+			notes.push(_('Peak (interval avg)') + ' ' + fmtRate(stats.avgMax));
+		notes.push(_('%s s interval averages').replace('%s', String(iv)));
+		if (stats.split) notes.push(_('Split vertical scale'));
+		this.chartNote.textContent = notes.join(' · ') +
+			' · ' + _('avg down') + ' ' + fmtRate(stats.down / series.length) +
+			' / ' + _('up') + ' ' + fmtRate(stats.up / series.length) +
 			' · ' + hhmm(first) + '–' + hhmm(last);
 	},
 

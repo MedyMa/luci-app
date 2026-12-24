@@ -435,9 +435,11 @@ separated in name order, which is likewise rank-independent.
   and hour tiers live in `<datadir>` (`series60.tsv`, `series1h.tsv`) so they
   survive a reboot; the 10 s tier is session state in `/tmp`. A quiet round is
   recorded as a zero point rather than skipped. Points use actual timestamps;
-  missing intervals break the curve and its fill. The y axis describes interval
-  averages. A larger one-second peak is marked and quoted separately so it
-  cannot flatten the average-rate curve. A colour key
+  missing intervals break the curve and its fill. The curves show interval
+  averages. From r15 the vertical axis also covers measured one-second peaks.
+  Coloured triangles mark each direction's highest sample in its time bucket.
+  When the full scale exceeds four times the average scale, a labelled split
+  reserves the lower 70% of the chart for the average scale. A colour key
   names the two curves under the header, because they often differ by orders of
   magnitude and a small upload curve would otherwise read as a stray line.
 * **Donut card and throughput card** — the composition and the curve are the two
