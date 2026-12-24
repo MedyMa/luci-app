@@ -144,6 +144,64 @@ function throughput() {
 	};
 }
 
+// Match Traffic's scale in bits/s. The percentile only selects the axis,
+// never filters a peak. Both packages can be installed independently.
+function ratePlot(points,end,span,ticks) {
+	const active=[];
+	for (const p of points) {
+		const v=p && Math.max(p[1]??0,p[2]??0);
+		if (v>0) active.push(v);
+	}
+	active.sort((a,b)=>a-b);
+	const peak=active[active.length-1]||0;
+	function nice(v) {
+		const base=10**Math.floor(Math.log10(Math.max(1,v)));
+		return ([1,1.5,2,3,4,5,6,8].find(n=>n*base>=v)||10)*base;
+	}
+	const top=nice(Math.max(5,peak));
+	const typical=active[Math.ceil(active.length*.9)-1];
+	const knee=active.length>=10 && top>=16*typical ? Math.max(1,nice(typical/8),top/65536) : 0;
+	const log=knee && Math.log1p(top/knee);
+	ticks.forEach((tick,i)=>{
+		const f=1-i/(ticks.length-1);
+		const value=log ? knee*Math.expm1(f*log) : top*f;
+		tick.textContent=rate(value);
+	});
+	function path(i) {
+		let d='',fill='',run=[];
+		const fmt=v=>v.toFixed(3);
+		function finish() {
+			if (!run.length) return;
+			// Monotone cubic interpolation. Horizontal tangents at extrema
+			// keep each segment between its two measured endpoints.
+			let part='M'+fmt(run[0].x)+' '+fmt(run[0].y);
+			if (run.length===1) part+='h0';
+			for (let j=1;j<run.length;j++) {
+				const a=run[j-1], b=run[j], dx=(b.x-a.x)/3;
+				part+='C'+fmt(a.x+dx)+' '+fmt(a.y+dx*a.m)+' '+fmt(b.x-dx)+' '+fmt(b.y-dx*b.m)+' '+fmt(b.x)+' '+fmt(b.y);
+			}
+			d+=part;
+			fill+=part+'V150H'+fmt(run[0].x)+'Z';
+			run=[];
+		}
+		for (const p of points) {
+			if (p?.[i]==null) { finish(); continue; }
+			const x=600*(1-(end-p[0])/span);
+			const y=150*(1-(log ? Math.log1p(p[i]/knee)/log : p[i]/top));
+			const a=run[run.length-1], b=run[run.length-2];
+			if (a && x<=a.x) finish();
+			else if (b) {
+				const h=a.x-b.x, k=x-a.x, left=(a.y-b.y)/h, right=(y-a.y)/k;
+				if (left*right>0) a.m=3*(h+k)/((h+2*k)/left+(2*h+k)/right);
+			}
+			run.push({x,y,m:0});
+		}
+		finish();
+		return {d,fill};
+	}
+	return {peak,log,path};
+}
+
 return view.extend({
 	handleSave:null, handleSaveApply:null, handleReset:null,
 	render() {
@@ -237,9 +295,10 @@ return view.extend({
 		const txApply=E('button',{type:'button',disabled:true,'aria-label':'应用 sing-box 策略'},'应用策略');
 		const graph = div('ei-graph');
 		const ns='http://www.w3.org/2000/svg', svg=document.createElementNS(ns,'svg');
-		svg.setAttribute('viewBox','0 0 600 110');
+		svg.setAttribute('viewBox','0 0 600 150');
 		svg.setAttribute('preserveAspectRatio','none');
-		const ticks=Array.from({length:4},()=>E('small'));
+		const ticks=Array.from({length:6},()=>E('small'));
+		const windowLabel=E('small',{},'最近 1 分钟');
 		const scale=div('ei-scale',ticks);
 		const curves=['ei-enc','ei-dec'].map(cls=>{
 			const area=document.createElementNS(ns,'path');
@@ -552,7 +611,7 @@ return view.extend({
 		});
 		openclash.hidden=true;
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r38'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r39'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('updated','small'),field('actual','span'),info('ei-about','关于 EIP-197','就绪表示自检通过。速率需两次采样，不含 IPsec。')])
@@ -561,7 +620,7 @@ return view.extend({
 				div('ei-card ei-speed',[
 					div('ei-row ei-card-head',[div('ei-title',[E('h3',{},'硬件吞吐 · 全机'),
 						info('ei-rates-info','吞吐统计与接收时间','共享计数，无法归属到单个应用。',[field('fresh','small')])]),
-						div('ei-title ei-window',[field('peak','small'),E('small',{},'最近 1 分钟')])]),
+						div('ei-title ei-window',[field('peak','small'),windowLabel])]),
 					div('ei-rates',[div('',[E('span',{},'加密'),field('encrypt')]),div('',[E('span',{},'解密'),field('decrypt')])]),
 					graph,div('ei-row ei-axis',['60 秒前','45 秒前','30 秒前','15 秒前','现在'].map(t=>E('small',{},t))),
 					snapshot
@@ -590,6 +649,7 @@ return view.extend({
 		function clearRates(reason) {
 			cells.encrypt.textContent=cells.decrypt.textContent=cells.peak.textContent='—';
 			graph.textContent=reason;
+			windowLabel.textContent='最近 1 分钟';
 			graph.classList.add('ei-empty');
 		}
 		function draw(s) {
@@ -597,38 +657,19 @@ return view.extend({
 			const latest=points[points.length-1];
 			cells.encrypt.textContent=rate(latest?.[1]);
 			cells.decrypt.textContent=rate(latest?.[2]);
-			let peak=0;
-			for (const p of points) if (p) peak=Math.max(peak,p[1],p[2]);
+			const plot=ratePlot(points,s.sampled,60000,ticks);
 			if (!points.some(Boolean)) {
 				clearRates(s.loaded && s.mode && s.state==='ready' && isEpoch(s.epoch) && isCounter(s.tx) && isCounter(s.rx)
 					? '等待第二个有效样本' : '暂无硬件数据');
 				return null;
 			}
-			cells.peak.textContent='峰值 '+rate(peak);
-			// Use a rounded scale without changing the displayed peak or samples.
-			const step=10**Math.floor(Math.log10(peak/3 || 1));
-			const limit=3*Math.ceil(peak/(3*step))*step;
-			ticks.forEach((tick,i)=>{ tick.textContent=limit || i===3 ? rate(limit*(3-i)/3) : ''; });
-			for (const i of [1,2]) {
-				const {path,area}=curves[i-1];
-				let d='', fill='', segment='', first, last;
-				function finish() {
-					if (segment) fill+=segment+'L'+last+' 110L'+first+' 110Z';
-					segment='';
-				}
-				for (const point of points) {
-					if (!point) { finish(); continue; }
-					const x=598-(s.sampled-point[0])*.00994, y=110*(1-point[i]/(limit||1));
-					last=x.toFixed(2);
-					if (!segment) first=last;
-					const cmd=(segment?'L':'M')+last+' '+y.toFixed(2)+(segment?'':'h0');
-					d+=cmd;
-					segment+=cmd;
-				}
-				finish();
+			cells.peak.textContent='峰值 '+rate(plot.peak);
+			windowLabel.textContent=plot.log?'最近 1 分钟 · 对数刻度':'最近 1 分钟';
+			curves.forEach(({path,area},i)=>{
+				const {d,fill}=plot.path(i+1);
 				area.setAttribute('d',fill);
 				path.setAttribute('d',d);
-			}
+			});
 			graph.classList.remove('ei-empty');
 			if (graph.firstChild!==svg) graph.replaceChildren(svg,scale);
 			return latest ? latest[1]>0 || latest[2]>0 : null;
@@ -763,7 +804,7 @@ return view.extend({
 			checkAge();
 			if (retrying) return refresh();
 			const s=current, id=generation, rev=revision;
-			if (reading || readingRate || !s?.loaded || !isEpoch(s.epoch) || !s.mode || s.state!=='ready') return;
+			if (readingRate || !s?.loaded || !isEpoch(s.epoch) || !s.mode || s.state!=='ready') return;
 			const start=performance.now();
 			readingRate=true;
 			try {
@@ -774,7 +815,7 @@ return view.extend({
 						checkAge();
 					return;
 				}
-				if (busy || id!==generation || rev!==revision || !root.isConnected || document.hidden || s!==current) return;
+				if (busy || retrying || id!==generation || rev!==revision || !root.isConnected || document.hidden || s!==current) return;
 				const elapsed=performance.now()-start;
 				if (elapsed<0 || elapsed>=1800 || !d || !isTime(d.sampled) ||
 				    !isCounter(d.tx) || !isCounter(d.rx) || !isCounter(d.pending))
@@ -795,17 +836,30 @@ return view.extend({
 				rateStart=start;
 				badge(s,draw(s));
 				const when=stamp();
+				cells.updated.textContent='更新于 '+when;
 				if (lastGood && cells.encrypt.textContent!=='—') lastGood.rate=rateText(when);
 				snapshot.hidden=true;
 				cells.fresh.textContent='速率接收 '+when+' · 状态接收 '+fullStamp;
 			} finally { readingRate=false; }
 		}
-		function update(s,start) {
+		function update(s,start,prior) {
 			if (s?.ok!==true || typeof s.loaded!=='boolean' || !isTime(s.sampled) ||
 			    (s.sample_age_ms!==undefined && (!isTime(s.sample_age_ms) || s.sample_age_ms>=4000)))
 				return failed(s?.error==='changed'?'驱动代次变化，等待重新采样':'未取得有效状态');
 			const driver=s.loaded && isEpoch(s.epoch);
-			if (driver && lastSample?.epoch===s.epoch && s.sampled<=lastSample.sampled) {
+			// A lightweight sample can finish while diagnostics are in flight.
+			// Only merge across the same ready driver and policy. Keep the
+			// original diagnostic timestamp for TLS deltas and freshness.
+			const diagnosticsSample=s;
+			const newer=driver && current && lastSample!==prior && s.epoch===current.epoch &&
+				s.state==='ready' && current.state===s.state && s.mode===current.mode &&
+				s.sampled<=current.sampled && (prior?.epoch!==s.epoch || s.sampled>prior.sampled) &&
+				isCounter(s.tx) && isCounter(s.rx) && isCounter(current.tx) && isCounter(current.rx) &&
+				BigInt(s.tx)<=BigInt(current.tx) && BigInt(s.rx)<=BigInt(current.rx) &&
+				(s.sampled<current.sampled || (s.tx===current.tx && s.rx===current.rx));
+			if (newer) {
+				s={...s,sampled:current.sampled,tx:current.tx,rx:current.rx,pending:current.pending,history:null};
+			} else if (driver && lastSample?.epoch===s.epoch && s.sampled<=lastSample.sampled) {
 				if (current && s.sampled===current.sampled && s.mode===current.mode &&
 				    s.state===current.state && s.tx===current.tx && s.rx===current.rx)
 					return checkAge();
@@ -821,10 +875,11 @@ return view.extend({
 			const savedMode=known(modeLabels,saved?.mode)?modeLabels[saved.mode]:'—';
 			const savedPolicy=known(txLabels,saved?.tx_mode)?txLabels[saved.tx_mode]:'—';
 			retrying=false;
-			fullStart=rateStart=Math.min(start,performance.now()-(s.sample_age_ms||0));
-			cells.tlsDelta.textContent=tlsCompletions(current,s,'tls_');
-			cells.tlsRxDelta.textContent=tlsCompletions(current,s,'tls_rx_');
-			s.tlsSampled=s.sampled;
+			fullStart=Math.min(start,performance.now()-(s.sample_age_ms||0));
+			if (!newer) rateStart=fullStart;
+			s.tlsSampled=diagnosticsSample.sampled;
+			cells.tlsDelta.textContent=tlsCompletions(current,diagnosticsSample,'tls_');
+			cells.tlsRxDelta.textContent=tlsCompletions(current,diagnosticsSample,'tls_rx_');
 			current=s;
 			cores.forEach(c=>c.update(s));
 			tag(cells.sbBadge,s.core_present===true?'运行中':s.core_present===false?'未运行':'未知',s.core_present===true);
@@ -862,7 +917,7 @@ return view.extend({
 			if (busy || reading || document.hidden || (mounted && !root.isConnected)) return;
 			clearTimeout(warm);
 			reading=true;
-			revision++;
+			const prior=lastSample;
 			const id=generation, start=performance.now();
 			const unavailable=afterWrite ? failed : interrupted;
 			try {
@@ -872,7 +927,7 @@ return view.extend({
 				if (id!==generation || document.hidden) return;
 				const elapsed=performance.now()-start;
 				if (elapsed<0 || elapsed>=4000) unavailable('状态响应超时');
-				else update(s,start);
+				else update(s,start,prior);
 			}
 			catch (_) { if (id===generation && !document.hidden && (!mounted || root.isConnected)) unavailable('状态刷新失败'); }
 			finally { if (id===generation) reading=false; }

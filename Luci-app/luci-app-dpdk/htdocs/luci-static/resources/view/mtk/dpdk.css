@@ -83,14 +83,26 @@
 .dp-page .dp-counter,.dp-page .dp-legend {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:center}
 .dp-page .dp-legend {min-height:38px;margin:14px 0 10px;font-size:14px}
 .dp-page .dp-legend b {font-size:16px}
-.dp-graph {height:172px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--muted);font-size:13px}
+.dp-page :is(.dp-graph,.dp-legend){--blue:#0a84ff;--mint:#30d158;--plot:#f8fafc;--mesh:#dbe3ea;--cols:24}
+:is([data-argon-mode=dark],[data-darkmode=true],[data-theme=dark],.dark) .dp-page :is(.dp-graph,.dp-legend){--blue:#55c7ff;--mint:#42d993;--plot:#121416;--mesh:#353a3f}
+@media(prefers-color-scheme:dark){
+	.dp-page:not([data-theme=light] .dp-page,[data-argon-mode=light] .dp-page,[data-darkmode=false] .dp-page) :is(.dp-graph,.dp-legend){--blue:#55c7ff;--mint:#42d993;--plot:#121416;--mesh:#353a3f}
+}
+@container dp (max-width:600px){
+	.dp-page .dp-graph{--cols:8}
+	.dp-page .dp-time span:nth-child(even){display:none}
+}
+.dp-page .dp-dot::before{width:10px;height:10px;border-radius:2px}
+.dp-graph {height:194px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--muted);font-size:13px}
 .dp-page .dp-graph>.dp-icon {width:34px;height:34px}
-.dp-scale {display:flex;align-items:stretch;width:100%;height:128px}
-.dp-axis,.dp-time {display:flex;justify-content:space-between;color:var(--muted);font-size:12px}
-.dp-axis {flex-direction:column;text-align:right;margin:-9px 10px -9px 0}
-.dp-plot {flex:1;background:linear-gradient(var(--line) 1px,transparent 1px) 0 0 /100% 50%;border-bottom:1px solid var(--line)}
-.dp-plot svg {width:100%;height:100%;overflow:visible}
-.dp-time {width:100%;padding-left:32px}
+.dp-scale {display:flex;align-items:stretch;width:100%;height:150px}
+.dp-axis,.dp-time {display:flex;justify-content:space-between;color:var(--muted);font-size:11px}
+.dp-axis {flex-direction:column;text-align:right;width:80px;white-space:nowrap;line-height:0}
+.dp-plot {flex:1;min-width:0;background:linear-gradient(var(--mesh) 1px,transparent 1px) 0 0/100% 10%,
+		linear-gradient(90deg,var(--mesh) 1px,transparent 1px) 0 0/calc(100% / var(--cols)) 100% var(--plot);
+	box-shadow:inset -1px -1px var(--mesh)}
+.dp-plot svg {display:block;width:100%;height:100%;overflow:visible}
+.dp-time {width:calc(100% - 80px);align-self:flex-start;white-space:nowrap}
 .dp-page .dp-tabs {gap:3px;padding:4px;background:var(--wash);border-radius:11px}
 .dp-page .dp-tabs button {background:transparent;border:0;height:34px;color:var(--muted);font-weight:500}
 .dp-page .dp-tabs button[aria-pressed=true] {background:var(--paper);color:var(--accent);box-shadow:0 2px 5px #17203820}

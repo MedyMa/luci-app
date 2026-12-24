@@ -340,10 +340,68 @@ function restoreOnReload(page) {
 	});
 }
 
+// Match Traffic's scale in bits/s. The percentile only selects the axis,
+// never filters a peak. Both packages can be installed independently.
+function ratePlot(points,end,span,ticks) {
+	const active=[];
+	for (const p of points) {
+		const v=p && Math.max(p[1]??0,p[2]??0);
+		if (v>0) active.push(v);
+	}
+	active.sort((a,b)=>a-b);
+	const peak=active[active.length-1]||0;
+	function nice(v) {
+		const base=10**Math.floor(Math.log10(Math.max(1,v)));
+		return ([1,1.5,2,3,4,5,6,8].find(n=>n*base>=v)||10)*base;
+	}
+	const top=nice(Math.max(5,peak));
+	const typical=active[Math.ceil(active.length*.9)-1];
+	const knee=active.length>=10 && top>=16*typical ? Math.max(1,nice(typical/8),top/65536) : 0;
+	const log=knee && Math.log1p(top/knee);
+	ticks.forEach((tick,i)=>{
+		const f=1-i/(ticks.length-1);
+		const value=log ? knee*Math.expm1(f*log) : top*f;
+		tick.textContent=value<1000 ? Math.round(value)+' bps' : rate(value/1e6);
+	});
+	function path(i) {
+		let d='',fill='',run=[];
+		const fmt=v=>v.toFixed(3);
+		function finish() {
+			if (!run.length) return;
+			// Monotone cubic interpolation. Horizontal tangents at extrema
+			// keep each segment between its two measured endpoints.
+			let part='M'+fmt(run[0].x)+' '+fmt(run[0].y);
+			if (run.length===1) part+='h0';
+			for (let j=1;j<run.length;j++) {
+				const a=run[j-1], b=run[j], dx=(b.x-a.x)/3;
+				part+='C'+fmt(a.x+dx)+' '+fmt(a.y+dx*a.m)+' '+fmt(b.x-dx)+' '+fmt(b.y-dx*b.m)+' '+fmt(b.x)+' '+fmt(b.y);
+			}
+			d+=part;
+			fill+=part+'V150H'+fmt(run[0].x)+'Z';
+			run=[];
+		}
+		for (const p of points) {
+			if (p?.[i]==null) { finish(); continue; }
+			const x=600*(1-(end-p[0])/span);
+			const y=150*(1-(log ? Math.log1p(p[i]/knee)/log : p[i]/top));
+			const a=run[run.length-1], b=run[run.length-2];
+			if (a && x<=a.x) finish();
+			else if (b) {
+				const h=a.x-b.x, k=x-a.x, left=(a.y-b.y)/h, right=(y-a.y)/k;
+				if (left*right>0) a.m=3*(h+k)/((h+2*k)/left+(2*h+k)/right);
+			}
+			run.push({x,y,m:0});
+		}
+		finish();
+		return {d,fill};
+	}
+	return {peak,log,path};
+}
+
 return view.extend({
 	handleSave: null, handleSaveApply: null, handleReset: null,
 	load: function() {
-		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r66'});
+		const link = E('link',{rel:'stylesheet',href:L.resource('view/mtk/dpdk.css')+'?v=1.0-r70'});
 		const ready = new Promise(resolve => {
 			const timer = setTimeout(resolve, 3000);
 			link.onload = link.onerror = () => { clearTimeout(timer); resolve(); };
@@ -563,16 +621,17 @@ return view.extend({
 			legend.append(div('dp-c'+i,[label(name,'dp-dot'),value]));
 			return value;
 		});
-		const marks=[label(''),label(''),label('')], axis=div('dp-axis',marks);
-		const from=label(''), to=label('现在'), clock=div('dp-time',[from,to]);
-		const graph=svg('svg',{viewBox:'0 0 500 128',preserveAspectRatio:'none','aria-hidden':true});
-		const scale=div('dp-scale',[axis,div('dp-plot',[graph])]);
+		const marks=Array.from({length:6},()=>label('')), axis=div('dp-axis',marks);
+		const times=Array.from({length:5},()=>label('')), clock=div('dp-time',times);
+		const rateTitle=label('接口速率');
+		const graph=svg('svg',{viewBox:'0 0 600 150',preserveAspectRatio:'none','aria-hidden':true});
+		const scale=div('dp-scale',[div('dp-plot',[graph]),axis]);
 		const series=[0,1].map(i=>{
 			const group=svg('g',{class:'dp-c'+i},graph);
 			return {
-				area:svg('path',{fill:'currentColor',opacity:'.09'},group),
-				line:svg('path',{stroke:'currentColor','stroke-width':2,fill:'none','vector-effect':'non-scaling-stroke'},group),
-				dot:svg('circle',{r:3.6,fill:'currentColor'},group)
+				area:svg('path',{fill:'currentColor',opacity:'.04'},group),
+				line:svg('path',{stroke:'currentColor','stroke-width':1.35,fill:'none','stroke-linecap':'round',
+					'stroke-linejoin':'round','vector-effect':'non-scaling-stroke'},group)
 			};
 		});
 		let rateExpiry;
@@ -583,45 +642,27 @@ return view.extend({
 		function draw() {
 			const end=history[history.length-1]?.t;
 			const latest=currentRate();
-			setText(to,latest?'现在':'上次采样');
 			for (let i=0;i<2;i++) labels[i].textContent=rate(latest?.v[i]);
-			let max=-1;
-			for (const p of history) if (end-p.t<=range*1000)
-				max=Math.max(max,p.v[0]??-1,p.v[1]??-1);
-			if (max<0) {
+			const points=history.filter(p=>end-p.t<=range*1000)
+				.map(p=>[p.t,...p.v.map(v=>v==null?null:v*1e6)]);
+			if (!points.some(p=>p[1]!=null || p[2]!=null)) {
+				setText(rateTitle,'接口速率');
 				chart.replaceChildren(icon('scope'),label(!state.ok?'无法读取统计':!state.ports?.[source.value]?.up?
 					'接口未连接':'等待下一次采样'));
 				return;
 			}
-			max=Math.max(.2,max);
-			const unit=10**Math.floor(Math.log10(max)), ceiling=Math.ceil(max/unit)*unit;
-			for (let k=0;k<3;k++) marks[k].textContent=num(ceiling*(2-k)/2);
-			from.textContent=range/60+' 分钟前';
-			for (let i=0;i<2;i++) {
-				const {area,line,dot}=series[i];
-				let d='', fill='', start=null, x=0;
-				dot.setAttribute('visibility','hidden');
-				for (const p of history) {
-					if (end-p.t>range*1000) continue;
-					if (p.v[i]==null) {
-						if (start!=null) fill+='L'+x+' 128H'+start+'Z';
-						start=null;
-						continue;
-					}
-					x=(500*(1-(end-p.t)/(range*1000))).toFixed(2);
-					const y=(126-124*p.v[i]/ceiling).toFixed(2);
-					const step=(start==null?'M':'L')+x+' '+y;
-					if (start==null) start=x;
-					d+=step; fill+=step;
-					if (p===latest) {
-						dot.setAttribute('cx',x); dot.setAttribute('cy',y);
-						dot.setAttribute('visibility','visible');
-					}
-				}
-				if (start!=null) fill+='L'+x+' 128H'+start+'Z';
+			const plot=ratePlot(points,end,range*1000,marks);
+			times.forEach((tick,i)=>{
+				const seconds=range*(4-i)/4;
+				setText(tick,!seconds ? (latest?'现在':'上次采样') :
+					seconds%60 ? seconds+' 秒前' : seconds/60+' 分钟前');
+			});
+			setText(rateTitle,plot.log?'接口速率 · 对数刻度':'接口速率');
+			series.forEach(({area,line},i)=>{
+				const {d,fill}=plot.path(i+1);
 				area.setAttribute('d',fill);
 				line.setAttribute('d',d);
-			}
+			});
 			if (!chart.contains(scale)) chart.replaceChildren(scale,clock);
 		}
 		// One clock for both replies. A slower full status must never replace
@@ -965,7 +1006,7 @@ return view.extend({
 		const rateHelp=help('统计范围','根据所选接口的接收和发送字节增量计算，不叠加 LAN 和 WAN。');
 		const filterHelp=help('规则说明','逻辑位与机身端口编号可能不同。规则在停止转发后保留，回读结果来自驱动表。');
 		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope]);
-		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},['接口速率 · Mbps',rateHelp.host]),period]),legend,chart]);
+		const traffic=div('dp-card dp-block',[div('dp-head',[E('h3',{},[rateTitle,rateHelp.host]),period]),legend,chart]);
 		const filter=div('dp-filter',[
 			div('dp-head',[E('h3',{},[icon('filter'),text('NPU MAC 过滤'),filterHelp.host]),npu]),
 			div('dp-fields',[E('label',{},['MAC 地址',mac]),E('label',{},['逻辑端口',port]),

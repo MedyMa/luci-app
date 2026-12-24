@@ -47,22 +47,33 @@
 .ei-page select{appearance:auto;width:100%}
 .ei-page button{background:#226bd0;color:#fff;border:0;font-weight:600;white-space:nowrap}
 .ei-page :disabled{opacity:.55;cursor:default}
+.ei-page :is(.ei-graph,.ei-rates){--blue:#0a84ff;--green:#30d158;--plot:#f8fafc;--mesh:#dbe3ea;--cols:24}
+:is([data-argon-mode=dark],[data-darkmode=true],[data-theme=dark],.dark) .ei-page :is(.ei-graph,.ei-rates){--blue:#55c7ff;--green:#42d993;--plot:#121416;--mesh:#353a3f}
+@media(prefers-color-scheme:dark){
+	.ei-page:not([data-theme=light] .ei-page,[data-argon-mode=light] .ei-page,[data-darkmode=false] .ei-page) :is(.ei-graph,.ei-rates){--blue:#55c7ff;--green:#42d993;--plot:#121416;--mesh:#353a3f}
+}
+@container ei (max-width:600px){
+	.ei-page .ei-graph{--cols:8}
+	.ei-page .ei-axis small:nth-child(even){display:none}
+}
 .ei-page .ei-rates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));color:var(--blue);margin:4px 0 24px}
 .ei-page .ei-rates>div+div{color:var(--green);border-inline-start:1px solid var(--line);padding-inline-start:clamp(12px,2cqw,26px)}
 .ei-page .ei-rates span{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:13px}
-.ei-page .ei-rates span::before{content:"";width:8px;height:8px;background:var(--blue);border-radius:50%}
+.ei-page .ei-rates span::before{content:"";width:10px;height:10px;background:var(--blue);border-radius:2px}
 .ei-page .ei-rates>div+div span::before{background:var(--green)}
 .ei-page .ei-rates b{display:block;font-size:clamp(20px,2.3cqw,29px);letter-spacing:-.02em}
-.ei-page .ei-graph{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;grid-template-rows:minmax(0,1fr);height:124px;flex:1 0 auto;color:var(--muted);font-size:12px;margin-bottom:12px}
+.ei-page .ei-graph{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:12px;grid-template-rows:minmax(0,1fr);height:150px;flex:1 0 auto;color:var(--muted);font-size:12px;margin-bottom:12px}
 .ei-page .ei-graph.ei-empty{display:flex;align-items:center;justify-content:center;background:var(--field);border-radius:9px;margin-bottom:0}
 .ei-page .ei-graph.ei-empty+.ei-axis{visibility:hidden}
-.ei-page .ei-graph svg{width:100%;height:100%;min-height:0;overflow:visible;fill:none;stroke:var(--blue);stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;
-	background:repeating-linear-gradient(to bottom,var(--line) 0 1px,transparent 1px 33.33333%);box-shadow:0 1px var(--line)}
+.ei-page .ei-graph svg{display:block;width:100%;height:100%;min-height:0;overflow:visible;fill:none;stroke:var(--blue);stroke-width:1.35;stroke-linecap:round;stroke-linejoin:round;
+	background:linear-gradient(var(--mesh) 1px,transparent 1px) 0 0/100% 10%,
+		linear-gradient(90deg,var(--mesh) 1px,transparent 1px) 0 0/calc(100% / var(--cols)) 100% var(--plot);
+	box-shadow:inset -1px -1px var(--mesh)}
 .ei-page .ei-scale{display:flex;flex-direction:column;justify-content:space-between;text-align:end;min-width:5.8em}
 .ei-page .ei-scale small{font-size:11px;line-height:0;white-space:nowrap}
 .ei-page .ei-axis{margin-top:5px;padding-inline-end:82px}
 .ei-page .ei-axis small{font-size:11px;white-space:nowrap}
-.ei-page .ei-graph .ei-area{stroke:none;fill:var(--blue);opacity:.08}
+.ei-page .ei-graph .ei-area{stroke:none;fill:var(--blue);opacity:.04}
 .ei-page .ei-graph .ei-area.ei-dec{fill:var(--green)}
 .ei-page .ei-dec{stroke:var(--green)}
 .ei-page .ei-info{position:relative;display:inline-flex}
