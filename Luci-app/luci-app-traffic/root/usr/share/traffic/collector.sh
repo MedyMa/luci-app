@@ -1994,12 +1994,12 @@ history_write() {
 
 publish_current() {
     [ ! -d "$STATE_DIR/arch/pending" ] || return 1
-    history_write write_current
+    history_write write_current "$@"
 }
 
 write_current() {
     local arch="$STATE_DIR/arch" hour hr shr wd wu swd swu dwd dwu
-    hour=$(date +%Y-%m-%dT%H 2>/dev/null)
+    hour=${1:-$(date +%Y-%m-%dT%H 2>/dev/null)}
     [ -n "$hour" ] || return 1
     mkdir -p "$arch" 2>/dev/null
 
@@ -2102,15 +2102,15 @@ finish_hour() {
     rm -rf "$STATE_DIR/arch/staging"
 }
 
-roll_hour() { history_write archive_hour; }
+roll_hour() { history_write archive_hour "$@"; }
 
 archive_hour() {
     local hour now hr shr dhr n arch="$STATE_DIR/arch" stage="$STATE_DIR/arch/staging"
     [ ! -d "$arch/pending" ] || { finish_hour recover || return 1; }
     mkdir -p "$stage" || return 1
     local wd wu swd swu dwd dwu
-    now=$(date +%s 2>/dev/null || echo 0)
-    hour=$(date +%Y-%m-%dT%H 2>/dev/null)
+    now=${2:-$(date +%s 2>/dev/null || echo 0)}
+    hour=${1:-$(date +%Y-%m-%dT%H 2>/dev/null)}
     [ -n "$hour" ] || hour="h$now"
     mkdir -p "$arch" 2>/dev/null
 
@@ -2636,17 +2636,16 @@ collect_rounds() {
         # and the same decision about which layer is authoritative
         publish_live_env
         collect_npu
-        # one clock read per round, shared by the sample and the hour check
-        now=$(date '+%s %Y-%m-%dT%H' 2>/dev/null || echo 0)
-        hour=${now#* }
-        [ "$hour" != "$now" ] || hour=
-        now=${now%% *}
+        # Use the same local-hour source as startup. Keep one bucket for
+        # the rollover check, its archive and the live row across a boundary.
+        now=$(date +%s 2>/dev/null || echo 0)
+        hour=$(date +%Y-%m-%dT%H 2>/dev/null)
         record_sample "$now"
         if [ "$retry" -gt 0 ]; then
             retry=$((retry - 1))
         elif [ -d "$STATE_DIR/arch/pending" ] ||
              { [ -n "$hour" ] && [ "$hour" != "$last_hour" ]; }; then
-            if roll_hour; then
+            if roll_hour "$hour" "$now"; then
                 read -r last_hour < "$STATE_DIR/hour" || last_hour=$hour
             else
                 log "hourly commit incomplete, retaining live counters for retry"
@@ -2655,7 +2654,7 @@ collect_rounds() {
         fi
         ROUNDS=$(( ${ROUNDS:-0} + 1 ))
         printf '%s\n' "$ROUNDS" > "$STATE_DIR/rounds"
-        publish_current
+        publish_current "$hour"
         write_summary
         # Website fetching is independent of accounting and requires no settings.
         # One asynchronous pass per minute; the runner locks and times out itself.
