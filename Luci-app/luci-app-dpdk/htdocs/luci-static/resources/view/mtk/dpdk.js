@@ -29,6 +29,21 @@ async function readWithin(request,ms) {
 	finally { clearTimeout(timer); }
 }
 
+function npuUsage(u) {
+	if (u?.schema!==1 || u.available!==true || u.unit!=='mean_core_busy_percent' ||
+	    u.coverage!=='complete' || u.core_count!==5) return null;
+	const valid=v=>Number.isInteger(v) && v>=0 && v<=100000;
+	const mean=u.percent_milli;
+	if (!valid(mean)) return null;
+	// Match the monitor verifier. Older providers only report the mean.
+	if (u.cores===undefined) return mean;
+	const keys=['Core0','Core1','Core2','Core3','CoreM'];
+	if (!u.cores || Object.keys(u.cores).length!==keys.length || !keys.every(k=>valid(u.cores[k])))
+		return null;
+	const sum=keys.reduce((n,k)=>n+u.cores[k],0);
+	return mean===(sum?Math.max(1,Math.floor(sum/5)):0)?mean:null;
+}
+
 async function readStatus(withHistory=false) {
 	const started=performance.now();
 	let s;
@@ -42,9 +57,7 @@ async function readStatus(withHistory=false) {
 		let u;
 		try { u=await readWithin(getUsage(),3000); } catch (_) { u=null; }
 		if (performance.now()-since>=3000) u=null;
-		if (u?.schema===1 && u.available===true && u.unit==='mean_core_busy_percent' &&
-		    u.coverage==='complete' && u.core_count===5 && Number.isInteger(u.percent_milli) &&
-		    u.percent_milli>=0 && u.percent_milli<=100000) s.npu_milli=u.percent_milli;
+		s.npu_milli=npuUsage(u);
 	}
 	return s;
 }
@@ -855,11 +868,18 @@ return view.extend({
 		let lastReply=performance.now(), pending=0;
 		async function refresh(force=false) {
 			if (!page.isConnected || document.hidden) return;
-			const id=++serial;
+			const id=++serial, previous=baseline;
 			pending++;
 			const next=await readStatus(force===true || !history.length || !state.ok || performance.now()-lastReply>RATE_WINDOW)
 				.finally(()=>{ pending--; });
 			if (serial!==id || !page.isConnected) return;
+			// The router's monotonic clock restarts at boot. A status requested
+			// after a known tick cannot precede it in the same boot. Compare
+			// against the tick at dispatch so a faster live reply cannot reset it.
+			if (next?.ok && previous && valid(next.sampled) && next.sampled<previous.t) {
+				history=[];
+				baseline=null;
+			}
 			if (next?.ok) lastReply=performance.now();
 			else if (!next && !force && !busy && state.mode==='monitor' && state.monitor && monitorRemaining(state)>0) {
 				// Keep the original expiry timer. Never infer a new sample or zero.

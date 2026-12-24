@@ -79,6 +79,50 @@ class DefaultTests(unittest.TestCase):
         self.assertTrue(g.change("revert", undo["token"])["saved"])
         self.assertIn("rollback", [m for _, m, _ in self.ops])
 
+    def test_local_only_even_after_configuration_restore(self):
+        row = next(iter(self.rows.values()))
+        for field in ("be14_ucg_managed", "be14_ucg_mlo", "be14_ucg_scheduled"):
+            with self.subTest(field=field):
+                row[field] = "1"
+                self.assertFalse(g.describe()["available"])
+                self.assertIn("error", g.change("on", "r"))
+                self.assertFalse(self.ops)
+                del row[field]
+        job = g.change("on", "r")
+        self.switched()
+        row["be14_ucg_managed"] = "1"
+        self.assertEqual(g.change("confirm", job["token"]), {"error": "wait"})
+        del row["be14_ucg_managed"]
+        self.rows["extra"] = {g.TRIAL: "lan"}
+        self.assertEqual(g.change("confirm", job["token"]), {"error": "wait"})
+        self.assertNotIn("confirm", [op for _, op, _ in self.ops])
+        self.assertTrue(g.change("revert", job["token"])["saved"])
+
+    def test_countdown_excludes_probe_and_accounts_for_slow_apply(self):
+        now = 1000
+
+        def probe():
+            nonlocal now
+            now += 5
+            return dict(connected=True, sample=dict(index=1, v4_proxy=0, v4_response=0))
+
+        def bus(obj, action, args=None):
+            nonlocal now
+            if action == "apply":
+                self.assertEqual(g.pending()["expires"], now + g.TIMEOUT)
+                now += 3
+            return self.bus(obj, action, args)
+
+        with (
+            patch.object(g, "probe", side_effect=probe),
+            patch.object(g.time, "monotonic", side_effect=lambda: now),
+            patch.object(g.wifi, "ubus", side_effect=bus),
+        ):
+            job = g.change("on-protected", "r")
+            self.assertEqual(job["remaining"], g.TIMEOUT - 3)
+            self.assertEqual(g.PENDING.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(g.change("revert", job["token"])["saved"])
+
     def test_refuse_drift(self):
         self.assertIn("error", g.change("on", "stale"))
         self.assertIn("error", g.change("other", "r"))

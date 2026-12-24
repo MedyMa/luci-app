@@ -20,3 +20,13 @@ assert.deepEqual(rates([samples[0],[20000,2000000,1000000]],port,25000),
 console.log('DPDK rate history PASS');
 assert.deepEqual(rates(samples,port,30000).at(-1),{t:30000,v:[null,null]});
 console.log('DPDK trailing gap PASS');
+
+const usage = new Function('rpc', src.slice(0, src.indexOf('return view.extend(')) + 'return npuUsage;')(rpc);
+const u = {schema:1,available:true,unit:'mean_core_busy_percent',coverage:'complete',core_count:5,percent_milli:0};
+const cores = {Core0:0,Core1:0,Core2:0,Core3:0,CoreM:0};
+assert.equal(usage(u),0);
+assert.equal(usage({...u,cores}),0);
+assert.equal(usage({...u,percent_milli:1,cores:{...cores,Core0:1}}),1);
+for(const invalid of [null,{}, {...cores,CoreM:null},{...cores,CoreM:100000},{...cores,CoreM:0.5},{...cores,extra:0}])
+ assert.equal(usage({...u,cores:invalid}),null);
+console.log('PASS consistent five-core samples and legacy average');

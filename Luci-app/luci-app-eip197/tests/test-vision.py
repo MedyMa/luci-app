@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 root = Path(__file__).resolve().parents[1] / 'root'
 rpc = SimpleNamespace(**runpy.run_path(str(root / 'usr/libexec/rpcd/luci.eip197')))
@@ -87,6 +87,31 @@ with tempfile.TemporaryDirectory() as tmp, patch.dict(env):
     assert rpc.check_core('xray')['source'] == 'installed'
     assert rpc.check_core()['source'] == 'installed'
 print('PASS core upgrades: aliases, old and new processes, partial support and restart')
+
+# A core scan can overlap an external driver reset, change of preference,
+# loss of kTLS support or a reload. No persistent or live policy may change.
+with patch.dict(env):
+    healthy = dict(driver, tx_sw='0')
+    supported = dict(ok=True, vision=1, matched=1, total=1, hits={'tcp': 1})
+    env.update(read=lambda *a: b'', check_core=lambda *a: supported,
+               publish=Mock(), save=Mock())
+    for enable in [lambda: rpc.tx('eip'), lambda: rpc.vision('both'),
+                   lambda: rpc.set_pair('both rx'), lambda: rpc.set_pair('rx both', key='xray')]:
+        for change in [dict(state='failed'), dict(epoch='b'*32), dict(epoch=None),
+                       dict(mode='cpu'), dict(tls_registered='0')]:
+            env['status'] = Mock(side_effect=[healthy, dict(healthy, **change)])
+            assert enable() == 'health'
+    env['status'] = Mock(side_effect=[healthy, dict(healthy, tls_rx_registered='0')])
+    assert rpc.vision('rx') == 'health'
+    env['status'] = Mock(side_effect=[healthy, driver])
+    assert rpc.tx('ktls') == 'tls'
+    env['publish'].assert_not_called()
+    env['save'].assert_not_called()
+    env['status'] = Mock(return_value=dict(healthy, tls_rx_registered='0'))
+    assert not rpc.tx('eip')
+    env['status'] = Mock(return_value=dict(healthy, tls_registered='0'))
+    assert not rpc.vision('rx') and not rpc.set_pair('off rx', key='xray')
+print('PASS driver change during scan blocks new policies, one-way capabilities remain independent')
 
 with tempfile.TemporaryDirectory() as tmp:
     policy, stats = Path(tmp)/'policy', Path(tmp)/'stats'

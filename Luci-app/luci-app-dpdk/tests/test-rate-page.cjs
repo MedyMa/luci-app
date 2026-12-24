@@ -89,6 +89,22 @@ async function run(browser,width) {
  await page.evaluate(async()=>{reply.status=statusData(53000);await fn[5]();});
  assert.ok(await page.evaluate(()=>document.querySelector('.dp-sample').hidden &&
   document.querySelector('.dp-current').textContent.includes('LAN')));
+ // An overlapping full reply older than a live sample must not reset it.
+ await page.evaluate(async()=>{
+  reply.status='wait';window.lagging=fn[5]();
+  reply.read={...port(2000,2000),sampled:54000};await fn[1]();
+  release(statusData(53500));await lagging;
+ });
+ assert.deepEqual(await values(),['8 kbps','8 kbps','8 kbps','8 kbps']);
+ // Same ifindex on a new boot: forget both counters until the second tick.
+ await page.evaluate(async()=>{
+  reply.status={...statusData(1000),ports:{lan:port(5,1)}};await fn[5]();
+ });
+ assert.deepEqual(await values(),missing);
+ await page.evaluate(async()=>{
+  reply.read={...port(1005,2001),sampled:2000};await fn[1]();
+ });
+ assert.deepEqual(await values(),['8 kbps','16 kbps','8 kbps','16 kbps']);
  // Hold the optional normal-mode usage RPC. Status still completes.
  await page.evaluate(()=>{
   reply.status=statusData(54000);reply.getNpuUsage='wait';window.usageDone=false;

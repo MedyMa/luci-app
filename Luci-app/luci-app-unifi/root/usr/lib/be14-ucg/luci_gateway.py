@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
@@ -74,6 +75,9 @@ def snapshot():
             not re.fullmatch(r"default_MT799[0-9]_\d+(?:_\d+)?", name)
             or (row.get(".type"), row.get("mode")) != ("wifi-iface", "ap")
             or row.get("be14_direct")
+            or row.get("be14_ucg_managed")
+            or row.get("be14_ucg_mlo")
+            or row.get("be14_ucg_scheduled")
         ):
             raise ValueError("not a local radio")
         port = ports[dev]
@@ -111,7 +115,7 @@ def describe():
             result["vpn_state"] = json.loads(run([GATEWAY, "pair-status"]))
     if job := pending():
         result.update(
-            remaining=max(1, int(job["expires"] - time.monotonic())), target=job["target"]
+            remaining=max(0, math.ceil(job["expires"] - time.monotonic())), target=job["target"]
         )
     try:
         enabled, _, version = snapshot()
@@ -162,7 +166,8 @@ def confirm(job):
     sections = job["sections"]
     before = "lan" if job["target"] else "wan"
     rows = wifi.config_rows()
-    if any(rows[name].get(TRIAL) != before for name in sections):
+    trials = {name: row[TRIAL] for name, row in rows.items() if TRIAL in row}
+    if trials != dict.fromkeys(sections, before):
         raise ValueError("trial changed")
     with tempfile.TemporaryDirectory() as savedir:
         uci = ["/sbin/uci", "-q", "-t", savedir]
@@ -254,18 +259,11 @@ def transaction(action, revision):
                 )
                 if not target:
                     wifi.ubus("uci", "delete", dict(params, option=MARKER))
-            if (
-                snapshot() != (enabled, sections, current)
-                or run(["/sbin/uci", "-q", "changes", "wireless"]).strip()
-            ):
-                raise ValueError("concurrent edit")
-            # rpcd owns the rollback timer even if LuCI goes offline.
             job = {
                 "session": session,
                 "token": token,
                 "sections": sections,
                 "target": target,
-                "expires": time.monotonic() + TIMEOUT,
             }
             if action == "on-protected":
                 # Re-read just before starting rollback protection. Reject a restarted tunnel.
@@ -276,17 +274,27 @@ def transaction(action, revision):
                 ):
                     raise ValueError("return tunnel changed")
                 job["baseline"] = latest["sample"]
-            with os.fdopen(
-                os.open(PENDING, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w"
-            ) as out:
-                json.dump(job, out)
+            if (
+                snapshot() != (enabled, sections, current)
+                or run(["/sbin/uci", "-q", "changes", "wireless"]).strip()
+            ):
+                raise ValueError("concurrent edit")
+            # Publish a complete record immediately before rpcd starts its rollback timer.
+            with tempfile.TemporaryDirectory(dir=PENDING.parent) as folder:
+                staged = Path(folder, "pending")
+                job["expires"] = time.monotonic() + TIMEOUT
+                fd = os.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as out:
+                    json.dump(job, out)
+                staged.replace(PENDING)
             wifi.ubus("uci", "apply", dict(session, rollback=True, timeout=TIMEOUT))
         except Exception:
             PENDING.unlink(missing_ok=True)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 wifi.ubus("session", "destroy", session)
             raise
-        return {"token": token, "remaining": TIMEOUT, "target": target}
+        remaining = max(0, math.ceil(job["expires"] - time.monotonic()))
+        return {"token": token, "remaining": remaining, "target": target}
 
 
 def change(action, value):

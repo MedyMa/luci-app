@@ -4,7 +4,7 @@
 START=17
 
 inspect_trial() {
-	local section="$1" before mode network native direct managed
+	local section="$1" before mode network native direct managed mlo scheduled
 	config_get before "$section" be14_native_trial
 	[ -n "$before" ] || return 0
 	config_get mode "$section" mode
@@ -12,8 +12,10 @@ inspect_trial() {
 	config_get native "$section" be14_native
 	config_get direct "$section" be14_direct
 	config_get managed "$section" be14_ucg_managed
+	config_get mlo "$section" be14_ucg_mlo
+	config_get scheduled "$section" be14_ucg_scheduled
 	if ! echo "$section" | grep -Eq '^default_MT799[0-9]_[0-9]+(_[0-9]+)?$' ||
-	   [ "$mode" != ap ] || [ -n "$direct" ] || [ "$managed" = 1 ] ||
+	   [ "$mode" != ap ] || [ -n "$direct$managed$mlo$scheduled" ] ||
 	   { [ -n "$original" ] && [ "$before" != "$original" ]; }; then
 		invalid=1
 		return 0

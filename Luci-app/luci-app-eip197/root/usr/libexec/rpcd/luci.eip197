@@ -502,17 +502,30 @@ def compatible_core(missing=None):
     return True
 
 
+def hardware_ready(state, *, tx, rx):
+    return (state.get('mode') == 'auto' and state.get('state') == 'ready' and
+            bool(state.get('epoch')) and (not tx or state.get('tls_registered') == '1') and
+            (not rx or state.get('tls_rx_registered') == '1'))
+
+
 def tx(mode, boot=False, missing=None):
     if mode in ('ktls', 'eip'):
-        state = status(diagnostics=False)
+        state = status(diagnostics=mode == 'eip')
         if 'tx_sw' not in state:
             return 'tls'
-        if mode == 'eip' and (state.get('tls_registered') != '1' or
-                              state.get('mode') != 'auto' or state['state'] != 'ready'):
+        if mode == 'eip' and not hardware_ready(state, tx=True, rx=False):
             return 'health'
     if mode != 'native' and not compatible_core(missing if mode == 'eip' else None):
         return 'core'
-    previous = status(diagnostics=False)['tx_mode']
+    # Scanning installed and running cores can take seconds. Revalidate the
+    # same driver lifetime and the required direction before publishing.
+    current = status(diagnostics=mode == 'eip')
+    if mode in ('ktls', 'eip') and 'tx_sw' not in current:
+        return 'tls'
+    if mode == 'eip' and (not hardware_ready(current, tx=True, rx=False) or
+                          current['epoch'] != state['epoch']):
+        return 'health'
+    previous = current['tx_mode']
     if previous != mode:
         publish(mode)
     if not boot:
@@ -564,18 +577,28 @@ def pair_stats(key='mihomo'):
             for kind, base in zip(('tcp', 'ws', 'grpc', 'vision'), range(0, 256, 64))}
 
 
+def check_rx_policy(mode, family=None):
+    transmit = 'both' in mode.split()
+    state = status()
+    if not hardware_ready(state, tx=transmit, rx=True):
+        return 'health'
+    core = check_core(family) if family else check_core()
+    if not core.get('ok') or core.get('matched' if family else 'vision') != core['total']:
+        return family + '_core' if family else 'core'
+    current = status()
+    if not hardware_ready(current, tx=transmit, rx=True) or current['epoch'] != state['epoch']:
+        return 'health'
+    return ''
+
+
 def set_pair(mode, boot=False, key='mihomo'):
     path = XR_POLICY if key == 'xray' else MI_POLICY
     if mode not in PAIR_MODES:
         return 'invalid'
     if mode != 'off off':
-        state = status()
-        if state.get('mode') != 'auto' or state.get('state') != 'ready' or not state.get('epoch') or (
-                state.get('tls_rx_registered') != '1' or ('both' in mode and state.get('tls_registered') != '1')):
-            return 'health'
-        core = check_core(key)
-        if not core.get('ok') or core['matched'] != core['total']:
-            return key + '_core'
+        error = check_rx_policy(mode, key)
+        if error:
+            return error
     previous = pair_mode(key)
     publish(mode, path)
     if not boot:
@@ -591,13 +614,9 @@ def vision(mode, boot=False):
     if mode not in VISION_MODES:
         return 'invalid'
     if mode != 'off':
-        state = status()
-        if state.get('mode') != 'auto' or state.get('state') != 'ready' or not state.get('epoch') or (
-                state.get('tls_rx_registered') != '1' or (mode == 'both' and state.get('tls_registered') != '1')):
-            return 'health'
-        core = check_core()
-        if not core.get('ok') or core.get('vision') != core['total']:
-            return 'core'
+        error = check_rx_policy(mode)
+        if error:
+            return error
     previous = vision_mode()
     publish(mode, VISION_POLICY)
     if not boot:
