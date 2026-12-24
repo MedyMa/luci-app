@@ -142,9 +142,7 @@ var CHART_W = 720, CHART_H = 190, CHART_PAD = { l: 10, r: 54, t: 14, b: 22 };
  * are sized in those units, so a 720-unit box scaled into a 275px column renders
  * 9-unit text at about 3.5px and flattens the plot into a 72px ribbon - the curve
  * is there, and nobody can read it.  Fewer units across means the same labels come
- * out at a readable size, and a squarer box keeps a usable plot height.  The
- * breakpoint matches the stylesheet, which lifts the 190px max-height there so the
- * aspect is not fought. */
+ * out at a readable size, and a squarer box keeps a usable plot height. */
 var CHART_NARROW_W = 300, CHART_NARROW_H = 130,
     CHART_NARROW_PAD = { l: 8, r: 42, t: 12, b: 20 },
     CHART_NARROW_MAX = 624;
@@ -1085,6 +1083,8 @@ function makeChart(series, interval, stats) {
 	var narrow = (typeof window !== 'undefined') && (window.innerWidth || 0) > 0 &&
 		window.innerWidth <= CHART_NARROW_MAX;
 	var pad = narrow ? CHART_NARROW_PAD : CHART_PAD;
+	if (stats.sampleMax > 0 && stats.sampleMax >= stats.avgMax)
+		pad = { l: pad.l, r: pad.r, t: 21, b: pad.b };
 	var W = narrow ? CHART_NARROW_W : CHART_W;
 	var H = narrow ? CHART_NARROW_H : CHART_H;
 	var iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
@@ -1129,13 +1129,34 @@ function makeChart(series, interval, stats) {
 		}
 		ticks.push(top);
 	}
+	// Align vertical guides and time labels on the same elapsed-time scale.
+	var parts = narrow ? 2 : 6, columns = parts * 4;
+	var mesh = S('g', { 'class': 'tf-chart-mesh', 'fill': 'none' });
+	function guide(x1, y1, x2, y2) {
+		mesh.appendChild(S('polyline', {
+			'points': x1 + ',' + y1 + ' ' + x2 + ',' + y2,
+			'vector-effect': 'non-scaling-stroke'
+		}));
+	}
+	for (var col = 0; col <= columns; col++) {
+		var gx = pad.l + iw * col / columns;
+		guide(gx, pad.t, gx, pad.t + ih);
+	}
+	svg.appendChild(mesh);
 	for (var gi = 0; gi < ticks.length; gi++) {
 		var gv = ticks[gi], gy = y(gv);
+		if (gi) {
+			var height = y(ticks[gi - 1]) - gy;
+			var rows = Math.max(1, Math.round(height / (narrow ? 19 : 16)));
+			for (var row = 1; row < rows; row++) {
+				var midY = gy + height * row / rows;
+				guide(pad.l, midY, W - pad.r, midY);
+			}
+		}
 		svg.appendChild(S('line', {
 			'x1': pad.l, 'x2': W - pad.r, 'y1': gy, 'y2': gy,
 			'class': 'tf-grid',
-			'stroke-width': 1,
-			'stroke-dasharray': gi === 0 ? '' : '3 4'
+			'stroke-width': 1, 'vector-effect': 'non-scaling-stroke'
 		}));
 		/* anchored at the SVG's right edge, not the plot's: the right padding is
 		 * the label's own gutter, and anchoring on the plot edge (which is what
@@ -1227,7 +1248,8 @@ function makeChart(series, interval, stats) {
 		svg.appendChild(S('path', { 'd': area, 'class': 'tf-area-' + key, 'stroke': 'none' }));
 		svg.appendChild(S('path', {
 			'd': d, 'fill': 'none', 'class': 'tf-curve tf-curve-' + key,
-			'stroke-width': 1.6, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+			'stroke-width': 1.35, 'vector-effect': 'non-scaling-stroke',
+			'stroke-linejoin': 'round', 'stroke-linecap': 'round'
 		}));
 	}
 
@@ -1246,6 +1268,13 @@ function makeChart(series, interval, stats) {
 			'class': 'tf-guide-' + mark[1], 'stroke-dasharray': '2 3', 'opacity': 0.55
 		}));
 		var above = stats.pk.value >= stats.pu.value ? mark[0] === 'pk' : mark[0] === 'pu';
+		if (above && found.value >= stats.avgMax) {
+			svg.appendChild(S('text', {
+				'x': Math.max(pad.l + 30, Math.min(W - pad.r - 30, mx)),
+				'y': my - 10, 'text-anchor': 'middle',
+				'class': 'tf-chart-tick', 'text': fmtRate(found.value)
+			}));
+		}
 		svg.appendChild(S('path', {
 			'd': 'M' + mx.toFixed(1) + ' ' + my.toFixed(1) + (above ? 'l-4 -7h8z' : 'l-4 7h8z'),
 			'class': 'tf-peak-mark tf-peak-mark-' + mark[1]
@@ -1253,16 +1282,20 @@ function makeChart(series, interval, stats) {
 	});
 
 	// Place intermediate labels by elapsed time, including any missing intervals.
-	var parts = narrow ? 2 : 4;
-	if (span >= parts * 60 && span < 86400) {
+	function timeLabel(t) {
+		if (span < 2 * 86400) return hhmm(t);
+		var date = new Date(t * 1000);
+		return (date.getMonth() + 1) + '/' + date.getDate() + ' ' + hhmm(t);
+	}
+	if (span >= parts * 60) {
 		for (var p = 1; p < parts; p++)
 			svg.appendChild(S('text', { 'x': pad.l + iw * p / parts, 'y': H - 6,
-				'text-anchor': 'middle', 'class': 'tf-chart-tick', 'text': hhmm(start + span * p / parts) }));
+				'text-anchor': 'middle', 'class': 'tf-chart-tick', 'text': timeLabel(start + span * p / parts) }));
 	}
 	svg.appendChild(S('text', { 'x': pad.l, 'y': H - 6, 'class': 'tf-chart-tick',
-		'text': hhmm(series[0].t) }));
+		'text': timeLabel(series[0].t) }));
 	svg.appendChild(S('text', { 'x': W - pad.r, 'y': H - 6, 'text-anchor': 'end',
-		'class': 'tf-chart-tick', 'text': hhmm(series[n - 1].t) }));
+		'class': 'tf-chart-tick', 'text': timeLabel(series[n - 1].t) }));
 
 	return svg;
 }
@@ -3028,7 +3061,8 @@ function injectCss() {
 		'--tf-fg:var(--font-color,#20303d);--tf-dim:#68727c;',
 		'--tf-shadow:0 6px 22px rgba(31,66,102,.10);',
 		'--tf-down:#0a84ff;--tf-up:#30d158;--tf-tops-ok:#16734a;',
-		'--tf-area-down:rgba(10,132,255,.13);--tf-area-up:rgba(48,209,88,.11);',
+		'--tf-chart-down:#087fa9;--tf-chart-up:#8a46bd;--tf-plot:#f8fafc;--tf-mesh:#dbe3ea;',
+		'--tf-area-down:rgba(8,127,169,.04);--tf-area-up:rgba(138,70,189,.03);',
 		/* width, not just flex:1: the page is a flex item in the wrapper LuCI
 		 * puts a view in, and as one it was sized by its own content.  With the
 		 * cards laid out inside it that came out circular - the halves took
@@ -3231,12 +3265,14 @@ function injectCss() {
 		 * magnitudes, so without a key a small upload reads as a stray line */
 		'.tf-page .tf-chart-legend{display:flex;gap:.9rem;margin-left:auto;font-size:.76rem;color:var(--tf-dim);}',
 		'.tf-page .tf-chart-legend span{display:inline-flex;align-items:center;gap:.34rem;}',
-		'.tf-page .tf-chart-legend i{width:.62rem;height:.62rem;border-radius:2px;display:inline-block;}',
+		'.tf-page .tf-chart-card{--tf-down:var(--tf-chart-down);--tf-up:var(--tf-chart-up);}',
+		'.tf-page .tf-chart-legend i{width:1rem;height:2px;border-radius:2px;display:inline-block;}',
 		'.tf-page .tf-chart-legend .tf-lg-down i{background:var(--tf-down);}',
 		'.tf-page .tf-chart-legend .tf-lg-up i{background:var(--tf-up);}',
-		'.tf-page .tf-chart-svg{display:block;width:100%;height:auto;max-height:190px;}',
+		'.tf-page .tf-chart-svg{display:block;width:100%;height:auto;}',
+		'.tf-page .tf-chart-mesh{stroke:var(--tf-mesh);stroke-width:1;opacity:.78;}',
 		'.tf-page .tf-chart-tick{font-size:9px;fill:var(--tf-dim);}',
-		'.tf-page .tf-chart{position:relative;}',
+		'.tf-page .tf-chart{position:relative;background:var(--tf-plot);border-radius:6px;padding:.35rem;}',
 		'.tf-page .tf-chart-empty{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);',
 		'text-align:center;color:var(--tf-dim);font-size:.85rem;pointer-events:none;}',
 
@@ -3321,7 +3357,8 @@ function injectCss() {
 		 * CSS rule outranks the attribute, so the literal stays as the fallback
 		 * while the variable does the work - which is what keeps the empty ring
 		 * and the grid from staying light on a dark page. */
-		'.tf-page .tf-ring,.tf-page .tf-grid{stroke:var(--tf-line);}',
+		'.tf-page .tf-ring{stroke:var(--tf-line);}',
+		'.tf-page .tf-grid{stroke:var(--tf-mesh);}',
 		/* The curves and the two fills need the same treatment.  These were the
 		 * last hardcoded colours on the page, and they showed: on a dark page the
 		 * table numbers and the legend dots came out one shade of blue while the
@@ -3531,7 +3568,8 @@ function injectCss() {
 		'--tf-fg:#e6edf3;--tf-dim:#aeb5bc;',
 		'--tf-shadow:0 6px 22px rgba(0,0,0,.35);',
 		'--tf-down:#55c7ff;--tf-up:#42d993;--tf-tops-ok:#66deb0;',
-		'--tf-area-down:rgba(85,199,255,.18);--tf-area-up:rgba(66,217,147,.15);}',
+		'--tf-chart-down:#62c7ee;--tf-chart-up:#bb85e0;--tf-plot:#121416;--tf-mesh:#353a3f;',
+		'--tf-area-down:rgba(98,199,238,.035);--tf-area-up:rgba(187,133,224,.025);}',
 		/* Layout by width rather than by device: the cards stack as soon as they
 		 * cannot both fit, and the two columns a phone cannot spare (the busiest
 		 * client and the device count) drop out there instead of squeezing the
@@ -3544,7 +3582,6 @@ function injectCss() {
 		/* the list scrolls sideways here instead of squeezing the name column:
 		 * every column stays readable and nothing wraps into a second line */
 		'.tf-page .tf-table{min-width:34rem;}}',
-		'@media (max-width:39rem){.tf-page .tf-chart-svg{max-height:none;}}',
 		/* Stack totals, byte rates and packet rates as pairs on narrow screens. */
 		'@media (max-width:54rem){.tf-page .tf-hero-stats{grid-template-columns:repeat(2,minmax(0,1fr));width:100%;column-gap:1rem;row-gap:.25rem;}',
 		'.tf-page .tf-hero-stats>*:nth-child(1){grid-area:1/1/2/3;}',
