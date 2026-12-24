@@ -1054,20 +1054,30 @@ function niceTop(peak) {
  * gap. */
 function chartStats(series) {
 	var stats = { avgMax: 0, down: 0, up: 0, pk: null, pu: null };
+	var active = [];
 	series.forEach(function(p, index) {
 		stats.down += p.down;
 		stats.up += p.up;
-		stats.avgMax = Math.max(stats.avgMax, p.down, p.up);
+		var rate = Math.max(p.down, p.up);
+		stats.avgMax = Math.max(stats.avgMax, rate);
+		if (rate > 0) active.push(rate);
 		if (!(p.pn > 0)) return;
 		if (!stats.pk || p.pk > stats.pk.value) stats.pk = { index: index, value: p.pk };
 		if (!stats.pu || p.pu > stats.pu.value) stats.pu = { index: index, value: p.pu };
 	});
 	stats.sampleMax = stats.pk ? Math.max(stats.pk.value, stats.pu.value) : 0;
 	stats.top = niceTop(Math.max(stats.avgMax, stats.sampleMax));
-	// Retain readable interval curves when a short burst would otherwise
-	// compress the entire average scale into less than a quarter of the plot.
+	// Speed tests can dominate even the interval averages. Use the active
+	// 90th percentile only to choose the scale, never to filter samples.
+	if (active.length >= 10 && stats.top >= 16) {
+		active.sort(function(a, b) { return a - b; });
+		var typical = active[Math.ceil(active.length * 0.9) - 1];
+		if (stats.top >= 16 * typical)
+			stats.knee = Math.max(1, niceTop(typical / 8), stats.top / 65536);
+	}
+	// For short series an isolated one-second peak can still dwarf the curves.
 	var avgTop = niceTop(stats.avgMax);
-	stats.split = stats.avgMax > 0 && stats.top > 4 * avgTop ? avgTop : 0;
+	stats.split = !stats.knee && stats.avgMax > 0 && stats.top > 4 * avgTop ? avgTop : 0;
 	return stats;
 }
 
@@ -1080,12 +1090,15 @@ function makeChart(series, interval, stats) {
 	var iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
 	var n = series.length;
 
-	var top = stats.top, split = stats.split;
+	var top = stats.top, split = stats.split, knee = stats.knee;
+	var logSpan = knee ? Math.log1p(top / knee) : 0;
 
 	var start = n && series[0].t, span = n && series[n - 1].t - start;
 	var x = function(k) { return pad.l + (span > 0 ? (series[k].t - start) * iw / span : iw / 2); };
 	var y = function(v) {
-		var ratio = !split ? v / top : v <= split ? 0.7 * v / split :
+		var ratio = v / top;
+		if (knee) ratio = Math.log1p(v / knee) / logSpan;
+		else if (split) ratio = v <= split ? 0.7 * v / split :
 			0.7 + 0.3 * (v - split) / (top - split);
 		return pad.t + ih * (1 - ratio);
 	};
@@ -1105,6 +1118,17 @@ function makeChart(series, interval, stats) {
 
 	/* horizontal grid, with the value on each line */
 	var ticks = split ? [0, split / 2, split, top] : [0, top / 2, top];
+	if (knee) {
+		// Invert the same transform for legible, non-overlapping rate ticks.
+		ticks = [0];
+		var divisions = narrow ? 4 : 5;
+		for (var j = 1; j < divisions; j++) {
+			var tick = niceTop(knee * Math.expm1(logSpan * j / divisions));
+			if (y(ticks[ticks.length - 1]) - y(tick) >= 16 && y(tick) - y(top) >= 16)
+				ticks.push(tick);
+		}
+		ticks.push(top);
+	}
 	for (var gi = 0; gi < ticks.length; gi++) {
 		var gv = ticks[gi], gy = y(gv);
 		svg.appendChild(S('line', {
@@ -1190,6 +1214,12 @@ function makeChart(series, interval, stats) {
 		 * independently so a missing interval is not painted as traffic. */
 		chunks.forEach(function(indices) {
 			var segment = curve(key, indices);
+			if (indices.length === 1) {
+				var only = indices[0];
+				svg.appendChild(S('circle', { 'cx': x(only), 'cy': y(series[only][key]),
+					'r': 1.8, 'class': 'tf-sample-' + key }));
+				return;
+			}
 			d += segment;
 			area += segment + 'L' + x(indices[indices.length - 1]).toFixed(1) + ' ' + base +
 				' L' + x(indices[0]).toFixed(1) + ' ' + base + ' Z';
@@ -1210,6 +1240,11 @@ function makeChart(series, interval, stats) {
 		var found = stats[mark[0]];
 		if (!found || !found.value) return;
 		var mx = x(found.index), my = y(found.value);
+		var meanY = y(series[found.index][mark[1]]);
+		if (meanY - my > 10) svg.appendChild(S('line', {
+			'x1': mx, 'x2': mx, 'y1': my, 'y2': meanY,
+			'class': 'tf-guide-' + mark[1], 'stroke-dasharray': '2 3', 'opacity': 0.55
+		}));
 		var above = stats.pk.value >= stats.pu.value ? mark[0] === 'pk' : mark[0] === 'pu';
 		svg.appendChild(S('path', {
 			'd': 'M' + mx.toFixed(1) + ' ' + my.toFixed(1) + (above ? 'l-4 -7h8z' : 'l-4 7h8z'),
@@ -1217,7 +1252,13 @@ function makeChart(series, interval, stats) {
 		}, [S('title', { 'text': mark[2] + ' · ' + _('Peak (1 s)') + ' ' + fmtRate(found.value) })]));
 	});
 
-	/* first and last timestamp, so the window is unambiguous */
+	// Place intermediate labels by elapsed time, including any missing intervals.
+	var parts = narrow ? 2 : 4;
+	if (span >= parts * 60 && span < 86400) {
+		for (var p = 1; p < parts; p++)
+			svg.appendChild(S('text', { 'x': pad.l + iw * p / parts, 'y': H - 6,
+				'text-anchor': 'middle', 'class': 'tf-chart-tick', 'text': hhmm(start + span * p / parts) }));
+	}
 	svg.appendChild(S('text', { 'x': pad.l, 'y': H - 6, 'class': 'tf-chart-tick',
 		'text': hhmm(series[0].t) }));
 	svg.appendChild(S('text', { 'x': W - pad.r, 'y': H - 6, 'text-anchor': 'end',
@@ -1880,6 +1921,7 @@ return view.extend({
 		if (!stats.pk || stats.avgMax > stats.sampleMax)
 			notes.push(_('Peak (interval avg)') + ' ' + fmtRate(stats.avgMax));
 		notes.push(_('%s s interval averages').replace('%s', String(iv)));
+		if (stats.knee) notes.push(_('Logarithmic scale including zero'));
 		if (stats.split) notes.push(_('Split vertical scale'));
 		this.chartNote.textContent = notes.join(' · ') +
 			' · ' + _('avg down') + ' ' + fmtRate(stats.down / series.length) +
@@ -3284,10 +3326,10 @@ function injectCss() {
 		 * last hardcoded colours on the page, and they showed: on a dark page the
 		 * table numbers and the legend dots came out one shade of blue while the
 		 * curve above them stayed the light-mode one. */
-		'.tf-page .tf-curve-down{stroke:var(--tf-down);}',
-		'.tf-page .tf-curve-up{stroke:var(--tf-up);}',
-		'.tf-page .tf-peak-mark-down{fill:var(--tf-down);}',
-		'.tf-page .tf-peak-mark-up{fill:var(--tf-up);}',
+		'.tf-page .tf-guide-down,.tf-page .tf-curve-down{stroke:var(--tf-down);}',
+		'.tf-page .tf-guide-up,.tf-page .tf-curve-up{stroke:var(--tf-up);}',
+		'.tf-page .tf-peak-mark-down,.tf-page .tf-sample-down{fill:var(--tf-down);}',
+		'.tf-page .tf-peak-mark-up,.tf-page .tf-sample-up{fill:var(--tf-up);}',
 		'.tf-page .tf-area-down{fill:var(--tf-area-down);}',
 		'.tf-page .tf-area-up{fill:var(--tf-area-up);}',
 

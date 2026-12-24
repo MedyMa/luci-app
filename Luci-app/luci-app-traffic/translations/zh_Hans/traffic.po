@@ -128,6 +128,10 @@ msgid "Split vertical scale"
 msgstr "纵轴分段显示"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
+msgid "Logarithmic scale including zero"
+msgstr "对数刻度（含零）"
+
+#: htdocs/luci-static/resources/view/traffic/overview.js
 msgid "avg down"
 msgstr "下行均值"
 

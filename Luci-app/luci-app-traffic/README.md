@@ -438,8 +438,11 @@ separated in name order, which is likewise rank-independent.
   missing intervals break the curve and its fill. The curves show interval
   averages. From r15 the vertical axis also covers measured one-second peaks.
   Coloured triangles mark each direction's highest sample in its time bucket.
-  When the full scale exceeds four times the average scale, a labelled split
-  reserves the lower 70% of the chart for the average scale. A colour key
+  From r16, if at least ten intervals have traffic and 90% of those intervals
+  fit in the bottom sixteenth of the scale, a labelled logarithmic axis
+  expands low rates while retaining zero. Both curves, peak markers and ticks
+  use the same mapping. Otherwise, when the full scale exceeds four times the
+  average scale, a labelled split reserves the lower 70% for averages. A colour key
   names the two curves under the header, because they often differ by orders of
   magnitude and a small upload curve would otherwise read as a stray line.
 * **Donut card and throughput card** — the composition and the curve are the two
