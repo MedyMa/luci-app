@@ -526,6 +526,7 @@ case "$1" in
 		;;
 	call)
 		read -r input
+		if [ "$2" = getSummary ]; then get_summary; exit $?; fi
 		json_load "$input" 2>/dev/null
 		json_get_var arg_hours hours
 		json_get_var arg_mode mode

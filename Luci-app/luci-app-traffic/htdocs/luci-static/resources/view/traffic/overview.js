@@ -2156,10 +2156,10 @@ return view.extend({
 	renderRealtime: function(r) {
 		var m = realtimeModel(r), usable = m && m.fresh && r.ready === 1;
 		var pps = function(v) { return Number.isSafeInteger(v) && v >= 0 ? v.toLocaleString() + ' PPS' : '—'; };
-		dom.content(this.rateDown, usable ? fmtMbps(r.bps_down) : '—');
-		dom.content(this.rateUp, usable ? fmtMbps(r.bps_up) : '—');
-		dom.content(this.packetsDown, usable ? pps(r.pps_down) : '—');
-		dom.content(this.packetsUp, usable ? pps(r.pps_up) : '—');
+		setText(this.rateDown, usable ? fmtMbps(r.bps_down) : '—');
+		setText(this.rateUp, usable ? fmtMbps(r.bps_up) : '—');
+		setText(this.packetsDown, usable ? pps(r.pps_down) : '—');
+		setText(this.packetsUp, usable ? pps(r.pps_up) : '—');
 	},
 
 	pollLive: function() {
