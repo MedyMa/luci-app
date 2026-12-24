@@ -517,9 +517,6 @@ init_state() {
     if [ -s "$STATE_DIR/arch/totals.tsv" ] && [ ! -e "$STATE_DIR/arch/ac.tsv" ]; then
         cp "$STATE_DIR/ac.tsv" "$STATE_DIR/arch/ac.tsv"
     fi
-    # the current hour bucket, written here so the page can always say which one
-    # it is showing (roll_hour rewrites it when the hour turns over)
-    [ -f "$STATE_DIR/hour" ] || date +%Y-%m-%dT%H > "$STATE_DIR/hour" 2>/dev/null
     [ -f "$CFG_DATADIR/hourly.tsv" ] || : > "$CFG_DATADIR/hourly.tsv"
 }
 
@@ -1997,9 +1994,24 @@ publish_current() {
     history_write write_current "$@"
 }
 
+# Both callers declare hr, shr, swd and swu locally. Read the WAN pair
+# through one descriptor and keep missing baselines at zero.
+read_hour_counters() {
+    hr=; shr=; swd=; swu=
+    [ ! -r "$STATE_DIR/router.tsv" ] || IFS= read -r hr < "$STATE_DIR/router.tsv" || :
+    [ ! -r "$1/router" ] || IFS= read -r shr < "$1/router" || :
+    if [ -r "$1/wan.snap" ]; then
+        { IFS= read -r swd || :; IFS= read -r swu || :; } < "$1/wan.snap" || :
+    fi
+    summary_uint "$hr" || hr=0
+    summary_uint "$shr" || shr=0
+    summary_uint "$swd" || swd=0
+    summary_uint "$swu" || swu=0
+}
+
 write_current() {
     local arch="$STATE_DIR/arch" hour hr shr wd wu swd swu dwd dwu
-    hour=${1:-$(date +%Y-%m-%dT%H 2>/dev/null)}
+    hour=${1:-}
     [ -n "$hour" ] || return 1
     mkdir -p "$arch" 2>/dev/null
 
@@ -2041,10 +2053,7 @@ write_current() {
         && mv -f "$STATE_DIR/cur.clients.new" "$STATE_DIR/cur.clients" || return 1
 
     # the traffic the box itself carried, a single running number
-    hr=$(sed -n '1p' "$STATE_DIR/router.tsv" 2>/dev/null)
-    case "$hr" in ''|*[!0-9]*) hr=0 ;; esac
-    shr=$(sed -n '1p' "$arch/router" 2>/dev/null)
-    case "$shr" in ''|*[!0-9]*) shr=0 ;; esac
+    read_hour_counters "$arch"
     [ "$hr" -ge "$shr" ] || shr=0
     printf '%s\n' "$((hr - shr))" > "$STATE_DIR/cur.router.new" 2>/dev/null \
         && mv -f "$STATE_DIR/cur.router.new" "$STATE_DIR/cur.router" || return 1
@@ -2064,10 +2073,6 @@ write_current() {
         { read -r wd; read -r wu; } < "$STATE_DIR/wan.tsv"
         case "$wd" in ''|*[!0-9]*) wd=0 ;; esac
         case "$wu" in ''|*[!0-9]*) wu=0 ;; esac
-        swd=$(sed -n '1p' "$arch/wan.snap" 2>/dev/null)
-        swu=$(sed -n '2p' "$arch/wan.snap" 2>/dev/null)
-        case "$swd" in ''|*[!0-9]*) swd=0 ;; esac
-        case "$swu" in ''|*[!0-9]*) swu=0 ;; esac
         dwd=$((wd - swd)); [ "$dwd" -ge 0 ] || dwd=0
         dwu=$((wu - swu)); [ "$dwu" -ge 0 ] || dwu=0
         printf '%s\n%s\n' "$dwd" "$dwu" > "$STATE_DIR/cur.iface.new" 2>/dev/null \
@@ -2107,18 +2112,15 @@ roll_hour() { history_write archive_hour "$@"; }
 archive_hour() {
     local hour now hr shr dhr n arch="$STATE_DIR/arch" stage="$STATE_DIR/arch/staging"
     [ ! -d "$arch/pending" ] || { finish_hour recover || return 1; }
+    hour=${1:-}
+    now=${2:-}
+    [ -n "$hour" ] && [ -n "$now" ] || return 1
     mkdir -p "$stage" || return 1
     local wd wu swd swu dwd dwu
-    now=${2:-$(date +%s 2>/dev/null || echo 0)}
-    hour=${1:-$(date +%Y-%m-%dT%H 2>/dev/null)}
-    [ -n "$hour" ] || hour="h$now"
     mkdir -p "$arch" 2>/dev/null
 
     # router.tsv is a single running total, so a plain subtraction is the delta.
-    hr=$(sed -n '1p' "$STATE_DIR/router.tsv" 2>/dev/null)
-    case "$hr" in ''|*[!0-9]*) hr=0 ;; esac
-    shr=$(sed -n '1p' "$arch/router" 2>/dev/null)
-    case "$shr" in ''|*[!0-9]*) shr=0 ;; esac
+    read_hour_counters "$arch"
     dhr=$((hr - shr))
     [ "$dhr" -ge 0 ] || dhr=0
 
@@ -2140,10 +2142,6 @@ archive_hour() {
     fi
     case "$wd" in ''|*[!0-9]*) wd=0 ;; esac
     case "$wu" in ''|*[!0-9]*) wu=0 ;; esac
-    swd=$(sed -n '1p' "$arch/wan.snap" 2>/dev/null)
-    swu=$(sed -n '2p' "$arch/wan.snap" 2>/dev/null)
-    case "$swd" in ''|*[!0-9]*) swd=0 ;; esac
-    case "$swu" in ''|*[!0-9]*) swu=0 ;; esac
     dwd=$((wd - swd))
     [ "$dwd" -ge 0 ] || dwd=0
     dwu=$((wu - swu))
@@ -2328,11 +2326,17 @@ SUMMARY_AWK='
 '
 
 write_summary() {
-    local hour flows dnsmap wd wu devices client_bytes pending rounds router
+    local stamp hour flows dnsmap wd wu devices client_bytes pending rounds router
     local totals="$STATE_DIR/totals.tsv"
     [ -f "$totals" ] && [ -r "$totals" ] || totals=/dev/null
-    hour=; pending=; rounds=; router=
-    [ ! -r "$STATE_DIR/hour" ] || IFS= read -r hour < "$STATE_DIR/hour" || :
+    if [ "$#" -eq 0 ]; then
+        sample_clock
+        stamp=$SAMPLE_AT; hour=$SAMPLE_HOUR
+    else
+        stamp=$1; hour=${2:-}
+        summary_uint "$stamp" || stamp=0
+    fi
+    pending=; rounds=; router=
     [ ! -r "$STATE_DIR/pending" ] || IFS= read -r pending < "$STATE_DIR/pending" || :
     [ ! -r "$STATE_DIR/rounds" ] || IFS= read -r rounds < "$STATE_DIR/rounds" || :
     [ ! -r "$STATE_DIR/router.tsv" ] || IFS= read -r router < "$STATE_DIR/router.tsv" || :
@@ -2383,7 +2387,7 @@ write_summary() {
 
     {
         printf '{"collected_at":%s,"interval":%s,"hour":"%s","flows":%s,"dnsmap_lines":%s,' \
-            "$(date +%s 2>/dev/null || echo 0)" "$CFG_INTERVAL" "$(json_escape "$hour")" "$flows" "$dnsmap"
+            "$stamp" "$CFG_INTERVAL" "$(json_escape "$hour")" "$flows" "$dnsmap"
         # Collector metadata, at the top level of the snapshot because that is
         # where the page reads it from: which build is running, whether the
         # per-host counters are behind the client totals, how many host names are
@@ -2576,6 +2580,20 @@ run() {
     collect_rounds
 }
 
+# Read the wall clock once. Both date forms below only format that fixed
+# epoch, even if the process is descheduled across a local hour boundary.
+sample_clock() {
+    SAMPLE_HOUR=
+    SAMPLE_AT=$(date +%s 2>/dev/null) || SAMPLE_AT=0
+    if ! summary_uint "$SAMPLE_AT" || [ "$SAMPLE_AT" = 0 ]; then
+        SAMPLE_AT=0
+        return 0
+    fi
+    # Some date implementations require options before the format.
+    SAMPLE_HOUR=$(date +%Y-%m-%dT%H -d "@$SAMPLE_AT" 2>/dev/null ||
+                  date -d "@$SAMPLE_AT" +%Y-%m-%dT%H 2>/dev/null) || SAMPLE_HOUR=
+}
+
 collect_rounds() {
     init_state
     rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state" "$STATE_DIR/window.tsv"
@@ -2596,8 +2614,12 @@ collect_rounds() {
     # rather than an empty one the page would have to explain.
     iface_account
     publish_live_env
-    publish_current
-    write_summary
+    sample_clock
+    if [ -n "$SAMPLE_HOUR" ]; then
+        [ -f "$STATE_DIR/hour" ] || printf '%s\n' "$SAMPLE_HOUR" > "$STATE_DIR/hour"
+        publish_current "$SAMPLE_HOUR"
+    fi
+    write_summary "$SAMPLE_AT" "$SAMPLE_HOUR"
 
     local hour last_hour now retry=0
     # A reload continues the same state. Restarting this counter at 1
@@ -2636,11 +2658,10 @@ collect_rounds() {
         # and the same decision about which layer is authoritative
         publish_live_env
         collect_npu
-        # Use the same local-hour source as startup. Keep one bucket for
-        # the rollover check, its archive and the live row across a boundary.
-        now=$(date +%s 2>/dev/null || echo 0)
-        hour=$(date +%Y-%m-%dT%H 2>/dev/null)
-        record_sample "$now"
+        sample_clock
+        now=$SAMPLE_AT
+        hour=$SAMPLE_HOUR
+        [ "$now" = 0 ] || record_sample "$now"
         if [ "$retry" -gt 0 ]; then
             retry=$((retry - 1))
         elif [ -d "$STATE_DIR/arch/pending" ] ||
@@ -2654,8 +2675,8 @@ collect_rounds() {
         fi
         ROUNDS=$(( ${ROUNDS:-0} + 1 ))
         printf '%s\n' "$ROUNDS" > "$STATE_DIR/rounds"
-        publish_current "$hour"
-        write_summary
+        [ -z "$hour" ] || publish_current "$hour"
+        write_summary "$now" "$hour"
         # Website fetching is independent of accounting and requires no settings.
         # One asynchronous pass per minute; the runner locks and times out itself.
         if [ "$((now - ${SITE_ICONS_AT:-0}))" -ge 60 ]; then

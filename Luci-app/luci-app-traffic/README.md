@@ -41,10 +41,14 @@ available sources. Counters remain available when observations fail.
    complete fallback. The collector samples every `traffic.settings.interval`
    seconds (default 10). An optional bounded `/proc/net/nf_conntrack_closed`
    snapshot supplies final counters and short connections between scans.
-   On firmware with `/proc/net/nf_conntrack_closed_recent`, r13 reads the
-   newest records first and stops at the previous committed sequence. The
+   On firmware with `/proc/net/nf_conntrack_closed_recent`, Traffic r13 and
+   later read the newest records first and stop at the last committed sequence. The
    initial scan establishes a baseline. A gap or ring overflow still reduces
    coverage, and an incomplete or out-of-order update cannot advance the cursor.
+   The updated MT798x 25.12 kernel retains one spare snapshot and copies only the slots
+   changed since that buffer was last used. The kernel still locks the ring
+   while refreshing it. A cold or concurrent open without a spare, or a full
+   ring of changes, can still require copying all 2,048 entries.
 2. **Domains** come from validated per-client A/AAAA replies, including
    CNAME chain expiry. The optional LAN observer matches visible HTTP Host
    and TLS ClientHello SNI to the outbound TCP tuple. It stores no payload,
@@ -223,6 +227,8 @@ device and prefix are detected automatically. The package requires
 
 Package revisions increment `PKG_RELEASE` within the 2.0.1 line. The build
 injects the complete version into the collector and the status strip.
+Starting in r14, each round derives its local hour from the recorded Unix
+timestamp. The sample, hourly archive, live row and summary share that time.
 
 ## Configuration
 | Option | Default | Meaning |
