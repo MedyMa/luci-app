@@ -417,21 +417,56 @@ return view.extend({
 			const miValue=()=>miTrojan.value+' '+miVision.value;
 			const miApply=E('button',{type:'button',disabled:true,'aria-label':'应用 '+name+' 策略'},'应用策略');
 			const miCheck=E('button',{type:'button','class':'ei-inspect','aria-label':'检查 '+name+' 核心'},'检查核心');
+			const summary=E('p',{role:'status'});
+			const compatibility=E('b',{},'—');
+			const coreMarks=Object.fromEntries(['TCP 双向','Vision 双向','WS 接收','gRPC 接收'].map(label=>[label,E('b',{},'—')]));
+			const coreResults=div('ei-core-results',[
+				div('ei-core-line',[E('span',{},'核心支持'),compatibility]),
+				...Object.entries(coreMarks).map(([label,mark])=>div('ei-core-line',[E('span',{},label),mark]))
+			]);
 			miCheck.onclick=async()=>{
 				if (miCheck.disabled || document.hidden || !root.isConnected) return;
 				const id=++miRequest;
 				miCheck.disabled=true;
-				local.miCheck.textContent='检查中…';
+				miCheck.textContent='检查中…';
+				summary.textContent='检查中…';
+				compatibility.textContent='—';
+				compatibility.className='';
+				for (const mark of Object.values(coreMarks)) {
+					mark.textContent='—';
+					mark.className='';
+				}
+				ui.showModal((key==='xray'?'PassWall':app)+' · '+name+' 核心',[
+					summary,coreResults,
+					E('p',{},'仅检查核心支持。诊断数据为全机统计。'),
+					div('right',[E('button',{'class':'btn',type:'button',click:()=>{
+						cancel();
+						ui.hideModal();
+						miCheck.focus();
+					}},'关闭')])
+				],'ei-core-dialog');
 				try {
 					const r=await bounded(check(),4000);
 					if (id!==miRequest || document.hidden || !root.isConnected) return;
-					local.miCheck.textContent=r?.ok===true && ['running','installed'].includes(r.source) && Number.isInteger(r.total) && r.total>0 && r.total<=4 &&
-						Number.isInteger(r.matched) && r.matched>=0 && r.matched<=r.total?
-						coreSource(r)+' · '+(r.matched===r.total?
-						'TCP / Vision 双向，WS / gRPC 接收':support(r.matched,r.total))+' · '+stamp():
-						r?.error==='absent'?'未找到 '+name+' 核心':'检查未完成，请重试';
-				} catch (_) { if (id===miRequest) local.miCheck.textContent='核心检查失败'; }
-				finally { if (id===miRequest) miCheck.disabled=false; }
+					if (r?.ok===true && ['running','installed'].includes(r.source) && Number.isInteger(r.total) &&
+					    r.total>0 && r.total<=4 && Number.isInteger(r.matched) && r.matched>=0 && r.matched<=r.total) {
+						summary.textContent=coreSource(r)+' · '+stamp();
+						compatibility.textContent=support(r.matched,r.total);
+						compatibility.className=r.matched===r.total?'ei-found':'ei-missing';
+						// The backend exposes an aggregate marker, not separate
+						// per-protocol counts. Do not infer partial support.
+						for (const mark of Object.values(coreMarks)) {
+							mark.textContent=r.matched===r.total?'支持':r.matched===0?'未检出':'未独立核实';
+							mark.className=r.matched===r.total?'ei-found':'ei-missing';
+						}
+					} else summary.textContent=r?.error==='absent'?'未找到 '+name+' 核心':'检查未完成，请重试';
+				} catch (_) { if (id===miRequest) summary.textContent='核心检查失败'; }
+				finally {
+					if (id===miRequest) {
+						miCheck.disabled=false;
+						miCheck.textContent='检查核心';
+					}
+				}
 			};
 			miTrojan.onchange=miVision.onchange=()=>{ miSelected=true; controls(); };
 			miApply.onclick=async()=>{
@@ -459,18 +494,17 @@ return view.extend({
 			}
 			function cancel() {
 				miRequest++;
-				if (miCheck.disabled) local.miCheck.textContent='检查已中断，请重试';
+				if (miCheck.disabled) summary.textContent='检查已中断，请重试';
 				miCheck.disabled=false;
+				miCheck.textContent='检查核心';
 			}
 			const help=info('ei-'+key,'关于 '+name+' 加速','Trojan 与 Vision 一起应用，仅新连接生效。TCP / Vision 双向，WS / gRPC 仅接收。',[field('miState','small')]);
 			const card=div('ei-group',[
 				coreHead(key,name,help,field('miBadge','span')),
 				div('ei-protocol',[E('span',{},'Trojan'),miTrojan,miCheck]),
 				div('ei-protocol',[E('span',{},'Vision'),miVision,miApply]),
-				E('p',{role:'status'},field('miCheck','small')),
 				E('p',{role:'status'},field('miHint','small'))
 			]);
-			local.miCheck.textContent='';
 			return {card,update,enable,cancel};
 		}
 		const xray=corePanel('xray','Xray','Xray',checkXray,setXray);
@@ -518,7 +552,7 @@ return view.extend({
 		});
 		openclash.hidden=true;
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r36'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r38'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('updated','small'),field('actual','span'),info('ei-about','关于 EIP-197','就绪表示自检通过。速率需两次采样，不含 IPsec。')])
@@ -700,7 +734,6 @@ return view.extend({
 			revision++;
 			measure({});
 			for (const cell of Object.values(cells)) cell.textContent='—';
-			cells.mihomo_miCheck.textContent=cells.xray_miCheck.textContent='';
 			for (const node of [cells.sbBadge,cells.xray_miBadge,cells.mihomo_miBadge]) tag(node,'未知',false);
 			cells.actual.textContent='读取失败';
 			cells.actual.className='ei-pill ei-warn';

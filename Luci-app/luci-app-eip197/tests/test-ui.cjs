@@ -47,7 +47,8 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  const checking=xrCheck.onclick(), req=pending.shift();
  assert.equal(req.o.method,'xray_core');
  req.resolve({ok:true,matched:1,total:1,source:'installed'});await checking;
- assert.ok(flatten(root).some(n=>n.textContent.includes('TCP / Vision 双向，WS / gRPC 接收')));
+ assert.equal(field(modal,'核心支持').textContent,'支持');
+ for (const label of ['TCP 双向','Vision 双向','WS 接收','gRPC 接收']) assert.equal(field(modal,label).textContent,'支持');
  const inspect=flatten(root).find(n=>n.textContent==='检查核心');
  const reading=inspect.onclick(),scan=pending.shift();
  assert.equal(scan.o.method,'core');
@@ -66,7 +67,8 @@ const field=(root,label)=>{const rows=flatten(root).filter(n=>Array.isArray(n.ch
  const check=flatten(root).find(n=>n.attrs?.['aria-label']==='检查 Mihomo 核心');
  const checked=check.onclick();const job=pending.shift();assert.equal(job.o.method,'mihomo_core');
  job.resolve({ok:true,matched:1,total:2,source:'running'});await checked;
- assert.ok(flatten(root).some(n=>n.textContent.includes('部分支持 1/2')));
+ assert.equal(field(modal,'核心支持').textContent,'部分支持 1/2');
+ for (const label of ['TCP 双向','Vision 双向','WS 接收','gRPC 接收']) assert.equal(field(modal,label).textContent,'未独立核实');
  const select=flatten(root).find(n=>n.attrs?.['aria-label']==='PassWall · Vision 外层 TLS');
  const button=flatten(root).find(n=>n.attrs?.['aria-label']==='应用 sing-box 策略');
  assert.equal(select.value,'off');assert.equal(button.disabled,true);
