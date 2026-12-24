@@ -2156,11 +2156,47 @@ prune_hourly() {
 }
 
 # ---------------------------------------------------------------- snapshot for rpcd
-json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+# Most timestamps and option labels contain no JSON escape characters.
+# Avoid spawning sed for those strings; keep the original parser as the
+# fallback, including its existing treatment of embedded newlines.
+json_escape() {
+    case "$1" in
+        *\\*|*'"'*) printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+summary_self() {
+    local input="$1" IFS=' ' n=0 addr
+    # Ordinary address labels have no shell wildcard or JSON escape characters.
+    # Keep the existing exact pipeline for unusual configured input.
+    case "$input" in
+        *[!0123456789abcdefABCDEF:.\ ]*)
+            printf '%s' "$input" | tr ' ' '\n' | grep -v '^$' | head -4 | tr '\n' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+            ;;
+        *)
+            # The character whitelist makes word splitting safe (no glob).
+            for addr in $input; do
+                [ "$n" -lt 4 ] || break
+                [ "$n" -eq 0 ] || printf ' '
+                printf '%s' "$addr"
+                n=$((n + 1))
+            done
+            ;;
+    esac
+    return 0
+}
 
 write_summary() {
-    local hour flows dnsmap wd wu devices
-    hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
+    local hour flows dnsmap wd wu devices pending rounds router
+    hour=; pending=; rounds=; router=
+    [ ! -r "$STATE_DIR/hour" ] || IFS= read -r hour < "$STATE_DIR/hour" || :
+    [ ! -r "$STATE_DIR/pending" ] || IFS= read -r pending < "$STATE_DIR/pending" || :
+    [ ! -r "$STATE_DIR/rounds" ] || IFS= read -r rounds < "$STATE_DIR/rounds" || :
+    [ ! -r "$STATE_DIR/router.tsv" ] || IFS= read -r router < "$STATE_DIR/router.tsv" || :
+    case "$pending" in ''|*[!0-9]*) pending=0 ;; esac
+    case "$rounds" in ''|*[!0-9]*) rounds=0 ;; esac
+    case "$router" in ''|*[!0-9]*) router=0 ;; esac
     # wc -l, not "grep -c . || echo 0": an empty file makes grep print 0 *and*
     # exit non-zero, so the fallback would append a second 0 and the "field":
     # value would end up spanning two lines, which is not valid JSON.
@@ -2219,7 +2255,11 @@ write_summary() {
             awk -F'\t' '{ d += $2; u += $3 } END { printf "\"down\":%.0f,\"up\":%.0f}", d + 0, u + 0 }' \
                 "$STATE_DIR/acct.tsv" 2>/dev/null || printf '"down":0,"up":0}'
         fi
-        [ -s "$STATE_DIR/acct.off" ] && printf ',"acct_error":"%s"' "$(json_escape "$(sed -n '1p' "$STATE_DIR/acct.off")")"
+        if [ -s "$STATE_DIR/acct.off" ]; then
+            local acct_reason=
+            IFS= read -r acct_reason < "$STATE_DIR/acct.off" 2>/dev/null || :
+            printf ',"acct_error":"%s"' "$(json_escape "$acct_reason")"
+        fi
         # The total the box actually carried, read from the WAN device's own
         # counters.  Published beside the attribution instead of folded into it,
         # because the two answer different questions: this is how much traffic
@@ -2243,11 +2283,11 @@ write_summary() {
         # being the layer being reported.
         [ -z "$ALERT_SAMPLE" ] || printf ',"alerts":%s' "$ALERT_SAMPLE"
         printf ',"offload":%s' "$ACCT_OFFLOAD"
-        printf ',"pending":%s' "$(sed -n '1p' "$STATE_DIR/pending" 2>/dev/null || echo 0)"
-        printf ',"rounds":%s' "$(sed -n '1p' "$STATE_DIR/rounds" 2>/dev/null || echo 0)"
+        printf ',"pending":%s' "$pending"
+        printf ',"rounds":%s' "$rounds"
         # which addresses count as the box itself: shown by the page, and the
         # first thing to look at when a client list seems to have the box in it
-        printf ',"self":"%s"' "$(printf '%s' "$CFG_SELF" | tr ' ' '\n' | grep -v '^$' | head -4 | tr '\n' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+        printf ',"self":"%s"' "$(summary_self "$CFG_SELF")"
         app_clients /dev/null > "$STATE_DIR/ac.agg"
         printf ',"querylog":"%s","apps":[' "$(json_escape "$CFG_QUERYLOG")"
         # The heaviest N applications are picked inside awk instead of by a
@@ -2345,7 +2385,7 @@ write_summary() {
             printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f", down, up, ou
             if (rc == 0 && !invalid) printf ",\"client_bytes\":%.0f", client_bytes
         }' "$STATE_DIR/totals.tsv" 2>/dev/null
-        printf ',"router":%s' "$(cat "$STATE_DIR/router.tsv" 2>/dev/null || echo 0)"
+        printf ',"router":%s' "$router"
         [ -z "$devices" ] || printf ',"client_count":%s' "$devices"
         # The second field preserves legacy counters. New cross-client matches are forbidden.
         # Older empty sessions stored four separate lines of zeroes.
