@@ -667,6 +667,18 @@
 }
 .uf-gw-status:not(:empty)::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
 .uf-gw-status.uf-gw-connected::before { background: #2fb678; }
+.uf-gw-families { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.uf-gw-heading .uf-gw-status button.uf-gw-ipv6 {
+	--uf-ipv6-alert: var(--strength-weak-text, #cd3939);
+	display: inline-flex; align-items: center; gap: 6px; width: auto; height: 26px;
+	margin: 0 -3px; padding: 0 8px; border-radius: 999px;
+	font: inherit; color: inherit; background: transparent; text-decoration: none;
+}
+.uf-gw-ipv6::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--uf-ipv6-alert); }
+.uf-gw-heading .uf-gw-status button.uf-gw-ipv6:is(:hover, :focus-visible, [aria-expanded=true]) {
+	color: var(--uf-ipv6-alert);
+	background: color-mix(in srgb, currentColor 14%, transparent);
+}
 .uf-gateway button:is(.uf-gw-refresh,.uf-gw-step,.uf-gw-link) {
 	color: var(--uf-ink); background: transparent; border: 0; border-radius: 6px;
 	cursor: pointer; font: inherit; padding: 0; margin: 0; box-shadow: none; min-width: 0; height: auto;
@@ -750,6 +762,8 @@
 	.uf-gw-pair { gap: 8px; }
 }
 @media (max-width: 510px) {
+	.uf-gw-heading:has(.uf-gw-families:not([hidden])) { flex-wrap: wrap; }
+	.uf-gw-heading .uf-gw-status:has(.uf-gw-families:not([hidden])) { flex: 1 0 calc(100% - 42px); }
 	.uf-gw-instruction { grid-template-columns: minmax(0,1fr); gap: 2px; padding-block: 8px; }
 	.uf-gw-instruction strong { font-size: var(--uf-caption-size); }
 }

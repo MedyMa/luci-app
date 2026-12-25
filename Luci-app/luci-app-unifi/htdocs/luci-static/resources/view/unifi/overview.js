@@ -1255,6 +1255,16 @@ function gatewaySettings(reload, back) {
 		E('label', { 'class': 'uf-check' }, [toggle, t(title)]), hint.trigger]), hint.body]);
 	const notice = E('small', { 'class': 'uf-error', role: 'status' });
 	const status = E('span', { 'class': 'uf-gw-status', role: 'status' });
+	const optional6 = _('IPv6 return is optional. Depending on UCG policy, IPv6 may go direct or be blocked.');
+	const ipv6Help = settingsHelp('gw-ipv6', 'IPv6', optional6);
+	ipv6Help.trigger.classList.add('uf-gw-ipv6');
+	ipv6Help.trigger.textContent = 'IPv6';
+	ipv6Help.trigger.setAttribute('aria-describedby', ipv6Help.body.id);
+	const families = E('span', { 'class': 'uf-gw-families' }, [t('IPv4'), ipv6Help.trigger]);
+	const stateLabel = E('span');
+	status.hidden = true;
+	families.hidden = true;
+	status.append(families, stateLabel);
 	const refresh = E('button', { type: 'button', 'class': 'uf-gw-refresh', 'aria-label': _('Refresh'),
 		click: () => load() }, [icon('refresh')]);
 	const returnHelp = settingsHelp('gw-return', _('PassWall return'), [
@@ -1280,7 +1290,7 @@ function gatewaySettings(reload, back) {
 	const verify = step(3, E('strong', {}, t(verifyTitle)), verifyHelp, showCheck);
 	const steps = div('uf-gw-steps', [first.row, guide.row, verify.row]);
 	area.append(row, div('uf-gw-heading', [E('strong', {}, t(_('PassWall return'))), returnHelp.trigger,
-		status, refresh, returnHelp.body]), steps, notice);
+		status, refresh, returnHelp.body, ipv6Help.body]), steps, notice);
 	let current, checkedAt, reading = false, editing = false;
 
 	// LuCI has a single modal. Reuse the settings DOM so Cancel preserves edits.
@@ -1296,7 +1306,6 @@ function gatewaySettings(reload, back) {
 	}
 
 	const unavailable = _('Check WireGuard pairing, the UCG route and PassWall, then retry.');
-	const optional6 = _('IPv6 return is optional. Depending on UCG policy, IPv6 may go direct or be blocked.');
 	const restoreLAN = _('Restore R4 LAN before changing the return tunnel.');
 	const waitRadios = _('Waiting for the radios and management connection. Checking automatically…');
 	function returnMessage(code, fallback) {
@@ -1596,7 +1605,7 @@ function gatewaySettings(reload, back) {
 		const available = d?.available === true;
 		toggle.indeterminate = !available || waiting;
 		toggle.checked = d?.enabled === true;
-		const single = vpn?.paired && !vpn.ipv6;
+		const single = vpn?.paired && (!vpn.ipv6 || vpn.ipv6_active === false);
 		toggle.disabled = !available || waiting || (!d.enabled && d.vpn && !vpn);
 		const help = [helpLine(available ? nativeInfo :
 			_('Requires three local R4 radios on LAN, a native UCG uplink and no controller provisioning.'))];
@@ -1610,13 +1619,15 @@ function gatewaySettings(reload, back) {
 		pairHelp.trigger.setAttribute('aria-label', _('Help for %s').format(pairLabel.textContent));
 		pairNote.textContent = d?.enabled ? restoreLAN : vpn?.paired ? _('Remove the UCG route before disconnecting.') : pairInfo;
 		status.classList.toggle('uf-gw-connected', !!vpn?.connected);
+		status.hidden = false;
 		const state = !d ? unknown : !d.vpn ? _('Not installed') : !vpn ? unknown :
 			!vpn.paired ? _('Not paired') : vpn.incomplete ? _('Incomplete pairing') : vpn.connected ? _('Recent WireGuard handshake') :
 				vpn.active ? _('Waiting for a UCG handshake') : _('Return tunnel stopped');
-		status.textContent = vpn?.paired ? (vpn.ipv6 && vpn.ipv6_active !== false ? _('Dual stack') : 'IPv4') + ' · ' + state : state;
+		if (!single && !ipv6Help.body.hidden) closeSettingsHelp(area);
+		families.hidden = !single;
+		stateLabel.textContent = !vpn?.paired ? state : single ? '· ' + state : _('Dual stack') + ' · ' + state;
 		notice.textContent = !d || (d.vpn && !vpn) ? _('Gateway status unavailable. Refresh to retry.') :
 			waiting ? _('A Wi-Fi change is waiting for confirmation. It will roll back automatically.') :
-				single || vpn?.ipv6_active === false ? optional6 :
 				!d.vpn ? _('Install be14-ucg-gateway to pair with the UCG.') :
 					d.enabled && !vpn.paired ? restoreLAN :
 					vpn.incomplete ? _('Check the saved keys and permissions. Restore the original pairing or disconnect and pair again.') : '';
