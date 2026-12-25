@@ -7,11 +7,11 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-adguardhome
 PKG_VERSION:=2.0
-PKG_RELEASE:=63
+PKG_RELEASE:=64
 
 LUCI_TITLE:=LuCI app for AdGuard Home
 LUCI_DESCRIPTION:=Modern LuCI dashboard for AdGuard Home
-LUCI_DEPENDS:=+luci-base +rpcd +!wget&&!curl:wget
+LUCI_DEPENDS:=+luci-base +rpcd +flock +jsonfilter +!wget&&!curl:wget
 LUCI_PKGARCH:=all
 PKG_MAINTAINER:=<https://github.com/AdguardTeam/AdGuardHome>
 
@@ -34,6 +34,7 @@ define Build/Prepare/$(PKG_NAME)
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/share/AdGuardHome/update_core.sh
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/share/AdGuardHome/waitnet.sh
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/share/AdGuardHome/watchconfig.sh
+	chmod 0644 $(PKG_BUILD_DIR)/root/usr/share/AdGuardHome/passwall_dns.sh
 	chmod 0755 $(PKG_BUILD_DIR)/root/usr/share/AdGuardHome/passwall_watch.sh
 endef
 

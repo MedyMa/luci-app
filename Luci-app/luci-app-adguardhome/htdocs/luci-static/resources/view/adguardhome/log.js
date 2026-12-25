@@ -4,7 +4,7 @@
 'require rpc';
 'require poll';
 
-var callGetLog = rpc.declare({ object: 'luci.adguardhome', method: 'getLog', params: [ 'scope', 'position' ], expect: { '': {} } });
+var callGetLog = rpc.declare({ object: 'luci.adguardhome', method: 'getLog', params: [ 'scope', 'position', 'identity' ], expect: { '': {} } });
 var callClearLog = rpc.declare({ object: 'luci.adguardhome', method: 'clearLog', params: [ 'scope' ], expect: { '': {} } });
 
 function hasChineseLocale() {
@@ -64,7 +64,7 @@ function isDarkTheme() {
 
 function applyThemeClass(node, darkClass) {
 	function syncThemeClass() {
-		node.classList.toggle(darkClass, isDarkTheme());
+		if (node) node.classList.toggle(darkClass, isDarkTheme());
 	}
 	var retries = [ 0, 80, 220, 480, 900 ];
 	var index;
@@ -79,57 +79,21 @@ function applyThemeClass(node, darkClass) {
 		if (window.requestAnimationFrame)
 			window.requestAnimationFrame(syncThemeClass);
 
-		/* Singleton MutationObserver — avoid observer accumulation on re-render */
-		if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-			if (!applyThemeClass._themeObserver) {
-				applyThemeClass._themeObserver = new MutationObserver(function() {
-					var nodes = applyThemeClass._themeQueue;
-					var i;
-					if (!nodes) return;
-					for (i = 0; i < nodes.length; i++) {
-						if (nodes[i] && nodes[i].classList)
-							nodes[i].classList.toggle(darkClass, isDarkTheme());
-					}
-				});
-				applyThemeClass._themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: [ 'class', 'style', 'data-theme' ] });
-				if (document.body && document.body !== document.documentElement)
-					applyThemeClass._themeObserver.observe(document.body, { attributes: true, attributeFilter: [ 'class', 'style', 'data-theme' ] });
+		// Listeners refer only to the current view, never to a previous console.
+		applyThemeClass.sync = syncThemeClass;
+		if (!applyThemeClass.refresh) {
+			var refresh = applyThemeClass.refresh = function() { applyThemeClass.sync(); };
+			if (typeof MutationObserver !== 'undefined') {
+				var observer = new MutationObserver(refresh);
+				var options = { attributes: true, attributeFilter: [ 'class', 'style', 'data-theme' ] };
+				observer.observe(document.documentElement, options);
+				if (document.body) observer.observe(document.body, options);
 			}
-			if (!applyThemeClass._themeQueue)
-				applyThemeClass._themeQueue = [];
-			/* Prune detached nodes to prevent unbounded growth on re-render */
-			applyThemeClass._themeQueue = applyThemeClass._themeQueue.filter(function(n) { return n && document.body && document.body.contains(n); });
-			if (applyThemeClass._themeQueue.indexOf(node) === -1)
-				applyThemeClass._themeQueue.push(node);
-		}
-
-		/* Singleton mediaQuery — register once, traverse queue on change */
-		applyThemeClass._darkClass = darkClass;
-		if (!applyThemeClass._mediaQueryRegistered && window.matchMedia) {
-			applyThemeClass._mediaQueryRegistered = true;
-			var mq = window.matchMedia('(prefers-color-scheme: dark)');
-			if (mq) {
-				var onColorSchemeChange = function() {
-					var nodes = applyThemeClass._themeQueue;
-					var i;
-					if (!nodes) return;
-					for (i = 0; i < nodes.length; i++) {
-						if (nodes[i] && nodes[i].classList)
-							nodes[i].classList.toggle(applyThemeClass._darkClass || darkClass, isDarkTheme());
-					}
-				};
-				if (mq.addEventListener)
-					mq.addEventListener('change', onColorSchemeChange);
-				else if (mq.addListener)
-					mq.addListener(onColorSchemeChange);
-			}
-		}
-
-		/* Singleton window listeners — register once, not per applyThemeClass call */
-		if (!applyThemeClass._windowListenersAttached) {
-			applyThemeClass._windowListenersAttached = true;
-			window.addEventListener('pageshow', syncThemeClass);
-			window.addEventListener('focus', syncThemeClass);
+			var mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+			if (mq && mq.addEventListener) mq.addEventListener('change', refresh);
+			else if (mq && mq.addListener) mq.addListener(refresh);
+			window.addEventListener('pageshow', refresh);
+			window.addEventListener('focus', refresh);
 		}
 	}
 
@@ -143,6 +107,17 @@ function stripLogStyles(content) {
 
 function normalizeLogContent(content) {
 	return stripLogStyles(content).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+// Bound only the rendered scrollback. The log file and byte cursor are independent.
+var MAX_LOG_CHARS = 262144;
+function recentText(value, limit) {
+	if (limit == null) limit = MAX_LOG_CHARS;
+	if (value.length <= limit) return value;
+	var start = value.length - limit;
+	var newline = value.indexOf('\n', start);
+	if (newline >= 0 && newline - start < 4096) start = newline + 1;
+	return value.slice(start);
 }
 
 function createTerminalState() {
@@ -175,6 +150,8 @@ function renderTerminalContent(state, content, reset) {
 		line += chr;
 	}
 
+	line = line.slice(-MAX_LOG_CHARS);
+	committed = recentText(committed, MAX_LOG_CHARS - line.length);
 	state.committed = committed;
 	state.line = line;
 
@@ -189,7 +166,10 @@ return view.extend({
 	},
 	render: function(data) {
 		var scope = 'runtime';
-		var inFlight = null, generation = 0;
+		var inFlight = null, clearing = null, generation = 0, identities = {};
+		if (this._aghPollHandle && typeof poll !== 'undefined' && poll.remove)
+			poll.remove(this._aghPollHandle);
+		this._aghPollHandle = null;
 		var rpcError = data._rpc_error;
 		var positions = { runtime: Number(data.position || 0), update: 0 };
 		var terminalStates = { runtime: createTerminalState(), update: createTerminalState() };
@@ -202,38 +182,32 @@ return view.extend({
 
 		function appendLog(res, reset) {
 			var nextPos = Number(res.position || 0);
-			/* If the log file shrank (syslog mirror rotation, update log
-			 * truncation), the previous position no longer applies: replace
-			 * the view instead of appending, otherwise already-displayed
-			 * content is shown a second time. */
-			var shrank = nextPos < positions[scope];
-			if (shrank)
-				terminalStates[scope] = createTerminalState();
+			reset = reset || res.reset === true || res.reset === 1 || nextPos < positions[scope];
 			positions[scope] = nextPos;
-
-			if (scope === 'update') {
-				output.textContent = renderTerminalContent(terminalStates.update, res.content, reset || shrank);
-			}
-			else {
-				var content = normalizeLogContent(res.content);
-				if (reset || shrank)
-					output.textContent = content;
-				else if (content)
-					output.textContent += content;
+			identities[scope] = res.identity || '';
+			if (reset || res.content) {
+				if (scope === 'update')
+					output.textContent = renderTerminalContent(terminalStates.update, res.content, reset);
+				else
+					output.textContent = recentText((reset ? '' : output.textContent) + normalizeLogContent(res.content));
+				output.scrollTop = output.scrollHeight;
 			}
 
 			status.textContent = t('Size', '大小') + ': ' + (res.size || 0) + ' B' + (res.running ? ' · ' + t('Task running', '任务运行中') : '');
-			output.scrollTop = output.scrollHeight;
 		}
 
 		function fetchLog(reset) {
-			if (inFlight) return reset ? inFlight.then(function() { return fetchLog(true); }) : inFlight;
-			var requestedScope=scope, requestedGeneration=generation;
-			inFlight=callGetLog(requestedScope, reset ? 0 : positions[requestedScope] || 0).then(function(res) {
-				if(requestedScope===scope && requestedGeneration===generation)appendLog(res, reset);
+			var requestedScope = scope, requestedGeneration = generation;
+			var pending = clearing || inFlight;
+			if (pending) return reset ? pending.then(function() {
+				if (requestedGeneration === generation) return fetchLog(true);
+			}) : pending;
+			inFlight = callGetLog(requestedScope, reset ? 0 : positions[requestedScope] || 0, reset ? '' : identities[requestedScope] || '').then(function(res) {
+				if (requestedScope === scope && requestedGeneration === generation) appendLog(res, reset);
 			}).catch(function(err) {
-				if(requestedScope===scope && requestedGeneration===generation)status.textContent=actionError(err,t('Loading log failed','载入日志失败'));
-			}).then(function() { inFlight=null; });
+				if (requestedScope === scope && requestedGeneration === generation)
+					status.textContent = actionError(err, t('Loading log failed', '载入日志失败'));
+			}).finally(function() { inFlight = null; });
 			return inFlight;
 		}
 
@@ -255,35 +229,42 @@ return view.extend({
 		updateTab.addEventListener('click', function() { loadScope('update'); });
 		reloadButton.addEventListener('click', function() { loadScope(scope); });
 		clearButton.addEventListener('click', function() {
-			var clearedScope=scope, clearedGeneration=++generation;
-			callClearLog(clearedScope).then(function() {
-				if(clearedScope!==scope || clearedGeneration!==generation)return;
+			if (clearing) return;
+			var clearedScope = scope, clearedGeneration = ++generation;
+			clearButton.disabled = true;
+			clearing = callClearLog(clearedScope).then(function(res) {
+				if (clearedGeneration !== generation) return;
+				if (!res || !res.ok) {
+					status.textContent = t('Clearing log failed', '清空日志失败');
+					return;
+				}
 				positions[scope] = 0;
+				identities[scope] = '';
 				terminalStates[scope] = createTerminalState();
 				output.textContent = '';
 				status.textContent = t('Log cleared.', '日志已清空。');
-				return fetchLog(true);
+				return true;
 			}).catch(function(err) {
-				if(clearedScope===scope && clearedGeneration===generation)
+				if (clearedGeneration === generation)
 					status.textContent = actionError(err, t('Clearing log failed', '清空日志失败'));
+			}).finally(function() {
+				clearing = null;
+				clearButton.disabled = false;
+			});
+			clearing.then(function(ok) {
+				if (ok && clearedGeneration === generation) return fetchLog(true);
 			});
 		});
 
 		if (!rpcError) {
 			loadScope('runtime');
-			/* Store poll handle for cleanup on re-render */
-			if (this._aghPollHandle != null && typeof poll !== 'undefined' && poll.remove) {
-				try { poll.remove(this._aghPollHandle); } catch(e) { /* already removed by LuCI nav */ }
-			}
-			if (typeof poll !== 'undefined' && poll.add)
-				this._aghPollHandle = poll.add(function() {
-					if(document.hidden)return Promise.resolve();
+			if (typeof poll !== 'undefined' && poll.add) {
+				this._aghPollHandle = function() {
+					if (document.hidden || !output.isConnected) return Promise.resolve();
 					return fetchLog(false);
-				}, 3);
-			else
-				this._aghPollHandle = null;   // prevent stale handle on re-render
-		} else {
-			this._aghPollHandle = null;   // rpcError: clear handle from previous success
+				};
+				poll.add(this._aghPollHandle, 3);
+			}
 		}
 
 		return applyThemeClass(E('div', { 'class': 'agh-log agh-ui' }, [

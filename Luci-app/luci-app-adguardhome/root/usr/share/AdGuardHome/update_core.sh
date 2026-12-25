@@ -653,19 +653,25 @@ run_update() {
 	exit_update 0
 }
 
+# Serialize only PID-file handover. Do not pass the lock to the service
+# started by the updater. Honor tasks from earlier package versions too.
+exec 8>/var/run/AdGuardHome-update.lock
+flock -n 8 || { log_line 'A task is already running.'; exit 2; }
 if [ -f "$RUN_FILE" ]; then
-	lock_pid=$(cat "$RUN_FILE" 2>/dev/null)
+	IFS= read -r lock_pid < "$RUN_FILE"
 	case "$lock_pid" in
-		''|*[!0-9]*) rm -f "$RUN_FILE" ;;
+		''|0*|*[!0-9]*) ;;
 		*)
-			kill -0 "$lock_pid" 2>/dev/null || rm -f "$RUN_FILE"
+			if [ "$lock_pid" != "$$" ] && [ -r "/proc/$lock_pid/cmdline" ] &&
+				tr '\000' '\n' < "/proc/$lock_pid/cmdline" | grep -Fxq -e "$0" -e '/usr/share/AdGuardHome/update_core.sh'; then
+				log_line 'A task is already running.'
+				exit 2
+			fi
 			;;
 	esac
 fi
-(set -C; echo "$$" > "$RUN_FILE") 2>/dev/null || {
-	log_line 'A task is already running.'
-	exit 2
-}
+printf '%s\n' "$$" > "$RUN_FILE" || exit 1
+exec 8>&-
 trap 'exit_update 1' INT TERM
 : > "$UPDATE_LOG"
 rm -f "$ERROR_FILE"

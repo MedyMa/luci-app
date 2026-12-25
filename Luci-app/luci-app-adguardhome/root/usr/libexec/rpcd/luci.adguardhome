@@ -77,6 +77,10 @@ json_bool() {
 	case "$2" in 1|true|yes|on) json_add_boolean "$1" 1 ;; *) json_add_boolean "$1" 0 ;; esac
 }
 
+json_test() {
+	if [ "$2" "$3" ]; then json_add_boolean "$1" 1; else json_add_boolean "$1" 0; fi
+}
+
 safe_cat() {
 	[ -r "$1" ] || return 1
 	cat "$1" 2>/dev/null
@@ -102,15 +106,11 @@ cleanup_rotated_tmp_logs() {
 truncate_log_file() {
 	local file="$1"
 	[ -n "$file" ] || return 0
-	case "$file" in
-		/tmp/*|/var/run/*|/var/tmp/*)
-			cleanup_rotated_tmp_logs "$file"
-			;;
-	esac
 	# Truncate in-place (same inode) so a running process (AGH /
 	# logread -f) that holds an open fd continues using the same file
 	# and filesystem space is reclaimed immediately.
-	: > "$file" 2>/dev/null || true
+	printf '' > "$file" 2>/dev/null || return 1
+	cleanup_rotated_tmp_logs "$file"
 }
 
 normalize_arch() {
@@ -139,24 +139,47 @@ normalize_redirect() {
 	esac
 }
 
-resolve_dns_port() {
-	# Section-aware resolver: only returns port under the dns: block,
-	# ignoring any other port: keys at different YAML levels.
+# Scan the configured YAML once for all three dashboard indicators.
+status_yaml() {
+	local dir='/var/run/AdGuardHome-ui-cache' cache signature cached result tmp now
 	[ -r "$1" ] || return 1
-	awk '
-	BEGIN { in_dns = 0 }
+	cache="$dir/yaml-status"
+	if [ -d "$dir" ] && [ ! -L "$dir" ]; then
+		signature=$(stat -L -c '%d:%i:%s:%Y:%Z' "$1" 2>/dev/null) || signature=''
+	fi
+	if [ -n "$signature" ] && [ -f "$cache" ] && [ ! -L "$cache" ]; then
+		if { IFS= read -r cached && IFS= read -r result; } < "$cache" &&
+			[ "$cached" = "$signature" ]; then
+			case "$result" in
+				[01]' '[01]' '*) printf '%s\n' "$result"; return 0 ;;
+			esac
+		fi
+	fi
+	result=$(awk '
+	/programadd/ { gfw = 1 }
+	/ipset_file:.*ipset.txt/ { ipset = 1 }
 	/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
 	/^[^[:space:]#][A-Za-z0-9_-]*:[[:space:]]*/ {
 		in_dns = ($0 ~ /^dns:[[:space:]]*($|#)/)
 		next
 	}
-	in_dns && /^[[:space:]]+port:[[:space:]]*/ {
-		sub(/^[[:space:]]*port:[[:space:]]*/, "", $0)
-		sub(/[[:space:]]+#.*$/, "", $0)
-		gsub(/["\x27]/, "", $0)
-		print $0
-		exit
-	}' "$1" 2>/dev/null
+	in_dns && !found && /^[[:space:]]+port:[[:space:]]*/ {
+		sub(/^[[:space:]]*port:[[:space:]]*/, "")
+		sub(/[[:space:]]+#.*$/, "")
+		gsub(/["\x27]/, "")
+		port = $0
+		found = 1
+	}
+	END { print gfw+0, ipset+0, port }' "$1" 2>/dev/null) || return 1
+	printf '%s\n' "$result"
+	# Cache only the two flags and port. Avoid same-second in-place edits on
+	# filesystems where stat has whole-second timestamps.
+	[ -n "$signature" ] || return 0
+	now=$(date +%s 2>/dev/null)
+	[ "${signature##*:}" -lt "$now" ] 2>/dev/null || return 0
+	[ "$signature" = "$(stat -L -c '%d:%i:%s:%Y:%Z' "$1" 2>/dev/null)" ] || return 0
+	tmp=$(umask 077; mktemp "$cache.XXXXXX" 2>/dev/null) || return 0
+	printf '%s\n%s\n' "$signature" "$result" > "$tmp" && mv -f "$tmp" "$cache" || rm -f "$tmp"
 }
 
 resolve_core_version() {
@@ -173,9 +196,16 @@ resolve_core_version() {
 	signature=$(stat -L -c '%d:%i:%s:%Y:%Z' "$binpath" 2>/dev/null) || signature=''
 	if [ -n "$signature" ] && [ -f "$cache" ] && [ ! -L "$cache" ] && [ -r "$cache" ]; then
 		{ IFS= read -r cached_signature; IFS= read -r cached_version; } < "$cache"
-		if [ "$cached_signature" = "$binpath|$signature" ] && printf '%s\n' "$cached_version" | grep -qE '^v?[0-9]+[.][A-Za-z0-9._-]+$'; then
-			printf '%s\n' "$cached_version"
-			return 0
+		if [ "$cached_signature" = "$binpath|$signature" ]; then
+			local bare="${cached_version#v}" major
+			major=${bare%%.*}
+			case "$major" in
+				''|*[!0-9]*) ;;
+				*) case "$bare" in
+					*[!A-Za-z0-9._-]*) ;;
+					*.?*) printf '%s\n' "$cached_version"; return 0 ;;
+				esac ;;
+			esac
 		fi
 	fi
 	version=$("$binpath" --version 2>/dev/null | grep -m 1 -oE 'v?[0-9]+[.][A-Za-z0-9._-]+')
@@ -191,55 +221,40 @@ resolve_core_version() {
 }
 
 read_log_window() {
-	local file="$1" pos="$2" bytes="$3" size count
-	LOG_CONTENT=''
-	LOG_POS=0
-	LOG_SIZE=0
-	[ -r "$file" ] || return 1
-	size=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
-	case "$size" in ''|*[!0-9]*) size=0 ;; esac
-	case "$pos" in ''|*[!0-9]*) pos=0 ;; esac
-	case "$bytes" in ''|*[!0-9]*) bytes=32768 ;; esac
-	[ "$pos" -le "$size" ] 2>/dev/null || pos=0
+	local pos="$1" previous="$2" metadata size count skip offset
+	# stdin stays on the same file if a writer rotates the path mid-request.
+	metadata=$(stat -L -c '%d:%i:%s' /proc/self/fd/0 2>/dev/null)
+	case "$metadata" in
+		*:*:*) LOG_ID=${metadata%:*}; size=${metadata##*:} ;;
+		*) size=$(wc -c < "$3" | tr -d ' ') ;;
+	esac
+	case "$size" in ''|*[!0-9]*) return 1 ;; esac
+	case "$pos" in ''|*[!0-9]*|0*) pos=0 ;; esac
+	if [ "$pos" = 0 ] || ! [ "$pos" -le "$size" ] 2>/dev/null ||
+		{ [ -n "$previous" ] && [ -n "$LOG_ID" ] && [ "$previous" != "$LOG_ID" ]; }; then
+		LOG_RESET=1
+		pos=$((size > 32768 ? size - 32768 : 0))
+	fi
+	LOG_SIZE=$size
 	count=$((size - pos))
-	[ "$count" -le "$bytes" ] 2>/dev/null || count="$bytes"
-	if [ "$count" -gt 0 ] 2>/dev/null; then
-		# Use tail+head for efficient seeking: dd bs=1 skip=N makes N individual
-		# syscalls and is O(pos) in cost, which causes noticeable latency and
-		# memory pressure on large log files.  tail -c +N is O(file_size - pos).
-		LOG_CONTENT=$(tail -c "+$((pos + 1))" "$file" 2>/dev/null | head -c "$count" | tr -d '\000')
-		# Command substitution strips trailing newlines, which would make the
-		# UI merge the last line of this chunk with the first line of the next
-		# one.  Restore the newline only when this *window's* last byte (1-based
-		# pos+count) actually was one; a partial last line must keep
-		# state.line continuing across chunks.
-		if tail -c "+$((pos + count))" "$file" 2>/dev/null | head -c 1 | od -c 2>/dev/null | grep -q '\\n'; then
-			LOG_CONTENT="$LOG_CONTENT"$'\n'
-		fi
-		LOG_POS=$((pos + count))
-	else
-		LOG_POS="$size"
-	fi
-	LOG_SIZE="$size"
-}
+	[ "$count" -le 32768 ] || count=32768
+	LOG_POS=$((pos + count))
+	[ "$count" -gt 0 ] || return 0
 
-read_log_snapshot() {
-	local file="$1" bytes="$2" size
-	LOG_CONTENT=''
-	LOG_POS=0
-	LOG_SIZE=0
-	[ -r "$file" ] || return 1
-	size=$(wc -c < "$file" 2>/dev/null | tr -d ' ')
-	case "$size" in ''|*[!0-9]*) size=0 ;; esac
-	case "$bytes" in ''|*[!0-9]*) bytes=32768 ;; esac
-	if [ "$size" -gt 0 ] 2>/dev/null; then
-		LOG_CONTENT=$(tail -c "$bytes" "$file" 2>/dev/null | tr -d '\000')
-		if tail -c 1 "$file" 2>/dev/null | od -c 2>/dev/null | grep -q '\\n'; then
-			LOG_CONTENT="$LOG_CONTENT"$'\n'
+	# Seek directly to the containing block even on BusyBox builds where
+	# tail -c +N reads from byte zero. A sentinel preserves every trailing LF.
+	skip=$((pos / 4096))
+	offset=$((pos % 4096))
+	LOG_CONTENT=$(
+		if [ "$skip" -gt 0 ]; then
+			dd bs=4096 skip="$skip" count="$(((offset + count + 4095) / 4096))" 2>/dev/null |
+				tail -c "+$((offset + 1))" | head -c "$count" | tr -d '\000'
+		else
+			tail -c "+$((offset + 1))" | head -c "$count" | tr -d '\000'
 		fi
-	fi
-	LOG_POS="$size"
-	LOG_SIZE="$size"
+		printf .
+	)
+	LOG_CONTENT=${LOG_CONTENT%.}
 }
 
 backup_choices() {
@@ -262,34 +277,53 @@ build_template() {
 	done < "$TEMPLATE_FILE"
 }
 
+read_line() {
+	# read also sets the value for files without a final newline.
+	local line=''
+	if [ -r "$2" ]; then IFS= read -r line < "$2" || :; fi
+	export -n "$1=$line"
+}
+
+update_running() {
+	# A stale PID file can point to an unrelated process after PID reuse.
+	pgrep -f '/usr/share/AdGuardHome/update_core[.]sh([[:space:]]|$)' >/dev/null 2>&1
+}
+
 json_status() {
-	local raw_binpath raw_configpath raw_workdir binpath configpath workdir logfile httpport redirect effective_redirect redirect_conflict redirect_compat redirect_compat_upstream passwall_upstream_auto version dns_port arch channel gfw_rules_present
-	raw_binpath=$(get_option binpath "$DEFAULT_BINPATH")
+	local raw_binpath raw_configpath raw_workdir binpath configpath workdir logfile httpport enabled redirect effective_redirect redirect_conflict redirect_compat redirect_compat_upstream passwall_upstream_auto version dns_port arch channel gfw_rules_present ipset_added redirected
+	config_get raw_binpath "$CONFIG_NAME" binpath "$DEFAULT_BINPATH"
+	config_get raw_configpath "$CONFIG_NAME" configpath "$DEFAULT_CONFIGPATH"
+	config_get raw_workdir "$CONFIG_NAME" workdir "$DEFAULT_WORKDIR"
 	binpath=$(resolve_binpath "$raw_binpath")
-	raw_configpath=$(get_option configpath "$DEFAULT_CONFIGPATH")
 	configpath=$(resolve_configpath "$raw_configpath" "$binpath")
-	raw_workdir=$(get_option workdir "$DEFAULT_WORKDIR")
 	workdir=$(resolve_workdir "$raw_workdir" "$binpath")
-	logfile=$(get_option logfile '')
-	httpport=$(get_option httpport 3000)
-	redirect=$(normalize_redirect "$(get_option redirect "$DEFAULT_REDIRECT")")
-	effective_redirect=$(safe_cat /var/run/AdGeffective 2>/dev/null | head -n 1)
+	config_get logfile "$CONFIG_NAME" logfile
+	config_get httpport "$CONFIG_NAME" httpport 3000
+	config_get enabled "$CONFIG_NAME" enabled 0
+	config_get redirect "$CONFIG_NAME" redirect "$DEFAULT_REDIRECT"
+	redirect=$(normalize_redirect "$redirect")
+	read_line effective_redirect /var/run/AdGeffective
 	[ -n "$effective_redirect" ] && effective_redirect=$(normalize_redirect "$effective_redirect") || effective_redirect="$redirect"
-	redirect_conflict=$(safe_cat /var/run/AdGredirect_conflict 2>/dev/null | head -n 1)
-	redirect_compat=$(safe_cat /var/run/AdGredirect_compat 2>/dev/null | head -n 1)
-	redirect_compat_upstream=$(safe_cat /var/run/AdGredirect_compat_upstream 2>/dev/null | head -n 1)
-	passwall_upstream_auto=$(get_option passwall_upstream_auto 0)
+	read_line redirect_conflict /var/run/AdGredirect_conflict
+	read_line redirect_compat /var/run/AdGredirect_compat
+	read_line redirect_compat_upstream /var/run/AdGredirect_compat_upstream
+	read_line redirected /var/run/AdGredir
+	config_get passwall_upstream_auto "$CONFIG_NAME" passwall_upstream_auto 0
 	if [ "$effective_redirect" != 'redirect' ]; then
 		redirect_compat=''
 		redirect_compat_upstream=''
 	fi
-	arch=$(normalize_arch "$(get_option downloadarch "$(get_option arch auto)")")
-	channel=$(normalize_channel "$(get_option release_channel "$(get_option tagname release)")")
+	config_get arch "$CONFIG_NAME" arch auto
+	config_get arch "$CONFIG_NAME" downloadarch "$arch"
+	config_get channel "$CONFIG_NAME" tagname release
+	config_get channel "$CONFIG_NAME" release_channel "$channel"
+	arch=$(normalize_arch "$arch")
+	channel=$(normalize_channel "$channel")
 	version=$(resolve_core_version "$binpath" 2>/dev/null)
-	dns_port=$(resolve_dns_port "$configpath" 2>/dev/null)
-	gfw_rules_present=0
-	[ -s "$GFW_RULE_FILE" ] && gfw_rules_present=1
-	[ "$gfw_rules_present" = 1 ] || grep -qm 1 programadd "$configpath" 2>/dev/null && gfw_rules_present=1
+	read -r gfw_rules_present ipset_added dns_port <<EOF
+$(status_yaml "$configpath")
+EOF
+	[ ! -s "$GFW_RULE_FILE" ] || gfw_rules_present=1
 	json_init
 	json_add_string binpath "$binpath"
 	json_add_string configpath "$configpath"
@@ -305,19 +339,26 @@ json_status() {
 	json_add_string dns_port "${dns_port:-unknown}"
 	json_add_string downloadarch "$arch"
 	json_add_string release_channel "$channel"
-	json_bool enabled "$(get_option enabled 0)"
-	# Match only the running service, not --version or --check-config invocations.
-	json_bool running "$(pgrep -f "$binpath.*--no-check-update" >/dev/null 2>&1 && echo 1 || echo 0)"
-	json_bool redirected "$([ "$(cat /var/run/AdGredir 2>/dev/null)" = 1 ] && echo 1 || echo 0)"
-	json_bool redirect_conflict "$([ -n "$redirect_conflict" ] && echo 1 || echo 0)"
-	json_bool redirect_compat "$([ -n "$redirect_compat" ] && echo 1 || echo 0)"
+	json_bool enabled "$enabled"
+	if pgrep -f "$binpath.*--no-check-update" >/dev/null 2>&1; then
+		json_add_boolean running 1
+	else
+		json_add_boolean running 0
+	fi
+	json_bool redirected "$redirected"
+	json_test redirect_conflict -n "$redirect_conflict"
+	json_test redirect_compat -n "$redirect_compat"
 	json_bool passwall_upstream_auto "$passwall_upstream_auto"
-	json_bool core_ready "$([ -x "$binpath" ] && echo 1 || echo 0)"
-	json_bool config_ready "$([ -r "$configpath" ] && echo 1 || echo 0)"
-	json_bool workdir_ready "$([ -d "$workdir" ] && echo 1 || echo 0)"
-	json_bool update_running "$([ -e /var/run/update_core ] && echo 1 || pgrep -f '/usr/share/AdGuardHome/update_core.sh' >/dev/null 2>&1 && echo 1 || echo 0)"
+	json_test core_ready -x "$binpath"
+	json_test config_ready -r "$configpath"
+	json_test workdir_ready -d "$workdir"
+	if update_running; then
+		json_add_boolean update_running 1
+	else
+		json_add_boolean update_running 0
+	fi
 	json_bool gfw_added "$gfw_rules_present"
-	json_bool ipset_added "$(grep -qm 1 'ipset_file:.*ipset.txt' "$configpath" 2>/dev/null && echo 1 || echo 0)"
+	json_bool ipset_added "$ipset_added"
 	json_dump
 }
 
@@ -387,63 +428,98 @@ json_current_yaml() {
 }
 
 save_yaml() {
-	local input content raw_binpath raw_configpath binpath configpath
+	local input content raw_binpath raw_configpath binpath configpath draft report error
 	input=$(cat)
-	json_load "$input" >/dev/null 2>&1
-	json_get_var content content
+	if ! json_load "$input" >/dev/null 2>&1 || ! json_get_var content content || [ -z "$content" ]; then
+		json_init; json_add_boolean ok 0; json_add_string error 'Missing YAML content.'; json_dump; return
+	fi
+	unset input
+	export -n content
+	json_init
 	raw_binpath=$(get_option binpath "$DEFAULT_BINPATH")
 	binpath=$(resolve_binpath "$raw_binpath")
 	raw_configpath=$(get_option configpath "$DEFAULT_CONFIGPATH")
 	configpath=$(resolve_configpath "$raw_configpath" "$binpath")
 	if pgrep -f "$binpath.*--no-check-update" >/dev/null 2>&1; then
-		json_init; json_add_boolean ok 0; json_add_string error 'AdGuard Home is running. Stop the service before saving YAML.'; json_dump; return
+		json_add_boolean ok 0; json_add_string error 'AdGuard Home is running. Stop the service before saving YAML.'; json_dump; return
 	fi
-	mkdir -p "${configpath%/*}" 2>/dev/null
-	rm -rf "$TEMP_CONFIG"
-	rm -f "$TEMP_TEST_LOG"
-	printf '%s' "$content" > "$TEMP_CONFIG"
-	if [ -x "$binpath" ]; then
-		if ! "$binpath" -c "$TEMP_CONFIG" --check-config > "$TEMP_TEST_LOG" 2>&1; then
-			json_init; json_add_boolean ok 0; json_add_string error "$(safe_cat "$TEMP_TEST_LOG")"; json_dump; return
+	# Stage next to the destination. A failed validation, short write or full
+	# filesystem must never replace the working file or trigger a reload.
+	if [ ! -d "$configpath" ] && mkdir -p "${configpath%/*}" 2>/dev/null &&
+		draft=$(mktemp "${configpath%/*}/.agh-yaml.XXXXXX") &&
+		report=$(mktemp /tmp/AdGuardHometest.XXXXXX) &&
+		printf '%s' "$content" > "$draft"; then
+		unset content
+		if [ -x "$binpath" ] && ! "$binpath" -c "$draft" --check-config > "$report" 2>&1; then
+			error=$(safe_cat "$report")
+			mv -f "$draft" "$TEMP_CONFIG" 2>/dev/null || rm -f "$draft"
+			mv -f "$report" "$TEMP_TEST_LOG" 2>/dev/null || rm -f "$report"
+			json_add_boolean ok 0; json_add_string error "${error:-Validation failed.}"; json_dump; return
+		fi
+		if ! pgrep -f "$binpath.*--no-check-update" >/dev/null 2>&1 && mv -f "$draft" "$configpath"; then
+			rm -f "$report" "$TEMP_CONFIG" "$TEMP_TEST_LOG"
+			/etc/init.d/AdGuardHome reload >/dev/null 2>&1 &
+			json_add_boolean ok 1; json_dump; return
 		fi
 	fi
-	mv -f "$TEMP_CONFIG" "$configpath"
-	rm -f "$TEMP_TEST_LOG"
-	/etc/init.d/AdGuardHome reload >/dev/null 2>&1 &
-	json_init; json_add_boolean ok 1; json_dump
+	[ -z "$draft" ] || rm -f "$draft"
+	[ -z "$report" ] || rm -f "$report"
+	json_add_boolean ok 0
+	json_add_string error 'Could not save YAML. Check the service state, configuration path and free space.'
+	json_dump
+}
+
+syslog_running() {
+	local pid name
+	if [ -r /var/run/AdGuardHomesyslog.pid ]; then
+		IFS= read -r pid < /var/run/AdGuardHomesyslog.pid
+		case "$pid" in
+			''|0*|*[!0-9]*) ;;
+			*)
+				if [ -r "/proc/$pid/comm" ]; then
+					IFS= read -r name < "/proc/$pid/comm"
+					[ "$name" = getsyslog.sh ] && return 0
+				fi ;;
+		esac
+	fi
+	# Also recognize an older mirror during package upgrades.
+	pgrep -f '/usr/share/AdGuardHome/getsyslog.sh' >/dev/null 2>&1
 }
 
 get_log() {
-	local input scope pos file running logfile
+	local input scope pos file running logfile previous
+	local LOG_CONTENT='' LOG_POS=0 LOG_SIZE=0 LOG_ID='' LOG_RESET=0
 	input=$(cat)
 	json_load "$input" >/dev/null 2>&1
 	json_get_var scope scope
 	json_get_var pos position
+	json_get_var previous identity
 	[ -n "$scope" ] || scope=runtime
 	if [ "$scope" = update ]; then
 		file="$UPDATE_LOG"
-		running=$([ -e /var/run/update_core ] && echo 1 || echo 0)
+		running=0
+		[ -e /var/run/update_core ] && update_running && running=1
 	else
 		logfile=$(get_option logfile '')
 		if [ -z "$logfile" ] || [ "$logfile" = syslog ]; then
-			if [ -x "$SYSLOG_SCRIPT" ] && ! pgrep -f '/usr/share/AdGuardHome/getsyslog.sh' >/dev/null 2>&1; then
+			if [ -x "$SYSLOG_SCRIPT" ] && ! syslog_running; then
 				"$SYSLOG_SCRIPT" >/dev/null 2>&1 &
 			fi
-			printf 1 > /var/run/AdGuardHomesyslog 2>/dev/null
+			printf '1\n' > /var/run/AdGuardHomesyslog 2>/dev/null
 			file="$SYSLOG_TEMP"
 		else
 			file="$logfile"
 		fi
 		running=0
 	fi
-	if [ "$pos" -eq 0 ] 2>/dev/null; then
-		read_log_snapshot "$file" 32768 || true
-	else
-		read_log_window "$file" "$pos" 32768 || true
+	if [ -f "$file" ] && [ -r "$file" ]; then
+		read_log_window "$pos" "$previous" "$file" < "$file" || :
 	fi
 	json_init
 	json_add_string scope "$scope"
 	json_add_string content "$LOG_CONTENT"
+	json_add_string identity "$LOG_ID"
+	json_bool reset "$LOG_RESET"
 	json_add_int position "$LOG_POS"
 	json_add_int size "$LOG_SIZE"
 	json_bool running "$running"
@@ -465,8 +541,13 @@ clear_log() {
 			file="$logfile"
 		fi
 	fi
-	truncate_log_file "$file"
-	json_init; json_add_boolean ok 1; json_dump
+	json_init
+	if truncate_log_file "$file"; then
+		json_add_boolean ok 1
+	else
+		json_add_boolean ok 0
+	fi
+	json_dump
 }
 
 start_update() {
@@ -475,11 +556,11 @@ start_update() {
 	json_load "$input" >/dev/null 2>&1
 	json_get_var force force
 	[ "$force" = 1 ] || [ "$force" = true ] && arg=force || arg=''
-	if [ -e /var/run/update_core ] && pgrep -f '/usr/share/AdGuardHome/update_core.sh' >/dev/null 2>&1; then
+	if update_running; then
 		json_init; json_add_boolean ok 0; json_add_string message 'An update task is already running.'; json_dump
 		return 0
 	fi
-	: > "$UPDATE_LOG"
+	# The updater truncates the log only after acquiring its lock.
 	sh "$UPDATE_SCRIPT" $arg >> "$UPDATE_LOG" 2>&1 &
 	json_init; json_add_boolean ok 1; json_add_string message 'Update task submitted.'; json_dump
 }
@@ -584,112 +665,89 @@ _http_post_json() {
 	fi
 }
 
-_is_stats_payload() {
-	printf '%s\n' "$1" | grep -q '"num_dns_queries"'
+_stats_request() {
+	# Keep the potentially large domain, client and time-series arrays out of
+	# shell variables. jsonfilter parses the response once, including nested JSON.
+	# jsonfilter omits missing/null values. Check the type of each counter
+	# before using it so an optional latency can never shift into its place.
+	local values queries blocked average qtype btype
+	values=$(_http_get "$@" | jsonfilter \
+		-t '@.num_dns_queries' -e '@.num_dns_queries' \
+		-t '@.num_blocked_filtering' -e '@.num_blocked_filtering' \
+		-e '@.avg_processing_time' 2>/dev/null) || [ "$?" = 1 ] || return 1
+	{
+		IFS= read -r qtype && IFS= read -r queries &&
+			IFS= read -r btype && IFS= read -r blocked || return 1
+		IFS= read -r average || average=''
+	} <<EOF
+$values
+EOF
+	[ "$qtype" = int ] && [ "$btype" = int ] || return 1
+	case "$queries" in ''|*[!0-9]*) return 1 ;; esac
+	case "$blocked" in ''|*[!0-9]*) return 1 ;; esac
+	case "$average" in *[!0-9.eE+-]*) average='' ;; esac
+	STATS_QUERIES=$queries
+	STATS_BLOCKED=$blocked
+	STATS_AVERAGE=$average
 }
 
-_auth_get() {
-	local url="$1" timeout="${2:-5}"
-	local user pass data base_url login_url cookie_file login_payload
-	user=$(get_option username root)
-	pass=$(get_option password admin)
+_auth_stats() {
+	local url="$1" user pass cookie_file login_payload result
+	_stats_request "$url" 5 && return 0
+	config_get user "$CONFIG_NAME" username root
+	config_get pass "$CONFIG_NAME" password admin
+	_stats_request "$url" 5 "$user" "$pass" && return 0
 
-	data=$(_http_get "$url" "$timeout")
-	if _is_stats_payload "$data"; then
-		printf '%s\n' "$data"
-		return
-	fi
-
-	data=$(_http_get "$url" "$timeout" "$user" "$pass")
-	if _is_stats_payload "$data"; then
-		printf '%s\n' "$data"
-		return
-	fi
-
-	if [ -n "$user" ] && [ -n "$pass" ]; then
-		base_url="${url%/control/*}"
-		login_url="$base_url/control/login"
-		cookie_file="/tmp/AdGuardHome_rpcd_cookie.$$"
-		login_payload=$(printf '{"name":"%s","password":"%s"}' "$(_json_escape "$user")" "$(_json_escape "$pass")")
-		_http_post_json "$login_url" "$login_payload" "$timeout" "$cookie_file" >/dev/null
-		data=$(_http_get "$url" "$timeout" '' '' "$cookie_file")
-		rm -f "$cookie_file"
-		if _is_stats_payload "$data"; then
-			printf '%s\n' "$data"
-			return
-		fi
-	fi
-
-	printf '%s\n' "$data"
-}
-
-_json_extract_int() {
-	printf '%s\n' "$1" | awk -v key="$2" '
-		BEGIN { RS=","; FS=":" }
-		$0 ~ "\"" key "\"" {
-			gsub(/[^0-9-]/, "", $2)
-			print $2
-			exit
-		}
-	'
-}
-
-_json_extract_float() {
-	printf '%s\n' "$1" | awk -v key="$2" '
-		BEGIN { RS=","; FS=":" }
-		$0 ~ "\"" key "\"" {
-			gsub(/[^0-9.eE+-]/, "", $2)
-			print $2
-			exit
-		}
-	'
+	[ -n "$user" ] && [ -n "$pass" ] || return 1
+	cookie_file=$(umask 077; mktemp /tmp/AdGuardHome_rpcd_cookie.XXXXXX) || return 1
+	login_payload=$(printf '{"name":"%s","password":"%s"}' "$(_json_escape "$user")" "$(_json_escape "$pass")")
+	_http_post_json "${url%/control/*}/control/login" "$login_payload" 5 "$cookie_file" >/dev/null
+	_stats_request "$url" 5 '' '' "$cookie_file"
+	result=$?
+	rm -f "$cookie_file"
+	return "$result"
 }
 
 json_stats() {
-	local httpport data running
-	httpport=$(get_option httpport 3000)
-
-	if ! pgrep -f "$(resolve_binpath "$(get_option binpath "$DEFAULT_BINPATH")" 2>/dev/null || echo ADGUARDHOME_RUNNING_CHECK).*--no-check-update" >/dev/null 2>&1; then
-		json_init
+	local httpport binpath STATS_QUERIES STATS_BLOCKED STATS_AVERAGE
+	config_get httpport "$CONFIG_NAME" httpport 3000
+	config_get binpath "$CONFIG_NAME" binpath "$DEFAULT_BINPATH"
+	binpath=$(resolve_binpath "$binpath")
+	json_init
+	if ! pgrep -f "$binpath.*--no-check-update" >/dev/null 2>&1; then
 		json_add_boolean ok 0
 		json_add_string error 'AdGuard Home is not running.'
-		json_dump
-		return
-	fi
-
-	data=$(_auth_get "http://127.0.0.1:$httpport/control/stats" 5)
-	if [ -z "$data" ]; then
-		json_init
+	elif _auth_stats "http://127.0.0.1:$httpport/control/stats"; then
+		json_add_boolean ok 1
+		json_add_int num_dns_queries "$STATS_QUERIES"
+		json_add_int num_blocked_filtering "$STATS_BLOCKED"
+		json_add_string avg_processing_time "$STATS_AVERAGE"
+	else
 		json_add_boolean ok 0
 		json_add_string error 'Unable to fetch stats from AdGuard Home API. Check that AdGuard Home is running on port '"$httpport"' and that the saved web login credentials match the AdGuard Home admin account.'
-		json_dump
-		return
 	fi
-
-	if printf '%s\n' "$data" | grep -q '"num_dns_queries"'; then
-		json_init
-		json_add_boolean ok 1
-		json_add_int num_dns_queries "$(_json_extract_int "$data" num_dns_queries)"
-		json_add_int num_blocked_filtering "$(_json_extract_int "$data" num_blocked_filtering)"
-		json_add_string avg_processing_time "$(_json_extract_float "$data" avg_processing_time)"
-		json_dump
-	else
-		json_init
-		json_add_boolean ok 0
-		json_add_string error "$(printf '%s' "$data" | head -c 256)"
-		json_dump
-	fi
+	json_dump
 }
 
 list_methods() {
 	cat <<'JSON'
-{"getStatus":{},"getMeta":{},"getYaml":{},"getCurrentYaml":{},"getTemplateConfig":{},"saveYaml":{"content":"string"},"discardYaml":{},"getLog":{"scope":"string","position":"number"},"clearLog":{"scope":"string"},"startUpdate":{"force":"boolean"},"gfwAction":{"action":"string"},"setLinks":{"content":"string","channel":"string","download_arch":"string"},"getStats":{}}
+{"getStatus":{},"getMeta":{},"getYaml":{},"getCurrentYaml":{},"getTemplateConfig":{},"saveYaml":{"content":"string"},"discardYaml":{},"getLog":{"scope":"string","position":"number","identity":"string"},"clearLog":{"scope":"string"},"startUpdate":{"force":"boolean"},"gfwAction":{"action":"string"},"setLinks":{"content":"string","channel":"string","download_arch":"string"},"getStats":{}}
 JSON
 }
 
 case "$1" in
 	list) list_methods ;;
 	call)
+		# A single UCI snapshot per request, never cache credentials or configuration across calls.
+		case "$2" in
+			getStatus|getStats)
+				. "${IPKG_INSTROOT}/lib/functions.sh"
+				if [ -n "$IPKG_INSTROOT" ] || ! config_load "$CONFIG_NAME" 2>/dev/null; then
+					# Preserve direct UCI reads when the snapshot is unavailable.
+					config_get() { export -n "$1=$(get_option "$3" "$4")"; }
+				fi
+				;;
+		esac
 		case "$2" in
 			getStatus) json_status ;;
 			getMeta) json_meta ;;
@@ -698,7 +756,7 @@ case "$1" in
 			getCurrentYaml) json_current_yaml ;;
 			getTemplateConfig) json_init; json_add_string content "$(build_template)"; json_dump ;;
 			saveYaml) save_yaml ;;
-			discardYaml) rm -rf "$TEMP_CONFIG"; rm -f "$TEMP_TEST_LOG"; json_init; json_add_boolean ok 1; json_dump ;;
+			discardYaml) rm -f "$TEMP_CONFIG" "$TEMP_TEST_LOG"; json_init; json_add_boolean ok 1; json_dump ;;
 			getLog) get_log ;;
 			clearLog) clear_log ;;
 			startUpdate) start_update ;;
