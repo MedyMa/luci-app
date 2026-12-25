@@ -70,7 +70,7 @@ def index(entries):
     return by_name
 
 
-def load(path=CATALOG):
+def load(path=CATALOG, cache=None):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
@@ -80,7 +80,16 @@ def load(path=CATALOG):
             raw = stream.read(MAX_SIZE + 1)
             if len(raw) > MAX_SIZE:
                 raise ValueError('oversize catalogue')
-            return 'ready', index(json.loads(raw))
+            # A replacement can have the same length and timestamp. Reuse
+            # only an identical validated catalogue, never a stale fallback.
+            if cache is not None:
+                if cache.get('raw') == raw:
+                    return 'ready', cache['names']
+                cache.clear()
+            names = index(json.loads(raw))
+            if cache is not None:
+                cache.update(raw=raw, names=names)
+            return 'ready', names
     except FileNotFoundError:
         return 'missing', {}
     except (OSError, ValueError, RecursionError):

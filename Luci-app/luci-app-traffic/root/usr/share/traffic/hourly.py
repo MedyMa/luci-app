@@ -75,6 +75,59 @@ def commit(state, directory, prepare):
     os.rename(job, stage)
 
 
+def prune_hours(directory, days):
+    """Keep the newest distinct hour keys, including after clock changes."""
+    keep = days * 24
+    if keep <= 0:
+        return
+    path = os.path.join(directory, 'hourly.tsv')
+    staged = os.path.join(directory, '.hourly.new')
+    with open(path, 'rb') as history:
+        # Normal archives are in hour order. Index their byte offsets once
+        # and copy the retained suffix in blocks, without parsing app names.
+        offsets = {}
+        position = 0
+        previous = None
+        ordered = True
+        for row in history:
+            hour = row.split(b'\t', 1)[0]
+            if hour != previous:
+                if previous is not None and hour < previous:
+                    ordered = False
+                offsets.setdefault(hour, position)
+                previous = hour
+            position += len(row)
+        if len(offsets) <= keep:
+            return
+        cutoff = sorted(offsets)[-keep]
+        fd = os.open(staged, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                original = os.fstat(history.fileno())
+                target = os.fstat(fd)
+                if target.st_nlink != 1 or not stat.S_ISREG(target.st_mode) or os.path.samestat(original, target):
+                    raise ValueError('unexpected hourly staging file')
+                out.truncate(0)
+                os.fchmod(fd, original.st_mode & 0o777)
+                if ordered:
+                    history.seek(offsets[cutoff])
+                    while block := history.read(65536):
+                        out.write(block)
+                else:
+                    history.seek(0)
+                    for row in history:
+                        if row.split(b'\t', 1)[0] >= cutoff:
+                            out.write(row)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(staged, path)
+        finally:
+            try:
+                os.unlink(staged)
+            except FileNotFoundError:
+                pass
+
+
 def lock_collector():
     import fcntl
     import time
@@ -95,3 +148,10 @@ if __name__ == '__main__':
         lock_collector()
     else:
         commit(sys.argv[1], sys.argv[2], sys.argv[3] == 'prepare')
+        # Only prune after the append journal has been retired. A failed
+        # trim must never cause the collector to replay a committed hour.
+        if len(sys.argv) == 5:
+            try:
+                prune_hours(sys.argv[2], int(sys.argv[4]))
+            except (OSError, ValueError) as exc:
+                print('traffic: hourly retention deferred:', exc, file=sys.stderr)

@@ -278,12 +278,37 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         } else {
             v=""; fields_t=1
         }
-        if(field=="src") { if(src=="")src=v; else rs=v }
+        if(field=="src") {
+            if(src=="")src=v; else rs=v
+            # TCP/UDP tuples in both live and terminal records. Preserve
+            # per-field assignment even on partial or repeated tuples.
+            if(i+3<=NF && index($(i+1),"dst=")==1 &&
+               index($(i+2),"sport=")==1 && index($(i+3),"dport=")==1) {
+                addr=substr($(i+1),5); sp=substr($(i+2),7); dp=substr($(i+3),7)
+                if(!index(addr,"=") && !index(sp,"=") && !index(dp,"=")) {
+                    if(dst=="")dst=addr; else rd=addr
+                    if(sport=="")sport=sp; else rsp=sp
+                    if(dport=="")dport=dp; else rdp=dp
+                    i+=3
+                }
+            }
+        }
         else if(field=="dst") { if(dst=="")dst=v; else rd=v }
         else if(field=="sport") { if(sport=="")sport=v; else rsp=v }
         else if(field=="dport") { if(dport=="")dport=v; else rdp=v }
         else if(field=="bytes") { if(!uint(v))malformed=1; if(++nb==1)b1=v; else b2=v }
-        else if(field=="packets") { if(!uint(v))malformed=1; if(++np==1)p1=v; else p2=v }
+        else if(field=="packets") {
+            if(!uint(v))malformed=1
+            if(++np==1)p1=v; else p2=v
+            if(i<NF && index($(i+1),"bytes=")==1) {
+                bytes=substr($(i+1),7)
+                if(!index(bytes,"=")) {
+                    if(!uint(bytes))malformed=1
+                    if(++nb==1)b1=bytes; else b2=bytes
+                    i++
+                }
+            }
+        }
         else if(field=="traffic_id") {
             nids+=fields_t==2?1:2
             if(!uint(v))malformed=1; else id=v

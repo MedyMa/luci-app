@@ -125,12 +125,7 @@ SERIES10_MAX=360
 SERIES60_MAX=1440
 # one point per hour, a week of them: the third tier the week view reads
 SERIES1H_MAX=168
-# Automatic maintenance, which is why the page has no "clear" button: clearing is
-# housekeeping, and a button on a dashboard is an invitation to throw the history
-# away by accident.  The collector bounds its own store instead - the history is
-# dropped once a calendar month, and again whenever <datadir> passes this many
-# megabytes.  Only history is dropped; the live counters are the session in
-# progress and are kept, so a purge never blanks what the page is showing.
+# Startup size guard for history. The calendar reset also rolls live totals.
 CFG_PURGE_MB=100
 
 # Bumped whenever a change alters what the live counters mean.  They are running
@@ -189,6 +184,37 @@ uci_get() {
     if [ -n "$v" ]; then printf '%s\n' "$v"; return 0; fi
 
     [ -x "$UCI" ] && "$UCI" -q get "traffic.settings.$key" 2>/dev/null
+}
+
+# Take one fresh snapshot for the five settings that may change mid-run.
+# Accept only plain scalar UCI output. Never evaluate configuration as shell.
+# A different format, quoted apostrophe or multiline option uses uci_get.
+round_options() {
+    local data line key value header=
+    ROUND_OPTIONS=
+    ROUND_MODE=; ROUND_QUERYLOG=; ROUND_DNSLOG=; ROUND_ACCT=; ROUND_WAN=
+    data=$("$UCI" -q show traffic.settings 2>/dev/null) || return 0
+    [ "${#data}" -le 4096 ] || return 0
+    while IFS= read -r line; do
+        case "$line" in
+            traffic.settings=traffic) header=1; continue ;;
+            traffic.settings.*=\'*\') ;;
+            *) return 0 ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}; value=${value#\'}; value=${value%\'}
+        case "$value" in *\'*|*\\*) return 0 ;; esac
+        case "$key" in
+            traffic.settings.identification) ROUND_MODE=$value ;;
+            traffic.settings.querylog) ROUND_QUERYLOG=$value ;;
+            traffic.settings.dnsmasq_log) ROUND_DNSLOG=$value ;;
+            traffic.settings.accounting) ROUND_ACCT=$value ;;
+            traffic.settings.wan_if) ROUND_WAN=$value ;;
+        esac
+    done <<EOF
+$data
+EOF
+    ROUND_OPTIONS=$header
 }
 
 # Refresh both the network and its owners. Using the first address as a
@@ -414,55 +440,90 @@ load_config() {
 }
 
 # ------------------------------------------------------------- maintenance
-# Drop the history once a month, and again when <datadir> grows past the limit.
-#
-# hourly.tsv is the file that actually grows without bound: an app row and a
-# client row per application and client, per hour, kept forever.  The two series
-# files are already bounded by their point counts, and the name maps live in
-# tmpfs and are bounded by dnsmap_max; they are cleared here too because they are
-# what the purge is meant to reclaim.
-#
-# Nothing in the live counters is touched.  They are the session in progress, and
-# dropping them would make the page fall back to zero for traffic that is still
-# on the wire - the opposite of what the page is for.
+# A size-triggered cleanup is independent of the monthly accounting reset.
 auto_purge() {
-    local month kb limit why=
-
-    month=$(date +%Y-%m 2>/dev/null)
-    case "$month" in ''|*[!0-9-]*) month= ;; esac
-
+    local kb limit why=
     kb=$(du -sk "$CFG_DATADIR" 2>/dev/null | awk '{ print $1 }')
     case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
 
-    # A missing marker is a fresh install, not a month boundary: writing it and
-    # doing nothing keeps the first run from wiping a store it never filled.
-    if [ -n "$month" ] && [ -s "$STATE_DIR/purge.month" ] &&
-       [ "$(cat "$STATE_DIR/purge.month" 2>/dev/null)" != "$month" ]; then
-        why="month"
-    fi
     limit=$((CFG_PURGE_MB * 1024))
     if [ "$limit" -gt 0 ] && [ "$kb" -ge "$limit" ]; then
-        # the size reason outranks the month one when both are true, because it is
-        # the one that needs the space back
         why="size ${kb}KB"
     fi
 
     if [ -n "$why" ]; then
-        : > "$CFG_DATADIR/hourly.tsv"
-        : > "$CFG_DATADIR/series60.tsv"
-        : > "$CFG_DATADIR/series1h.tsv"
-        : > "$STATE_DIR/namemap.tsv"
-        rm -f "$STATE_DIR/pins.tsv"
-        : > "$STATE_DIR/dnsmap.tsv"
-        rm -f "$STATE_DIR/identity.json"
-        # The roll snapshot goes with the history it measured: it exists to say
-        # "everything up to here is already archived", and after this the whole
-        # session is unarchived again, so the next roll has to archive all of it.
-        rm -rf "$STATE_DIR/arch"
+        # Invalidate the mobile/RPC snapshot while removing archived rows.
+        history_write clear_stored_history || { log "history purge deferred"; return 1; }
+        # The session survives a reload. Keep its subtraction baselines too,
+        # or the entire session will appear as new bytes in the open hour.
+        # Expiring DNS history must not break a still-live connection pin.
         log "purged traffic history ($why)"
     fi
-    [ -n "$month" ] && printf '%s\n' "$month" > "$STATE_DIR/purge.month"
     return 0
+}
+
+clear_stored_history() {
+    printf '' > "$CFG_DATADIR/hourly.tsv" &&
+        printf '' > "$CFG_DATADIR/series60.tsv" &&
+        printf '' > "$CFG_DATADIR/series1h.tsv"
+}
+
+# Roll the billing period without resetting absolute counters, CT lifetimes,
+# active name pins or the independent realtime worker. The durable month is
+# advanced last so interruption before publication is safe to retry.
+reset_month() {
+    local file
+    [ ! -d "$STATE_DIR/arch/pending" ] || finish_hour recover || return 1
+    clear_stored_history || return 1
+    for file in totals.tsv clients.tsv ac.tsv acct.tsv series10.tsv peaks.tsv \
+                arch/totals.tsv arch/clients.tsv arch/ac.tsv; do
+        printf '' > "$STATE_DIR/$file" || return 1
+    done
+    printf '0\n' > "$STATE_DIR/router.tsv" || return 1
+    printf '0\t0\t0\t0\n' > "$STATE_DIR/stat.tsv" || return 1
+    printf '0\n0\n' > "$STATE_DIR/wan.tsv" || return 1
+    printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv" || return 1
+    rm -f "$STATE_DIR/arch/router" "$STATE_DIR/arch/wan.snap" "$STATE_DIR/peaks.base" \
+        "$STATE_DIR/cur.apps" "$STATE_DIR/cur.clients" "$STATE_DIR/cur.router" \
+        "$STATE_DIR/cur.iface" "$STATE_DIR/cur.hour" "$STATE_DIR/summary.json" \
+        "$STATE_DIR/window.json" "$STATE_DIR/sample.tsv" "$STATE_DIR/wan.delta" || return 1
+    printf '%s\n' "$SAMPLE_HOUR" > "$STATE_DIR/hour" || return 1
+    mv -f "$CFG_DATADIR/.traffic-month.new" "$CFG_DATADIR/.traffic-month" || return 1
+    PEAK_FILE=
+    SAMPLE_N=0
+    MONTH_RESET=1
+}
+
+check_month() {
+    local month="${SAMPLE_HOUR%??????}" marker="$CFG_DATADIR/.traffic-month" prior=
+    MONTH_RESET=0
+    case "$month" in 20[2-9][0-9]-0[1-9]|20[2-9][0-9]-1[012]) ;; *) return 0 ;; esac
+    [ "$month" != "${ACCOUNT_MONTH:-}" ] || return 0
+    if [ -s "$marker" ]; then
+        IFS= read -r prior < "$marker" || prior=
+    fi
+    if [ -z "$prior" ] && [ -s "$STATE_DIR/purge.month" ]; then
+        IFS= read -r prior < "$STATE_DIR/purge.month" || prior=
+    fi
+    case "$prior" in
+        20[2-9][0-9]-0[1-9]|20[2-9][0-9]-1[012])
+            # Backward clock adjustments must never replay a reset.
+            if [ "${month%-*}${month#*-}" -lt "${prior%-*}${prior#*-}" ]; then return 0; fi ;;
+        *) prior= ;;
+    esac
+    if [ "$prior" != "$month" ] || [ ! -f "$marker" ]; then
+        if [ -n "$prior" ] && [ "$month" != "$prior" ]; then
+            printf '%s\n' "$month" > "$marker.new" || return 1
+            history_write reset_month || return 1
+            log "monthly totals reset for $month"
+        else
+            # Keep accounting available on first start with read-only storage.
+            { printf '%s\n' "$month" > "$marker.new" && mv -f "$marker.new" "$marker"; } ||
+                log "using volatile month marker"
+        fi
+    fi
+    ACCOUNT_MONTH=$month
+    printf '%s\n' "$month" > "$STATE_DIR/purge.month"
 }
 
 # ---------------------------------------------------------------- state
@@ -522,29 +583,109 @@ init_state() {
 
 # Re-evaluate sources without restarting nft, WAN or conntrack baselines.
 identification_mode() {
-    case "$(uci_get identification)" in
+    local mode="${TRAFFIC_IDENTIFICATION:-${ROUND_MODE:-}}"
+    [ -n "${ROUND_OPTIONS:-}" ] || mode=$(uci_get identification)
+    case "$mode" in
         auto|'') CFG_MODE=auto ;;
         adguard) CFG_MODE=adguard ;;
         *) CFG_MODE=independent ;;
     esac
 }
 
+worker_stop() {
+    if [ -n "${WORKER_PID:-}" ]; then
+        printf 'stop\n' >&7 || :
+        if [ "${1:-}" = timeout ]; then kill "$WORKER_PID" 2>/dev/null || :; fi
+        wait "$WORKER_PID" 2>/dev/null || :
+        WORKER_PID=
+        exec 7>&- 8>&-
+    fi
+    if [ -n "${WORKER_DIR:-}" ]; then
+        rm -f "$WORKER_DIR/in" "$WORKER_DIR/out" "$WORKER_DIR/request"
+        rmdir "$WORKER_DIR" 2>/dev/null || :
+        WORKER_DIR=
+    fi
+}
+
+worker_ready() {
+    local ready
+    [ "${TRAFFIC_RESIDENT:-1}" = 1 ] && [ -r "$SELF_DIR/worker.py" ] || return 1
+    if [ -n "${WORKER_PID:-}" ]; then
+        kill -0 "$WORKER_PID" 2>/dev/null && return 0
+        worker_stop
+    fi
+    WORKER_DIR=$(python3 -BS "$SELF_DIR/worker.py" --prepare "$STATE_DIR") &&
+        [ -p "$WORKER_DIR/in" ] && [ -p "$WORKER_DIR/out" ] || {
+            TRAFFIC_RESIDENT=0
+            return 1
+        }
+    exec 7<>"$WORKER_DIR/in" 8<>"$WORKER_DIR/out"
+    python3 -BS "$SELF_DIR/worker.py" "$STATE_DIR" "$WORKER_DIR" "$$" <&7 >&8 7>&- 8>&- &
+    WORKER_PID=$!
+    if IFS= read -r -t 3 ready <&8 && [ "$ready" = ready ]; then
+        if [ -z "${WORKER_LOGGED:-}" ]; then
+            log "resident identity and window worker ready"
+            WORKER_LOGGED=1
+        fi
+        return 0
+    fi
+    worker_stop timeout
+    TRAFFIC_RESIDENT=0
+    return 1
+}
+
+worker_call() {
+    local operation="$1" response
+    shift
+    # Only a short notification travels over the pipe. The NUL-delimited
+    # payload can include empty paths, whitespace and a multi-line NDP dump.
+    if printf '%s\000' "$@" > "$WORKER_DIR/request" &&
+       printf '%s\n' "$operation" >&7 && IFS= read -r -t 4 response <&8; then
+        case "$response" in
+            'ok '*) WORKER_RESULT=${response#ok }; WORKER_TIMEOUTS=0; return 0 ;;
+            'last '*) WORKER_RESULT=${response#last }; worker_stop; return 0 ;;
+            failed) worker_stop; return 1 ;;
+        esac
+    fi
+    # Never replay a possibly completed CX0 submission or PPE window.
+    worker_stop timeout
+    # A persistent transport failure must not lose every subsequent round.
+    WORKER_TIMEOUTS=$((${WORKER_TIMEOUTS:-0} + 1))
+    if [ "$WORKER_TIMEOUTS" -ge 2 ]; then
+        TRAFFIC_RESIDENT=0
+        log "resident worker unavailable, using one-shot helpers"
+    fi
+    return 1
+}
+
+publish_window() {
+    if worker_ready; then
+        worker_call window "$CFG_MODE" "$CFG_INTERVAL"
+    else
+        timeout 2 python3 -BS "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"
+    fi
+}
+
 identify() {
-    local dev result neighbours=
+    local dev result neighbours= project=0
     ROUND_NAMES=
+    ROUND_HINTS=
+    ROUND_LABELS=
     WINDOW_DONE=0
     identification_mode
     CFG_QUERYLOG=
     CFG_DNSLOG=
     if [ "$CFG_MODE" != independent ]; then
-        CFG_QUERYLOG=$(uci_get querylog)
+        CFG_QUERYLOG=${TRAFFIC_QUERYLOG:-${ROUND_QUERYLOG:-}}
+        [ -n "${ROUND_OPTIONS:-}" ] || CFG_QUERYLOG=$(uci_get querylog)
         # Older defaults saved a guessed path at install time.
         if [ -z "$CFG_QUERYLOG" ] || { [ "$CFG_QUERYLOG" = /etc/config/adGuardConfig/workspace/data/querylog.json ] && [ ! -f "$CFG_QUERYLOG" ]; }; then
             CFG_QUERYLOG=$(detect_querylog)
         fi
     fi
     if [ "$CFG_MODE" = auto ]; then
-        CFG_DNSLOG=$(uci_get dnsmasq_log)
+        CFG_DNSLOG=${TRAFFIC_DNSLOG:-${ROUND_DNSLOG:-}}
+        [ -n "${ROUND_OPTIONS:-}" ] || CFG_DNSLOG=$(uci_get dnsmasq_log)
         [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
     fi
     dev=${ROUND_LAN_DEV:-$(detect_lan_dev)}
@@ -553,16 +694,36 @@ identify() {
     if [ -n "${ROUND_LAN_DEV:-}" ] && [ "$CFG_VETO6" != all ] && [ "${#NEIGH6_SNAPSHOT}" -le 32768 ]; then
         neighbours="dump:$NEIGH6_SNAPSHOT"
     fi
-    if result=$(TRAFFIC_SCAN_NAMES=1 TRAFFIC_NEIGH6="$neighbours" TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
+    [ ! -s "$STATE_DIR/flow.delta" ] || project=1
+    if worker_ready; then
+        result=
+        worker_call identity "$CFG_MODE" "$dev" "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" \
+            "$neighbours" "$project" "${NAME_LIMIT:-50000}" "$CFG_VETO4" "$CFG_VETO6" "$CFG_SELF" &&
+            result=$WORKER_RESULT
+    else
+        result=$(TRAFFIC_SCAN_NAMES=1 TRAFFIC_ACTIVE_HINTS="$project" TRAFFIC_NAME_LIMIT="${NAME_LIMIT:-50000}" \
+        TRAFFIC_NEIGH6="$neighbours" TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
         timeout 3 python3 -BS "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
-        "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" "$@") && [ -n "$result" ]; then
+        "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" "$@") || result=
+    fi
+    if [ -n "$result" ]; then
         case "$result" in
             window:*) WINDOW_DONE=1; result=${result#window:} ;;
             failed:*) WINDOW_DONE=failed; result=${result#failed:} ;;
         esac
+        # Only trust files acknowledged by this invocation. An empty
+        # projection is valid, including after all matching hints expired.
+        case "$result" in
+            active:*) ROUND_HINTS="$STATE_DIR/active-dns.tsv"; result=${result#active:} ;;
+        esac
+        case "$result" in
+            labels:*) ROUND_LABELS="$STATE_DIR/active-names.tsv"; result=${result#labels:} ;;
+        esac
         case "$result" in
             names:*'|'*) ROUND_NAMES=${result%%|*}; ROUND_NAMES=${ROUND_NAMES#names:}; result=${result#*|} ;;
         esac
+        [ -r "$ROUND_HINTS" ] || ROUND_HINTS=
+        [ -r "$ROUND_LABELS" ] || ROUND_LABELS=
         IDENTITY=$result
     else
         WINDOW_DONE=failed
@@ -598,7 +759,7 @@ catalog_fingerprint() {
 # website label. Unused names still wait for the normal batch or resolveNow.
 active_name() {
     [ -s "$STATE_DIR/flow.delta" ] || return 1
-    awk -F'\t' -v new="$STATE_DIR/newhosts.txt" -v hints="$STATE_DIR/dnsmap.tsv" '
+    awk -F'\t' -v new="$STATE_DIR/newhosts.txt" -v hints="${ROUND_HINTS:-$STATE_DIR/dnsmap.tsv}" '
         BEGIN {
             while ((getline host < new)>0) fresh[host]=1
             close(new)
@@ -758,6 +919,45 @@ resolve_rules() {
     }' /dev/null
 }
 
+# On overflow newhosts contains every current DNS name. Retain their known
+# labels and those of still-pinned connections whose DNS record has expired.
+# Compact only the lookup cache. The application ledger never gets pruned.
+compact_names() {
+    local map="$STATE_DIR/namemap.tsv" hosts="$STATE_DIR/newhosts.txt" pins= result kept
+    [ ! -e "$STATE_DIR/pins.tsv" ] || pins="$STATE_DIR/pins.tsv"
+    if [ "$1" = 0 ]; then : > "$hosts" || return 1; fi
+    : > "$hosts.next" || return 1
+    : > "$map.next" || return 1
+    result=$(awk -F'\t' -v pins="$pins" -v hosts="$hosts" -v missing="$hosts.next" -v out="$map.next" '
+        BEGIN {
+            while ((rc=getline h < hosts)>0) wanted[h]=1
+            close(hosts)
+            if (rc<0) exit 1
+            if (pins!="") {
+                while ((rc=getline l < pins)>0) {
+                    if (split(l,f,"\t")>=2 && f[2]!="" && f[2]!="-") wanted[f[2]]=1
+                }
+                close(pins)
+                if (rc<0) exit 1
+            }
+        }
+        ($1 in wanted) && $3!="" { print > out; known[$1]=1; kept++ }
+        END {
+            if (kept && close(out)!=0) exit 1
+            while ((rc=getline h < hosts)>0) if (!(h in known)) { print h > missing; n++ }
+            if (rc<0 || (n && close(missing)!=0)) exit 1
+            printf "%d:%d\n", kept, n
+        }' "$map") || return 1
+    summary_uint "${result%%:*}" && summary_uint "${result#*:}" || return 1
+    mv -f "$hosts.next" "$hosts" && mv -f "$map.next" "$map" || return 1
+    pending=${result#*:}
+    # Avoid rebuilding every tick when the working set itself exceeds 50k.
+    kept=${result%%:*}
+    NAME_LIMIT=$((kept + pending + 4096))
+    [ "$NAME_LIMIT" -ge 50000 ] || NAME_LIMIT=50000
+    [ "$NAME_LIMIT" -le 150000 ] || NAME_LIMIT=150000
+}
+
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
@@ -778,6 +978,8 @@ resolve_names() {
 $second"
     fi
     if [ "$previous" != "$fp" ]; then
+        ROUND_LABELS=
+        NAME_LIMIT=50000
         pending=
         rm -f "$STATE_DIR/catalog-v1/ready" || return 1
         : > "$STATE_DIR/namemap.tsv"
@@ -793,11 +995,12 @@ $second"
     if [ "${pending#*:}" = "$pending" ] || ! summary_uint "${pending%%:*}" ||
        ! summary_uint "$count" ||
        { [ "$count" != 0 ] && [ ! -s "$STATE_DIR/newhosts.txt" ]; }; then
+        ROUND_LABELS=
         : > "$STATE_DIR/newhosts.txt" || return 1
-        pending=$(awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" -v out="$STATE_DIR/newhosts.txt" '
+        pending=$(awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" -v out="$STATE_DIR/newhosts.txt" -v limit="${NAME_LIMIT:-50000}" '
             BEGIN {
                 while ((getline l < nm) > 0) {
-                    if (++rows > 50000) { reset=1; break }
+                    if (++rows > limit) { reset=1; break }
                     sep=index(l,"\t")
                     h=sep ? substr(l,1,sep-1) : l
                     if (h != "") known[h] = 1
@@ -820,10 +1023,9 @@ $second"
     pending=${pending#*:}
     case "$pending" in
         reset:*)
-            pending=${pending#*:}
-            : > "$STATE_DIR/namemap.tsv" || return 1
+            ROUND_LABELS=
+            compact_names "${pending#*:}" || return 1
             printf '0\n' > "$STATE_DIR/nmtime"
-            rm -f "$STATE_DIR/pins.tsv"
             ;;
     esac
     if [ "$pending" -gt 0 ]; then
@@ -848,6 +1050,63 @@ $second"
 }
 
 # ---------------------------------------------------------------- conntrack deltas
+# A comparison scan bills only the reference result. Both readers see the
+# exact same live table and closed prefix, including simultaneous closes.
+scan_connections() {
+    local mode= native_report=
+    if [ "${TRAFFIC_NATIVE:-1}" = 1 ] && [ -n "$recent" ] &&
+       [ -x "$SELF_DIR/connections" ] && [ -s "$STATE_DIR/flow.state" ] &&
+       [ "${NATIVE_MODE:-compare}" != disabled ]; then
+        if [ "${NATIVE_SKIP:-0}" -gt 0 ]; then
+            NATIVE_SKIP=$((NATIVE_SKIP - 1))
+        elif native_report=$("$SELF_DIR/connections" "$STATE_DIR" "$CT" "$recent" "$now" "$mono" \
+                "$CFG_INTERVAL" "$contiguous" "$CFG_LAN4" "$CFG_LAN6" "$CFG_VETO4" "$CFG_VETO6" \
+                "$CFG_SELF" "${NATIVE_MODE:-compare}"); then
+            if [ "${NATIVE_MODE:-compare}" = run ]; then
+                CT_NEW_CPS=$native_report
+                return 0
+            fi
+            mode=compare
+            recent="$STATE_DIR/native.recent"
+            set -- "$STATE_DIR/native.live" "$recent"
+        else
+            # A legacy or unsupported snapshot should not cost two scans
+            # every round. The reference reader always owns recovery.
+            NATIVE_SKIP=6
+            clear_native
+            rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" \
+                "$STATE_DIR/conntrack.json.new" || return 1
+        fi
+    fi
+    CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
+        -v sources="$STATE_DIR/flow.sources" -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
+        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
+        -v recent="$recent" -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" -v report_rows=1 \
+        -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") || {
+            [ -z "$mode" ] || clear_native
+            return 1
+        }
+    if [ "$mode" = compare ]; then
+        if [ ! -s "$STATE_DIR/flow.delta" ]; then
+            NATIVE_SKIP=3
+        elif [ "$native_report" = "$CT_NEW_CPS" ] &&
+             timeout 3 python3 -BS "$SELF_DIR/worker.py" --compare "$STATE_DIR"; then
+            NATIVE_MODE=run
+            log "native connection accounting matched the reference snapshot"
+        else
+            NATIVE_MODE=disabled
+            log "native comparison failed, retaining AWK until restart"
+        fi
+        clear_native
+    fi
+    return 0
+}
+
+clear_native() {
+    rm -f "$STATE_DIR/native.live" "$STATE_DIR/native.recent" "$STATE_DIR/native.state" \
+        "$STATE_DIR/native.delta" "$STATE_DIR/native.sources" "$STATE_DIR/native.json"
+}
+
 poll_ct() {
     local now mono closed recent= contiguous=${CT_CONTIGUOUS:-0}
     CT_CONTIGUOUS=0
@@ -855,7 +1114,7 @@ poll_ct() {
     CT_NEW_CPS=
     ROUND_FLOW_LINES=
     CT_SOURCE_TICK=
-    now=$(date +%s)
+    now=${1:-$(date +%s)}
     mono=0
     if peak_clock; then
         mono=$live_ms
@@ -881,11 +1140,7 @@ poll_ct() {
     fi
     set -- "$CT"
     [ ! -r "$closed" ] || set -- "$@" "$closed"
-    if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
-        -v sources="$STATE_DIR/flow.sources" -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
-        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
-        -v recent="$recent" -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" -v report_rows=1 \
-        -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") &&
+    if scan_connections "$@" &&
        mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
         case "$CT_NEW_CPS" in
             *:*) ROUND_FLOW_LINES=${CT_NEW_CPS%%:*}; CT_NEW_CPS=${CT_NEW_CPS#*:} ;;
@@ -1200,7 +1455,9 @@ read_client_counters() {
     offh=
     [ "$off" = "1" ] || offh=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading_hw' 2>/dev/null)
     if [ "$off" = "1" ] || [ "$offh" = "1" ] || hnat_accounting; then ACCT_OFFLOAD=1; else ACCT_OFFLOAD=0; fi
-    case "$(uci_get accounting)" in
+    local accounting="${TRAFFIC_ACCOUNTING:-${ROUND_ACCT:-}}"
+    [ -n "${ROUND_OPTIONS:-}" ] || accounting=$(uci_get accounting)
+    case "$accounting" in
         0) CFG_ACCT=0 ;;
         1) CFG_ACCT=1 ;;
         *) if [ "$ACCT_OFFLOAD" = "1" ]; then CFG_ACCT=0; else CFG_ACCT=1; fi ;;
@@ -1373,7 +1630,8 @@ EOF
 wan_if() {
     local d m
     WAN_IF=
-    d=$(uci_get wan_if)
+    d=${TRAFFIC_WAN_IF:-${ROUND_WAN:-}}
+    [ -n "${ROUND_OPTIONS:-}" ] || d=$(uci_get wan_if)
     if [ -n "$d" ]; then
         case "$d" in *@*) d=${d##*@} ;; esac
         case "$d" in ''|lo|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
@@ -1516,13 +1774,13 @@ classify() {
     # byte counts or timestamps: identical successive deltas are valid.
     ln "$STATE_DIR/flow.delta" "$STATE_DIR/flow.applied" 2>/dev/null || return 1
     rm -f "$STATE_DIR/pins.new" "$STATE_DIR/ac.new"
-    awk -v rules="$STATE_DIR/cx0.tsv" -v dns="$STATE_DIR/dnsmap.tsv" -v tot="$STATE_DIR/totals.tsv" \
+    awk -v rules="$STATE_DIR/cx0.tsv" -v dns="${ROUND_HINTS:-$STATE_DIR/dnsmap.tsv}" -v tot="$STATE_DIR/totals.tsv" \
         -v pins="$STATE_DIR/pins.tsv" -v nextpins="$STATE_DIR/pins.new" -v epoch="$STATE_DIR/epoch" \
         -v sourcefile="$STATE_DIR/flow.sources" -v tick="${CT_SOURCE_TICK:-}" \
         -v active="$STATE_DIR/flow.state" -v detail="${WINDOW_FILE:-}" \
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
-        -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
+        -v nmap="${ROUND_LABELS:-$STATE_DIR/namemap.tsv}" -v smp="$STATE_DIR/sample.new" \
         -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" "$LAN6_AWK"'
     '"$DNSKEY_AWK"'
     # A shared address is not evidence for whichever site resolved last.
@@ -1865,31 +2123,56 @@ peak_read() {
 # series rather than inside its three files: summing tiers is where a silent
 # arithmetic bug would hide, taking a maximum cannot be got wrong.
 record_peak() {
-    local b
+    local b d u n file base last keep="${PEAK_MAX:-10080}"
     [ "${PEAK_N:-0}" -gt 0 ] || return 0
     b=$(( ${PEAK_AT:-$(date +%s 2>/dev/null || echo 0)} / 60 * 60 ))
     case "$b" in ''|*[!0-9]*) return 0 ;; esac
-    [ -f "$STATE_DIR/peaks.tsv" ] || : > "$STATE_DIR/peaks.tsv"
-    awk -F'\t' -v b="$b" -v d="$PEAK_D" -v u="$PEAK_U" -v n="$PEAK_N" -v keep="${PEAK_MAX:-10080}" '
-        { line[NR] = $0 }
-        END {
-            if (NR > 0) {
-                split(line[NR], f, "\t")
-                # the buckets only ever grow, so an equal bucket is the last row
-                if (f[1] + 0 == b) {
-                    if (f[2] + 0 > d) d = f[2] + 0
-                    if (f[3] + 0 > u) u = f[3] + 0
-                    n += f[4] + 0
-                    NR--
-                }
-            }
-            start = NR - keep + 1
-            if (start < 1) start = 1
-            for (i = start; i <= NR; i++) print line[i]
-            printf "%s\t%s\t%s\t%s\n", b, d, u, n
-        }' "$STATE_DIR/peaks.tsv" > "$STATE_DIR/peaks.new" 2>/dev/null &&
-        mv -f "$STATE_DIR/peaks.new" "$STATE_DIR/peaks.tsv"
+    file="$STATE_DIR/peaks.tsv"
+    base="$STATE_DIR/peaks.base"
+    d=$PEAK_D; u=$PEAK_U; n=$PEAK_N
     PEAK_D=0; PEAK_U=0; PEAK_N=0
+    # The collector lock guarantees a single writer. Only the open minute
+    # changes between ticks. Keep the sealed prefix in tmpfs and still
+    # publish one complete file for concurrent readers.
+    if [ "${PEAK_FILE:-}" != "$file" ] || [ ! -s "$file" ] || [ ! -f "$base" ] ||
+       [ "${PEAK_KEEP:-}" != "$keep" ]; then
+        PEAK_FILE=
+        [ -f "$file" ] || : > "$file"
+        # A reload may resume in the same minute. Recover its last row once.
+        last=$(awk -F'\t' -v b="$b" -v out="$base" -v keep="$keep" '
+            { row[NR % (keep+1)]=$0 }
+            END {
+                end=NR
+                if (NR && split(row[NR % (keep+1)],f,"\t") && f[1]+0==b) {
+                    end--
+                    # Older AWK versions can emit an existing peak in
+                    # scientific notation when merging a smaller sample.
+                    for(i=2;i<=4;i++)
+                        if(f[i]!~/^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || f[i]+0>=1e15) f[i]=0
+                    printf "%.0f %.0f %.0f\n", f[2], f[3], f[4]
+                } else print "0 0 0"
+                printf "%s","" > out
+                for(i=(end>=keep ? end-keep+1 : 1);i<=end;i++) print row[i % (keep+1)] > out
+                if(close(out)!=0)exit 1
+            }' "$file") || return 0
+        read -r PEAK_DOWN PEAK_UP PEAK_COUNT <<EOF
+$last
+EOF
+        PEAK_BUCKET=$b
+    fi
+    if [ "${PEAK_BUCKET:-}" = "$b" ]; then
+        [ "$PEAK_DOWN" -le "$d" ] || d=$PEAK_DOWN
+        [ "$PEAK_UP" -le "$u" ] || u=$PEAK_UP
+        n=$((n + PEAK_COUNT))
+    else
+        PEAK_FILE=
+        tail -n "$keep" "$file" > "$base" || return 0
+    fi
+    if { cat "$base" && printf '%s\t%s\t%s\t%s\n' "$b" "$d" "$u" "$n"; } > "$STATE_DIR/peaks.new" &&
+       mv -f "$STATE_DIR/peaks.new" "$file"; then
+        PEAK_FILE=$file; PEAK_KEEP=$keep; PEAK_BUCKET=$b
+        PEAK_DOWN=$d; PEAK_UP=$u; PEAK_COUNT=$n
+    fi
     return 0
 }
 
@@ -2162,7 +2445,7 @@ write_current() {
 # directory was reset while the snapshot stayed on disk - is clamped to zero
 # rather than archived as a negative or a wrapped number.
 finish_hour() {
-    python3 -BS "$SELF_DIR/hourly.py" "$STATE_DIR" "$CFG_DATADIR" "$1" || return 1
+    python3 -BS "$SELF_DIR/hourly.py" "$STATE_DIR" "$CFG_DATADIR" "$1" "$CFG_RETENTION" || return 1
     rm -rf "$STATE_DIR/arch/staging"
 }
 
@@ -2295,37 +2578,8 @@ archive_hour() {
             && mv -f "$CFG_DATADIR/.series1h.new" "$CFG_DATADIR/series1h.tsv"
     fi
 
-    prune_hourly
     log "hourly bucket $hour written"
     return 0
-}
-
-# Keep only the newest $CFG_RETENTION*24 distinct hours.
-prune_hourly() {
-    local keep=$((CFG_RETENTION * 24))
-    [ "$keep" -gt 0 ] || return 0
-    awk -F'\t' -v keep="$keep" '
-        { hours[$1] = 1 }
-        END {
-            n = 0
-            for (h in hours) order[n++] = h
-            # insertion sort: the number of distinct hours is small
-            for (i = 1; i < n; i++) {
-                v = order[i]; j = i - 1
-                while (j >= 0 && order[j] > v) { order[j+1] = order[j]; j-- }
-                order[j+1] = v
-            }
-            cutoff = ""
-            if (n > keep) cutoff = order[n - keep]
-            for (h in hours) if (cutoff != "" && h < cutoff) drop[h] = 1
-            for (h in drop) print h
-        }' "$CFG_DATADIR/hourly.tsv" > "$CFG_DATADIR/.drop" 2>/dev/null
-    if [ -s "$CFG_DATADIR/.drop" ]; then
-        awk -F'\t' 'NR == FNR { drop[$1] = 1; next } !($1 in drop)' \
-            "$CFG_DATADIR/.drop" "$CFG_DATADIR/hourly.tsv" > "$CFG_DATADIR/.hourly.new" \
-            && mv -f "$CFG_DATADIR/.hourly.new" "$CFG_DATADIR/hourly.tsv"
-    fi
-    rm -f "$CFG_DATADIR/.drop"
 }
 
 # ---------------------------------------------------------------- snapshot for rpcd
@@ -2430,8 +2684,9 @@ write_summary() {
     fi
 
     {
-        printf '{"collected_at":%s,"interval":%s,"hour":"%s","flows":%s,"dnsmap_lines":%s,' \
-            "$stamp" "$CFG_INTERVAL" "$(json_escape "$hour")" "$flows" "$dnsmap"
+        printf '{"collected_at":%s,"interval":%s,"hour":"' "$stamp" "$CFG_INTERVAL"
+        json_escape "$hour"
+        printf '","flows":%s,"dnsmap_lines":%s,' "$flows" "$dnsmap"
         # Collector metadata, at the top level of the snapshot because that is
         # where the page reads it from: which build is running, whether the
         # per-host counters are behind the client totals, how many host names are
@@ -2454,7 +2709,9 @@ write_summary() {
         if [ -s "$STATE_DIR/acct.off" ]; then
             local acct_reason=
             IFS= read -r acct_reason < "$STATE_DIR/acct.off" 2>/dev/null || :
-            printf ',"acct_error":"%s"' "$(json_escape "$acct_reason")"
+            printf ',"acct_error":"'
+            json_escape "$acct_reason"
+            printf '"'
         fi
         # The total the box actually carried, read from the WAN device's own
         # counters.  Published beside the attribution instead of folded into it,
@@ -2471,7 +2728,9 @@ write_summary() {
             { read -r wd; read -r wu; } < "$STATE_DIR/wan.tsv"
             summary_uint "$wd" || wd=0
             summary_uint "$wu" || wu=0
-            printf ',"iface":{"dev":"%s","down":%s,"up":%s}' "$(json_escape "$WAN_IF")" "$wd" "$wu"
+            printf ',"iface":{"dev":"'
+            json_escape "$WAN_IF"
+            printf '","down":%s,"up":%s}' "$wd" "$wu"
         fi
         # Whether the firewall offloads, always published: the attribution is
         # partial when it does, and the page has to be able to say so even in the
@@ -2483,12 +2742,16 @@ write_summary() {
         printf ',"rounds":%s' "$rounds"
         # which addresses count as the box itself: shown by the page, and the
         # first thing to look at when a client list seems to have the box in it
-        printf ',"self":"%s"' "$(summary_self "$CFG_SELF")"
+        printf ',"self":"'
+        summary_self "$CFG_SELF"
+        printf '"'
         if [ -z "$acagg" ]; then
             acagg="$STATE_DIR/ac.agg"
             app_clients /dev/null > "$acagg" || acagg=/dev/null
         fi
-        printf ',"querylog":"%s"' "$(json_escape "$CFG_QUERYLOG")"
+        printf ',"querylog":"'
+        json_escape "$CFG_QUERYLOG"
+        printf '"'
         # Preserve the previous selection order, including ties. Index the
         # maximum in each block so large catalogues need no full rescan per row.
         awk -F'\t' -v acagg="$acagg" -v leases="$STATE_DIR/devices.tsv" \
@@ -2614,6 +2877,10 @@ run() {
     # A live writer (including an orphaned archive commit) keeps the
     # lock. Give short-lived helpers a bounded interval to exit on reload.
     python3 -BS "$SELF_DIR/hourly.py" lock || return 1
+    WORKER_PID=; WORKER_DIR=; NATIVE_MODE=compare; NATIVE_SKIP=0
+    clear_native
+    trap 'worker_stop' EXIT
+    trap 'exit 0' TERM INT
     collect_rounds
 }
 
@@ -2635,6 +2902,8 @@ collect_rounds() {
     init_state
     rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state" "$STATE_DIR/window.tsv"
     identification_mode
+    sample_clock
+    check_month || return 1
     [ -d "$STATE_DIR/arch/pending" ] || auto_purge
     log "started: interval=${CFG_INTERVAL}s lan4=$CFG_LAN4 lan6=$CFG_LAN6"
 
@@ -2651,7 +2920,6 @@ collect_rounds() {
     # rather than an empty one the page would have to explain.
     iface_account
     publish_live_env
-    sample_clock
     if [ -n "$SAMPLE_HOUR" ]; then
         [ -f "$STATE_DIR/hour" ] || printf '%s\n' "$SAMPLE_HOUR" > "$STATE_DIR/hour"
     fi
@@ -2665,8 +2933,16 @@ collect_rounds() {
     last_hour=
     [ ! -r "$STATE_DIR/hour" ] || IFS= read -r last_hour < "$STATE_DIR/hour" || :
     while :; do
+        round_options
         refresh_lan6
-        poll_ct
+        sample_clock
+        if ! check_month; then
+            log "monthly reset pending, retrying"
+            sleep 5 9>&-
+            continue
+        fi
+        if [ "$MONTH_RESET" = 1 ]; then last_hour=$SAMPLE_HOUR; retry=0; fi
+        poll_ct "$SAMPLE_AT"
         # the counters are read before classify(): they are what the client
         # totals come from, and reading them first keeps a rule rebuild from
         # swallowing the round
@@ -2698,16 +2974,18 @@ collect_rounds() {
         fi
         if [ "$CLIENT_CT_OK" != 1 ] || [ -z "$WINDOW_FILE" ] || [ "$WINDOW_DONE" = failed ] ||
            { [ "$WINDOW_DONE" != 1 ] &&
-             ! timeout 2 python3 -BS "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"; }; then
+             ! publish_window; }; then
             rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
         fi
-        rm -f "$STATE_DIR/window.tsv"
+        rm -f "$STATE_DIR/window.tsv" "$STATE_DIR/active-dns.tsv" "$STATE_DIR/active-names.tsv" \
+            "$STATE_DIR/active-dns.tsv.new" "$STATE_DIR/active-names.tsv.new"
+        ROUND_HINTS=
+        ROUND_LABELS=
         WINDOW_FILE=
         # what the one-second sampler needs: the same counters this round read,
         # and the same decision about which layer is authoritative
         publish_live_env
         collect_npu
-        sample_clock
         now=$SAMPLE_AT
         hour=$SAMPLE_HOUR
         [ "$now" = 0 ] || record_sample "$now"
@@ -2744,7 +3022,22 @@ collect_rounds() {
         round_at=
         if peak_clock; then round_at=$live_ms; fi
         PEAK_D=0; PEAK_U=0; PEAK_N=0
-        while [ "$tick" -lt "$CFG_INTERVAL" ]; do
+        # Bring the last scan close to midnight, then wake for the new
+        # period. Use local wall time even in non-whole-hour time zones.
+        ticks=$CFG_INTERVAL
+        case "$hour" in
+            ????-??-2[89]T23|????-??-3[01]T23)
+                clock=$(date +%H%M%S 2>/dev/null) || clock=
+                case "$clock" in
+                    23[0-5][0-9][0-5][0-9])
+                        clock=${clock#23}
+                        left=$((3599 - (1${clock%??} - 100) * 60 - (1${clock#??} - 100)))
+                        [ "$left" -gt 0 ] || left=1
+                        [ "$left" -ge "$ticks" ] || ticks=$left ;;
+                    00????) ticks=1 ;;
+                esac ;;
+        esac
+        while [ "$tick" -lt "$ticks" ]; do
             # realtime.sh is an independent procd instance; this loop reads
             # its cached result for the existing coarse history peak only.
             # The one-second sample is the only reading fine enough to see a

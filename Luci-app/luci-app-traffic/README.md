@@ -259,21 +259,36 @@ and a button on a dashboard is an invitation to throw the history away by
 accident; it also cannot be undone, which is a poor fit for a single click next
 to the numbers.
 
-The collector bounds its own store instead:
+After each successful hourly commit, the collector retains the latest
+`retention_days` × 24 distinct hour keys (168 by default). Setting the value
+to zero disables this trim. The two series have separate point limits.
+At local midnight on the first day of a new month the first collector scan
+starts a new accounting period. It clears stored history, period totals and
+history peaks. A sample spanning midnight belongs to its sampling date.
+The marker `.traffic-month` in the data directory permits catch-up on startup.
+A first install seeds the marker without discarding existing history.
+The live totals are in RAM and also start over after a router reboot.
+At startup the size guard (`purge_size_mb`, 100 MB by default) clears only
+stored history. Both operations are logged by the collector.
 
-* once a **calendar month**, on the first start of a new month;
-* whenever `<datadir>` grows past **`purge_size_mb`** (100 MB by default).
+Absolute WAN and nft counters, connection lifetime baselines and active
+name pins survive the monthly reset. Cache maintenance preserves labels for
+current DNS evidence and connections that outlive their DNS records.
 
-`hourly.tsv` is the file that actually grows without bound — an application row
-and a client row per application and client, per hour, kept forever. The two
-series files are already bounded by their point counts, and the name maps live
-in tmpfs and are bounded by `dnsmap_max`; they are cleared too, because they are
-what the purge is meant to reclaim.
+### Collector execution
 
-**Only history is dropped.** The live counters are the session in progress, and
-clearing them would make the page fall back to zero for traffic that is still on
-the wire — the opposite of what the page is for. Each purge writes one line to
-the log (`logread -e traffic`).
+Install the package built for the router's architecture. The native reader
+uses the lifetime counters and descending closed ring. After startup it
+compares a nonempty scan with AWK on identical input before taking over.
+Only the reference result is billed on that scan. A mismatch keeps AWK
+until restart. Missing kernel support, ring gaps, counter resets and
+ambiguous keys use the reference reader. See `logread -e traffic`.
+
+Identity and window publishing run sequentially in one collector-owned
+Python interpreter. Each operation reloads current evidence and has its
+own deadline. The worker retires after 4096 operations. For diagnosis,
+set `TRAFFIC_NATIVE=0` or `TRAFFIC_RESIDENT=0` in the collector environment
+to select the original reader or one-shot Python processes respectively.
 
 ## The catalogue
 
@@ -427,7 +442,7 @@ separated in name order, which is likewise rank-independent.
 * **Throughput card** — down/up over time, drawn as plain SVG. Its tier is not a
   second choice: the curve is the selected range at a coarser granularity, so the
   page carries **one** range control instead of two that could be set to
-  disagree. The page opens on the day tier, and "since start" — which is not a
+  disagree. The page opens on the day tier, and "since start of period" — which is not a
   window at all — keeps it, so the curve does not shrink to an hour when the
   table is switched to the session. **10 s points for the last hour** (the sharp view — a burst keeps its
   shape), **1 min points for 12 h and for the last day** (the same file, two

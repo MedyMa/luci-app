@@ -141,7 +141,7 @@ def sources(counts):
                 down=dict(software=sd, ppe_written=pd, unknown=down-sd-pd))
 
 
-def publish(mode, interval):
+def publish(mode, interval, catalogue_cache=None):
     status = read('conntrack.json', {})
     now = int(time.time())
     end = status.get('sampled_at', 0)
@@ -194,7 +194,7 @@ def publish(mode, interval):
             raise ValueError('inconsistent CT coverage')
         ledger = {k: ledger[k] for k in (*fields, 'coverage')}
         partial |= ledger['unknown_bytes'] > 0
-    catalogue, names = unifi.load()
+    catalogue, names = unifi.load(cache=catalogue_cache)
     groups = {}
     omitted = [0] * 6
     proof = status.get('ct_sources', {})

@@ -2,9 +2,8 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-traffic
 PKG_VERSION:=2.0.2
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_LICENSE:=Apache-2.0
-LUCI_PKGARCH:=all
 
 LUCI_TITLE:=LuCI per-application traffic statistics
 LUCI_DESCRIPTION:=Per-application traffic statistics, UCG style: the totals come from the WAN interface counters, so they stay right with flow offloading on; the per-application breakdown comes from conntrack with optional per-flow and per-client name hints, and the proxy tunnel is accounted separately.

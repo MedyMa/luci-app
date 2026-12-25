@@ -18,8 +18,8 @@ msgid "Per-application traffic, measured on this router: byte counters from conn
 msgstr "按应用统计的流量，全部在本机测量：conntrack 的字节计数与 AdGuard Home 解析出的域名关联。代理隧道承载的流量单独列出，不会重复计入。"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
-msgid "Since start"
-msgstr "本次启动以来"
+msgid "Since start of period"
+msgstr "本周期累计"
 
 #: htdocs/luci-static/resources/view/traffic/overview.js
 msgid "Last 24 hours"

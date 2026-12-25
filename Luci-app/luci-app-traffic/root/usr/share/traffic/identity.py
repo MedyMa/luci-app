@@ -935,37 +935,105 @@ def dual_stack_dns(rows, neighbours, state, conflicts, now):
     return aliases
 
 
-def pending_names(directory, scoped, deadline):
+def active_hints(directory, scoped, deadline):
+    """Project a large hint set onto the exact endpoint pairs used by classify."""
+    if len(scoped) < 128 or time.monotonic() >= deadline:
+        return None
+    try:
+        pairs = set()
+        with open(directory + '/flow.delta') as stream:
+            for i, line in enumerate(stream):
+                if i >= 2048:
+                    return None
+                fields = line.partition('\t')[0].split('|')
+                if len(fields) not in (7, 8):
+                    return None
+                if fields[6] == 'z:0':
+                    pairs.add((fields[2], fields[4]))
+        if not pairs or time.monotonic() >= deadline:
+            return None
+        # Both producers use expanded IPv6. Fall back on compact addresses
+        # so that AWK's dnskey() remains the authority for legacy snapshots.
+        def compact(ip):
+            return ':' in ip and len(ip) != 39
+
+        if any(compact(src) or compact(dst) for src, dst in pairs):
+            return None
+        selected = []
+        for row in scoped:
+            if compact(row[0]) or compact(row[2]):
+                return None
+            if (row[0], row[2]) in pairs:
+                selected.append(row)
+                if len(selected) > 2048 or len(selected) * 2 > len(scoped):
+                    return None
+        if time.monotonic() >= deadline:
+            return None
+        # Keep every alias, port, lifetime and cross-family proof in order.
+        write(directory + '/active-dns.tsv', selected)
+        return selected
+    except (OSError, UnicodeError):
+        return None
+
+
+def pending_names(directory, scoped, deadline, active=None):
     """Use this round's in-memory DNS keys, never a previous file's row count."""
     if not scoped or time.monotonic() >= deadline:
         return ''
     try:
         # Preserve first-seen order for both incremental and full resolution.
         hosts = dict.fromkeys(row[1] for row in scoped if row[1] and row[1] != '-')
+        # Pins can outlive DNS. Include even expired hosts in the label
+        # projection, without adding them to the catalogue resolution queue.
+        wanted = None
+        matched = []
+        if active is not None and os.path.getsize(directory+'/namemap.tsv') >= 32768:
+            wanted = {row[1] for row in active}
+            try:
+                with open(directory+'/pins.tsv') as pins:
+                    for i, line in enumerate(pins):
+                        if i > 2048:
+                            wanted = None
+                            break
+                        if i:
+                            wanted.add(line.partition('\t')[2].partition('\t')[0].rstrip('\n'))
+            except FileNotFoundError:
+                pass
+        limit = os.environ.get('TRAFFIC_NAME_LIMIT', '')
+        limit = int(limit) if re.fullmatch(r'[0-9]{5,6}', limit) else 50000
+        limit = min(150000, max(50000, limit))
         rows = 0
         reset = ''
         with open(directory+'/namemap.tsv', encoding='utf-8', newline='\n') as stream:
             while time.monotonic() < deadline:
                 # Count the tail in bounded batches after the last match.
-                # The 50k limit still applies even when all names are known.
+                # Check the cache bound even when all names are known.
                 batch = stream.readlines(16384)
                 if not batch:
                     break
                 rows += len(batch)
-                if rows > 50000:
+                if rows > limit:
                     reset = 'reset:'
                     hosts.clear()
                     hosts.update((row[1], None) for row in scoped if row[1] and row[1] != '-')
                     break
-                if hosts:
+                if hosts or wanted is not None:
                     for line in batch:
-                        hosts.pop(line.partition('\t')[0].rstrip('\n'), None)
-                        if not hosts:
+                        host = line.partition('\t')[0].rstrip('\n')
+                        hosts.pop(host, None)
+                        if wanted is not None and host in wanted:
+                            matched.append(line)
+                            if len(matched) > 4096:
+                                wanted = None
+                        if not hosts and wanted is None:
                             break
         if time.monotonic() >= deadline:
             return ''
         if hosts:
             write(directory+'/newhosts.txt', ((host,) for host in hosts))
+        elif wanted is not None and not reset:
+            write(directory+'/active-names.tsv', ((line.rstrip('\n'),) for line in matched))
+            return f'labels:names:{len(scoped)}:0|'
         return f'names:{len(scoped)}:{reset}{len(hosts)}|'
     except (OSError, UnicodeError):
         # A failed hint must not invalidate the device or DNS snapshot.
@@ -1047,7 +1115,15 @@ def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0):
     rules = cx0(directory, receipt, guards=(BOOT_GUARD, HARD_FAULT))
     write(directory+'/cx0.tsv', rules)
     write(directory+'/dnsmap.tsv', scoped)
-    hint = pending_names(directory, scoped, scan_until) if scan_until else ''
+    project = os.environ.get('TRAFFIC_ACTIVE_HINTS') == '1'
+    active = active_hints(directory, scoped, scan_until) if project else None
+    labels = active
+    # A small DNS set can still refer to a large session name cache.
+    if project and active is None and len(scoped) < 128:
+        labels = scoped
+    hint = pending_names(directory, scoped, scan_until, labels) if scan_until else ''
+    if active is not None:
+        hint = 'active:' + hint
     return hint + json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':'))
 
 

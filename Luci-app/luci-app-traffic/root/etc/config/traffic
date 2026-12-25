@@ -53,9 +53,6 @@ config traffic 'settings'
 option resolve_interval '30'
 # Bound service-log observations. DNS TTL is capped at ten minutes.
 option dnsmap_max '50000'
-# The page has no clear button: the collector bounds its own history instead,
-# dropping it once a calendar month and again whenever the data directory passes
-# this many megabytes.  Only history goes (the hourly archive, the two series and
-# the name maps); the live counters are the session in progress and are kept, so
-# a purge never blanks what the page is showing.
+# On the first scan of a new local month, reset history and live totals.
+# This separate startup size limit clears only stored history.
 option purge_size_mb '100'

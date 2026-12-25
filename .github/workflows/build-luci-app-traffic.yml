@@ -398,5 +398,5 @@ jobs:
             - ImmortalWrt 25.12-SNAPSHOT apk
 
             Target: ${{ inputs.openwrt_target || 'mediatek' }}/${{ inputs.openwrt_subtarget || 'filogic' }}
-            Package architecture: all
+            Package architecture: target-specific (native connection collector)
 

@@ -119,7 +119,7 @@ var RANGE_OPTIONS = [
 	/* "Since start" is not a window, so the curve cannot follow it: it keeps the
 	 * day tier, which is what the page opens on.  Every other choice is a window
 	 * and the curve shows exactly that window. */
-	{ value: 'session', label: 'Since start',   tier: '24h' },
+	{ value: 'session', label: 'Since start of period', tier: '24h' },
 	{ value: '1',       label: 'Last hour',     tier: '1h'  },
 	{ value: '12',      label: 'Last 12 hours', tier: '12h' },
 	{ value: '24',      label: 'Last 24 hours', tier: '24h' },
@@ -1975,7 +1975,7 @@ return view.extend({
 			setText(this.totalEl, '—');
 		}
 		if (session && s) {
-			if (ranged) notes.push(_('Since start'));
+			if (ranged) notes.push(_('Since start of period'));
 			this.donutCardEl.hidden = false;
 			this.renderLive(s);
 			if (s.client_coverage === 'limited') notes.push(_('Client coverage limited'));
