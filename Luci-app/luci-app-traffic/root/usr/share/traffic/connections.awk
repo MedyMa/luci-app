@@ -19,7 +19,9 @@ function diff(a,b) {
     if(length(a)<=15 && length(b)<=15 && dec(a) && dec(b))return a-b
     return subtract(a,b)+0
 }
-function dec(s) { return uint(s) && (length(s)==1 || substr(s,1,1)!="0") }
+function dec(s) {
+    return s ~ /^(0|[1-9][0-9]*)$/ && (length(s)<20 || (length(s)==20 && ("x" s)<="x18446744073709551615"))
+}
 function fits(total,sw,ppe) {
     if(!dec(total) || !dec(sw) || !dec(ppe))return 0
     if(length(total)<=15 && length(sw)<=15 && length(ppe)<=15)return total-sw>=ppe+0
@@ -68,22 +70,17 @@ function source_status(    coverage) {
 function closed_key() {
     return id "|" $1 "|" $4 "|" src "|" dst "|" zone "|" (($4==6 || $4==17)?sport "|" dport:"|")
 }
-function restore_closed(n,    i,v,t,row,pos,key,cut,stamp) {
-    if(have_cursor) { bad=1; return }
+function restore_closed(n,    i,v,t,stamp) {
+    if(have_cursor || n>4098) { bad=1; return }
     cursor=f[2]+0; have_cursor=1
     closed_line=line; oldest=cursor
     for(i=3;i<=n;i++) {
-        if(i>4098) { bad=1; return }
-        # Retain the identity verbatim. Only the sequence and ID need to be
-        # extracted from common TCP/UDP rows, even with a full terminal ring.
-        row=f[i]; pos=index(row,"|"); key=substr(row,pos+1); cut=index(key,"|")
-        if(pos>20 || cut>20 || row !~ /^[1-9][0-9]*[|][1-9][0-9]*[|]ipv[46][|](6|17)[|][^|]*[|][^|]*[|][^|]*[|][^|]*[|][^|]*$/) {
-            # Includes 20-digit u64 values, zero and less common protocols.
-            if(split(row,v,"|")!=9 || !dec(v[1]) || !dec(v[2]) || !proto_num(v[4])) { bad=1; return }
-        }
-        stamp=substr(row,1,pos-1)+0; t="id:" substr(key,1,cut-1)
+        # A single literal split checks the shape for every protocol. Keep
+        # the packed row so a cursor advance need not reformat the whole ring.
+        if(split(f[i],v,"|")!=9 || !dec(v[1]) || !dec(v[2]) || !proto_num(v[4])) { bad=1; return }
+        stamp=v[1]+0; t="id:" v[2]
         if(stamp>cursor || cursor-stamp>=4096 || (t in retired)) { bad=1; return }
-        retired[t]=key; closed_at[t]=stamp
+        retired[t]=f[i]; closed_at[t]=stamp
         if(stamp<oldest)oldest=stamp
     }
 }
@@ -99,7 +96,7 @@ function save_closed(    current,t,bound,forgotten) {
     printf "@closed\t%.0f",current > newst
     for(t in retired) {
         if(closed_at[t]>current-bound)
-            printf "\t%.0f|%s",closed_at[t],retired[t] > newst
+            printf "\t%s",retired[t] > newst
         else {
             # Same policy as an evicted live baseline. A stale snapshot
             # cannot re-bill a retired lifetime after the ring wraps.
@@ -192,17 +189,9 @@ function save(k,    confirmed,extra) {
     printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k],extra > newst
     saved++
 }
-function track(kind,list,    n,j,names) {
-    n=split(list,names," ")
-    for(j=1;j<=n;j++)tracked[names[j]]=kind
-}
 BEGIN {
-    # Ignore unrelated proc tokens without walking the entire decoder.
-    # Bare names of known fields still go through malformed-input checks.
-    track("tuple","src dst sport dport")
-    track("counter","bytes packets bytes_total packets_total")
-    track("identity","traffic_id zone zone-orig closed_seq")
-    track("credit","ct_src sw_orig sw_reply ppe_orig ppe_reply")
+    fields=split("src dst sport dport bytes packets bytes_total packets_total traffic_id zone zone-orig ct_src sw_orig sw_reply ppe_orig ppe_reply closed_seq",names," ")
+    for(i=1;i<=fields;i++)tracked[names[i]]=1
     lossy["icmp"]=1; lossy["icmpv6"]=58; lossy["gre"]=47
     lossy["dccp"]=33; lossy["sctp"]=132; lossy["udplite"]=136
     protocol["tcp"]=6; protocol["udp"]=17
@@ -289,37 +278,53 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         } else {
             v=""; fields_t=1
         }
-        # Route the common fields directly to their decoder. In particular,
-        # late PPE counters need not walk every tuple and identity comparison.
-        kind=tracked[field]
-        if(kind=="tuple") {
-            if(field=="src") { if(src=="")src=v; else rs=v }
-            else if(field=="dst") { if(dst=="")dst=v; else rd=v }
-            else if(field=="sport") { if(sport=="")sport=v; else rsp=v }
-            else { if(dport=="")dport=v; else rdp=v }
-        } else if(kind=="counter") {
-            if(!uint(v))malformed=1
-            if(field=="bytes") { if(++nb==1)b1=v; else b2=v }
-            else if(field=="packets") { if(++np==1)p1=v; else p2=v }
-            else if(field=="bytes_total") { if(++nt==1)tb1=v; else tb2=v }
-            else { if(++npt==1)tp1=v; else tp2=v }
-        } else if(kind=="credit") {
+        if(field=="src") { if(src=="")src=v; else rs=v }
+        else if(field=="dst") { if(dst=="")dst=v; else rd=v }
+        else if(field=="sport") { if(sport=="")sport=v; else rsp=v }
+        else if(field=="dport") { if(dport=="")dport=v; else rdp=v }
+        else if(field=="bytes") { if(!uint(v))malformed=1; if(++nb==1)b1=v; else b2=v }
+        else if(field=="packets") { if(!uint(v))malformed=1; if(++np==1)p1=v; else p2=v }
+        else if(field=="traffic_id") {
+            nids+=fields_t==2?1:2
+            if(!uint(v))malformed=1; else id=v
+            # Both 25.12 views put the two lifetime pairs immediately after
+            # the ID. Only consume a complete validated group. Any preceding
+            # or following duplicates still reach the normal count checks.
+            if(!nt && !npt && i+4<=NF &&
+               index($(i+1),"packets_total=")==1 && index($(i+2),"bytes_total=")==1 &&
+               index($(i+3),"packets_total=")==1 && index($(i+4),"bytes_total=")==1) {
+                tp1=substr($(i+1),15); tb1=substr($(i+2),13)
+                tp2=substr($(i+3),15); tb2=substr($(i+4),13)
+                if(uint(tp1) && uint(tb1) && uint(tp2) && uint(tb2)) {
+                    nt=npt=2; i+=4
+                }
+            }
+        } else if(field=="bytes_total") { if(!uint(v))malformed=1; if(++nt==1)tb1=v; else tb2=v }
+        else if(field=="packets_total") { if(!uint(v))malformed=1; if(++npt==1)tp1=v; else tp2=v }
+        else if(field=="zone" || field=="zone-orig") {
+            nzones+=fields_t==2?1:2
+            if(v!~/^[0-9]+$/||v+0>65535)malformed=1
+            else { zone=v; dirzone=field=="zone-orig" }
+        } else if(field=="closed_seq") {
+            if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
+            seq=v+0
+        } else {
+            # nf_ct_source_print writes four consecutive credits in both
+            # views. fits() still checks the full decimal values and totals.
+            if(t=="ct_src=1" && i+4<=NF &&
+               index($(i+1),"sw_orig=")==1 && index($(i+2),"sw_reply=")==1 &&
+               index($(i+3),"ppe_orig=")==1 && index($(i+4),"ppe_reply=")==1) {
+                fields_src+=5; srcver="1"
+                so=substr($(i+1),9); sr=substr($(i+2),10)
+                ho=substr($(i+3),10); hr=substr($(i+4),11)
+                i+=4; continue
+            }
             fields_src+=fields_t==2?1:10
             if(field=="ct_src")srcver=v
             else if(field=="sw_orig")so=v
             else if(field=="sw_reply")sr=v
             else if(field=="ppe_orig")ho=v
             else hr=v
-        } else if(field=="traffic_id") {
-            nids+=fields_t==2?1:2
-            if(!uint(v))malformed=1; else id=v
-        } else if(field=="closed_seq") {
-            if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
-            seq=v+0
-        } else {
-            nzones+=fields_t==2?1:2
-            if(v!~/^[0-9]+$/||v+0>65535)malformed=1
-            else { zone=v; dirzone=field=="zone-orig" }
         }
     }
     if(nids>1 || nzones>1) { bad=1; next }
@@ -360,10 +365,10 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
     if(nids && nt==2) {
         life="id:" id
         if(life in retired) {
-            if(seq || retired[life]!=closed_key())bad=1
+            if(seq || substr(retired[life],index(retired[life],"|")+1)!=closed_key())bad=1
             next
         }
-        if(seq) { retired[life]=closed_key(); closed_at[life]=seq }
+        if(seq) { retired[life]=number(seq) "|" closed_key(); closed_at[life]=seq }
     }
     if(proto=="unknown" && sport=="" && dport=="" && (seq || $4==50 || $4==51)) {
         join_id=$1 "|" $4 "|" src "|" dst suffix

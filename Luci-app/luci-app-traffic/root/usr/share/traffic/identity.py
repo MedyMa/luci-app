@@ -940,19 +940,33 @@ def pending_names(directory, scoped, deadline):
     if not scoped or time.monotonic() >= deadline:
         return ''
     try:
-        # Only retain candidates from the current snapshot. Keep their order
-        # and let the collector handle oversized caches and catalogue changes.
+        # Preserve first-seen order for both incremental and full resolution.
         hosts = dict.fromkeys(row[1] for row in scoped if row[1] and row[1] != '-')
+        rows = 0
+        reset = ''
         with open(directory+'/namemap.tsv', encoding='utf-8', newline='\n') as stream:
-            for count, line in enumerate(stream, 1):
-                if count > 50000 or (count % 1024 == 0 and time.monotonic() >= deadline):
-                    return ''
-                hosts.pop(line.partition('\t')[0].rstrip('\n'), None)
+            while time.monotonic() < deadline:
+                # Count the tail in bounded batches after the last match.
+                # The 50k limit still applies even when all names are known.
+                batch = stream.readlines(16384)
+                if not batch:
+                    break
+                rows += len(batch)
+                if rows > 50000:
+                    reset = 'reset:'
+                    hosts.clear()
+                    hosts.update((row[1], None) for row in scoped if row[1] and row[1] != '-')
+                    break
+                if hosts:
+                    for line in batch:
+                        hosts.pop(line.partition('\t')[0].rstrip('\n'), None)
+                        if not hosts:
+                            break
         if time.monotonic() >= deadline:
             return ''
         if hosts:
             write(directory+'/newhosts.txt', ((host,) for host in hosts))
-        return f'names:{len(scoped)}:{len(hosts)}|'
+        return f'names:{len(scoped)}:{reset}{len(hosts)}|'
     except (OSError, UnicodeError):
         # A failed hint must not invalidate the device or DNS snapshot.
         return ''

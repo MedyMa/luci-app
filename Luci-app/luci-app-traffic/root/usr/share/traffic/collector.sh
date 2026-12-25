@@ -761,7 +761,7 @@ resolve_rules() {
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
-    local fp previous= second= pending="${ROUND_NAMES:-}" now last
+    local fp previous= second= pending="${ROUND_NAMES:-}" count now last
     ROUND_NAMES=
     ROUND_DNS_LINES=
     if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
@@ -786,11 +786,13 @@ $second"
         printf '%s\n' "$fp" > "$STATE_DIR/catfp" || return 1
         log "catalogue changed, re-resolving known host names"
     fi
-    # Accept only this call's identity result. Recompute against the current
-    # files on catalogue invalidation, cache overflow or an older helper.
+    # A reset hint carries all current hosts, not just unresolved ones.
+    # Re-scan only on invalidation or a missing/incomplete helper result.
+    count=${pending#*:}
+    count=${count#reset:}
     if [ "${pending#*:}" = "$pending" ] || ! summary_uint "${pending%%:*}" ||
-       ! summary_uint "${pending#*:}" ||
-       { [ "${pending#*:}" != 0 ] && [ ! -s "$STATE_DIR/newhosts.txt" ]; }; then
+       ! summary_uint "$count" ||
+       { [ "$count" != 0 ] && [ ! -s "$STATE_DIR/newhosts.txt" ]; }; then
         : > "$STATE_DIR/newhosts.txt" || return 1
         pending=$(awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" -v out="$STATE_DIR/newhosts.txt" '
             BEGIN {
