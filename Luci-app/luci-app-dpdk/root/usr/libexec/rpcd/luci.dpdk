@@ -22,6 +22,7 @@ CLIENT_LIMIT = 128 * 1024  # 1024 local IPv6 rows, sizes and sample metadata
 PREFERENCE = '/etc/dpdk-monitor'
 LOCK = '/var/lock/dpdk.lock'
 RESTORE_WAIT = 60
+SOURCE_GRACE = 15
 METHODS = {key: {} for key in ('status', 'snapshot', 'start', 'stop', 'probe')}
 METHODS['status'] = {'history': False}
 METHODS['monitor'] = {'source': ''}
@@ -543,6 +544,7 @@ def restore():
                 time.sleep(.5)
                 continue
             if time.monotonic() < end and saved_source() == key:
+                print(f'dpdk monitor: requesting saved {key} monitor restore', file=sys.stderr)
                 call('monitor', {'source': key})
         return
 
@@ -1577,6 +1579,45 @@ def sample_deadline(load, load_at):
     return int((load_at + 5) * 1_000_000_000)
 
 
+def wait_for_source(key, stopping):
+    """Pause an established monitor across a brief link/netifd outage."""
+    deadline = time.monotonic() + SOURCE_GRACE
+    print(f'dpdk monitor: {key} unavailable, pausing sampling', file=sys.stderr)
+    # Do not let a recent pre-outage sample reappear as soon as the link is up.
+    # Never block a concurrent stop on the RPC lock.
+    with open(LOCK, 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            if not stopping() and sample(os.getpid()):
+                for path in (SAMPLE, SAMPLE + '.clients'):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+    while not stopping() and time.monotonic() < deadline:
+        for _ in range(10):
+            if stopping():
+                return None
+            time.sleep(0.1)
+        if stopping() or time.monotonic() >= deadline:
+            break
+        try:
+            owned = service() == ('monitor', os.getpid()) and saved_source() == key
+            if not owned or pair_active() or dma_reserved() or stopping():
+                return None
+            current = get_source(key)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if time.monotonic() < deadline:
+            return current
+    if not stopping():
+        print(f'dpdk monitor: {key} recovery timed out', file=sys.stderr)
+    return None
+
+
 def monitor_loop(key):
     import signal
     stopping = False
@@ -1597,9 +1638,27 @@ def monitor_loop(key):
     prefix = [IP, 'netns', 'exec', 'dpdklab'] if key == MIRROR else []
     try:
         while not stopping:
-            current = get_source(key)
+            resumed = False
+            try:
+                current = get_source(key)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Never retry first activation, isolated mirror or sampler faults.
+                if first or key == MIRROR:
+                    raise
+                current = wait_for_source(key, lambda: stopping)
+                if not current:
+                    break
+                resumed = True
+            if stopping:
+                break
             if (current['name'], current['index']) != (row['name'], row['index']):
-                raise ValueError
+                raise ValueError('monitor source changed')
+            if resumed:
+                # Reacquire load and reject queued probes from before the gap.
+                # Keep the hardware cooldown guard across the pause.
+                session = os.urandom(16).hex()
+                load = load_at = None
+                print(f'dpdk monitor: {key} restored, resuming sampling', file=sys.stderr)
             before = returns()
             # A sample can outlast the stop RPC. Reap only our own child,
             # including when procd signals us during process creation.
@@ -1783,6 +1842,8 @@ def monitor_loop(key):
                     os.replace(tmp, SAMPLE)
                     remember(key)
                 first = False
+                print(f"dpdk monitor: {key} started on {row['name']} ifindex={row['index']} pid={os.getpid()}",
+                      file=sys.stderr)
             else:
                 os.replace(tmp, SAMPLE)
             pause = 30 if slow else 10
