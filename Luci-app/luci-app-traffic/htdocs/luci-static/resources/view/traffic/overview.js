@@ -2244,9 +2244,9 @@ return view.extend({
 		// from DPDK frame counts, firmware readiness or a five-core average.
 		var cx = s.evidence && s.evidence.classifier;
 		if (!warn && age >= 0 && cx && typeof cx.state === 'string' &&
+		    cx.state !== 'boot_approval_required' &&
 		    (cx.state === 'verified' || (this.lastTops && this.lastTops.present))) {
 			var reason = {
-				boot_approval_required: _('Approval required for this boot'),
 				root_unconfirmed: _('Persistent root unconfirmed'),
 				no_sample: _('No eligible connections'),
 				incomplete: _('Incomplete connection snapshot'),

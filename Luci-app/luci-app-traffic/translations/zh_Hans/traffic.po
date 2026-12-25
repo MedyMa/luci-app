@@ -833,9 +833,6 @@ msgstr "已降低采样频率"
 msgid "Traffic classification"
 msgstr "流量分类"
 
-msgid "Approval required for this boot"
-msgstr "本次启动尚未授权"
-
 msgid "Persistent root unconfirmed"
 msgstr "持久化根文件系统未确认"
 
