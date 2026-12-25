@@ -27,10 +27,10 @@ function fits(total,sw,ppe) {
 }
 # Keep source attribution strictly inside CT. A late PPE write belongs to
 # the window that received the credit. A missing proof is never software.
-function split_credit(    prior,x,s1,s2,h1,h2,good) {
+function split_credit(valid_id,    prior,x,s1,s2,h1,h2,good) {
     sw1=sw2=hw1=hw2=0
     if(!fields_src && !(key in tags))return
-    if(fields_src!=5 || srcver!="1" || nids!=1 || nzones>1 || id=="0" || !dec(id) ||
+    if(fields_src!=5 || srcver!="1" || nids!=1 || nzones>1 || id=="0" || !valid_id ||
        nt!=2 || npt!=2 || !fits(b1,so,ho) || !fits(b2,sr,hr) || stale) {
         delete tags[key]; rejected++; return
     }
@@ -68,17 +68,23 @@ function source_status(    coverage) {
 function closed_key() {
     return id "|" $1 "|" $4 "|" src "|" dst "|" zone "|" (($4==6 || $4==17)?sport "|" dport:"|")
 }
-function restore_closed(n,    i,v,t) {
+function restore_closed(n,    i,v,t,row,pos,key,cut,stamp) {
     if(have_cursor) { bad=1; return }
     cursor=f[2]+0; have_cursor=1
     closed_line=line; oldest=cursor
     for(i=3;i<=n;i++) {
-        if(i>4098 || split(f[i],v,"|")!=9 || !dec(v[1]) || !dec(v[2]) ||
-           v[1]+0>cursor || cursor-v[1]>=4096 || !proto_num(v[4])) { bad=1; return }
-        t="id:" v[2]
-        if(t in retired) { bad=1; return }
-        retired[t]=substr(f[i],length(v[1])+2); closed_at[t]=v[1]+0
-        if(closed_at[t]<oldest)oldest=closed_at[t]
+        if(i>4098) { bad=1; return }
+        # Retain the identity verbatim. Only the sequence and ID need to be
+        # extracted from common TCP/UDP rows, even with a full terminal ring.
+        row=f[i]; pos=index(row,"|"); key=substr(row,pos+1); cut=index(key,"|")
+        if(pos>20 || cut>20 || row !~ /^[1-9][0-9]*[|][1-9][0-9]*[|]ipv[46][|](6|17)[|][^|]*[|][^|]*[|][^|]*[|][^|]*[|][^|]*$/) {
+            # Includes 20-digit u64 values, zero and less common protocols.
+            if(split(row,v,"|")!=9 || !dec(v[1]) || !dec(v[2]) || !proto_num(v[4])) { bad=1; return }
+        }
+        stamp=substr(row,1,pos-1)+0; t="id:" substr(key,1,cut-1)
+        if(stamp>cursor || cursor-stamp>=4096 || (t in retired)) { bad=1; return }
+        retired[t]=key; closed_at[t]=stamp
+        if(stamp<oldest)oldest=stamp
     }
 }
 function save_closed(    current,t,bound,forgotten) {
@@ -186,11 +192,17 @@ function save(k,    confirmed,extra) {
     printf "%s\t%s\t%s\t%s\t%s\t%.0f\t%.0f\t%s%s\n",k,prev1[k],prev2[k],pp1[k],pp2[k],when[k],activity[k],oldmode[k],extra > newst
     saved++
 }
+function track(kind,list,    n,j,names) {
+    n=split(list,names," ")
+    for(j=1;j<=n;j++)tracked[names[j]]=kind
+}
 BEGIN {
     # Ignore unrelated proc tokens without walking the entire decoder.
     # Bare names of known fields still go through malformed-input checks.
-    fields=split("src dst sport dport bytes packets bytes_total packets_total traffic_id zone zone-orig ct_src sw_orig sw_reply ppe_orig ppe_reply closed_seq",names," ")
-    for(i=1;i<=fields;i++)tracked[names[i]]=1
+    track("tuple","src dst sport dport")
+    track("counter","bytes packets bytes_total packets_total")
+    track("identity","traffic_id zone zone-orig closed_seq")
+    track("credit","ct_src sw_orig sw_reply ppe_orig ppe_reply")
     lossy["icmp"]=1; lossy["icmpv6"]=58; lossy["gre"]=47
     lossy["dccp"]=33; lossy["sctp"]=132; lossy["udplite"]=136
     protocol["tcp"]=6; protocol["udp"]=17
@@ -277,27 +289,37 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         } else {
             v=""; fields_t=1
         }
-        if(field=="src") { if(src=="")src=v; else rs=v }
-        else if(field=="dst") { if(dst=="")dst=v; else rd=v }
-        else if(field=="sport") { if(sport=="")sport=v; else rsp=v }
-        else if(field=="dport") { if(dport=="")dport=v; else rdp=v }
-        else if(field=="bytes") { nb++; if(!uint(v))malformed=1; if(nb==1)b1=v; else b2=v }
-        else if(field=="packets") { np++; if(!uint(v))malformed=1; if(np==1)p1=v; else p2=v }
-        else if(field=="bytes_total") { nt++; if(!uint(v))malformed=1; if(nt==1)tb1=v; else tb2=v }
-        else if(field=="packets_total") { npt++; if(!uint(v))malformed=1; if(npt==1)tp1=v; else tp2=v }
-        else if(field=="traffic_id") { nids+=fields_t==2?1:2; if(!uint(v))malformed=1; else id=v }
-        else if(field=="zone" || field=="zone-orig") { nzones+=fields_t==2?1:2; if(v!~/^[0-9]+$/||v+0>65535)malformed=1; else { zone=v; dirzone=field=="zone-orig" } }
-        else if(field=="closed_seq") {
-            if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
-            seq=v+0
-        }
-        else {
+        # Route the common fields directly to their decoder. In particular,
+        # late PPE counters need not walk every tuple and identity comparison.
+        kind=tracked[field]
+        if(kind=="tuple") {
+            if(field=="src") { if(src=="")src=v; else rs=v }
+            else if(field=="dst") { if(dst=="")dst=v; else rd=v }
+            else if(field=="sport") { if(sport=="")sport=v; else rsp=v }
+            else { if(dport=="")dport=v; else rdp=v }
+        } else if(kind=="counter") {
+            if(!uint(v))malformed=1
+            if(field=="bytes") { if(++nb==1)b1=v; else b2=v }
+            else if(field=="packets") { if(++np==1)p1=v; else p2=v }
+            else if(field=="bytes_total") { if(++nt==1)tb1=v; else tb2=v }
+            else { if(++npt==1)tp1=v; else tp2=v }
+        } else if(kind=="credit") {
             fields_src+=fields_t==2?1:10
             if(field=="ct_src")srcver=v
             else if(field=="sw_orig")so=v
             else if(field=="sw_reply")sr=v
             else if(field=="ppe_orig")ho=v
             else hr=v
+        } else if(field=="traffic_id") {
+            nids+=fields_t==2?1:2
+            if(!uint(v))malformed=1; else id=v
+        } else if(field=="closed_seq") {
+            if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1
+            seq=v+0
+        } else {
+            nzones+=fields_t==2?1:2
+            if(v!~/^[0-9]+$/||v+0>65535)malformed=1
+            else { zone=v; dirzone=field=="zone-orig" }
         }
     }
     if(nids>1 || nzones>1) { bad=1; next }
@@ -404,8 +426,9 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
             if(!migration)baseline_lost++
         } else { d1=b1+0; d2=b2+0; new_seen++ }
     }
-    split_credit()
-    if(dec(id) && cmp(id,max_id)>0)max_id=id
+    valid_id=dec(id)
+    split_credit(valid_id)
+    if(valid_id && cmp(id,max_id)>0)max_id=id
     if(d1+d2>0) {
         elapsed=(key in when)&&when[key]>0?mono-when[key]:sample_dt
         rate_ok=rate_ok&&elapsed>0&&elapsed<=60000
@@ -490,9 +513,11 @@ END {
     rate="null"
     if(clean && prior_clean && contiguous && sample_dt>0 && sample_dt<=(2*poll_interval+5)*1000) {
         rate=sprintf("%.3f",new_seen*1000/sample_dt)
-        print rate
+        if(!report_rows)print rate
     }
     print "@floor\t" floor_id > newst
+    # Match the legacy flow.state line count including metadata, not just live IDs.
+    if(report_rows)printf "%d:%s\n",saved+5+((ring||have_cursor)?1:0)+(tagged?1:0),(rate=="null"?"":rate)
     for(k in changes)if(changes[k]+replies[k]>0) {
         printf "%s\t%.0f\t%.0f\n",k,changes[k],replies[k] > delta
         # Lockstep companion only for tagged scans. Keep flow.delta ABI at three fields.

@@ -531,6 +531,7 @@ identification_mode() {
 
 identify() {
     local dev result neighbours=
+    ROUND_NAMES=
     WINDOW_DONE=0
     identification_mode
     CFG_QUERYLOG=
@@ -552,12 +553,15 @@ identify() {
     if [ -n "${ROUND_LAN_DEV:-}" ] && [ "$CFG_VETO6" != all ] && [ "${#NEIGH6_SNAPSHOT}" -le 32768 ]; then
         neighbours="dump:$NEIGH6_SNAPSHOT"
     fi
-    if result=$(TRAFFIC_NEIGH6="$neighbours" TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
+    if result=$(TRAFFIC_SCAN_NAMES=1 TRAFFIC_NEIGH6="$neighbours" TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
         timeout 3 python3 -BS "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
         "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" "$@") && [ -n "$result" ]; then
         case "$result" in
             window:*) WINDOW_DONE=1; result=${result#window:} ;;
             failed:*) WINDOW_DONE=failed; result=${result#failed:} ;;
+        esac
+        case "$result" in
+            names:*'|'*) ROUND_NAMES=${result%%|*}; ROUND_NAMES=${ROUND_NAMES#names:}; result=${result#*|} ;;
         esac
         IDENTITY=$result
     else
@@ -757,7 +761,8 @@ resolve_rules() {
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
-    local fp previous= second= pending now last
+    local fp previous= second= pending="${ROUND_NAMES:-}" now last
+    ROUND_NAMES=
     ROUND_DNS_LINES=
     if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
         ROUND_DNS_LINES=0
@@ -773,6 +778,7 @@ resolve_names() {
 $second"
     fi
     if [ "$previous" != "$fp" ]; then
+        pending=
         rm -f "$STATE_DIR/catalog-v1/ready" || return 1
         : > "$STATE_DIR/namemap.tsv"
         printf '0\n' > "$STATE_DIR/nmtime"
@@ -780,10 +786,13 @@ $second"
         printf '%s\n' "$fp" > "$STATE_DIR/catfp" || return 1
         log "catalogue changed, re-resolving known host names"
     fi
-    # Count both files during the lookup. Snapshot order and length alone
-    # cannot establish whether a new name arrived.
-    : > "$STATE_DIR/newhosts.txt" || return 1
-    pending=$(awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" -v out="$STATE_DIR/newhosts.txt" '
+    # Accept only this call's identity result. Recompute against the current
+    # files on catalogue invalidation, cache overflow or an older helper.
+    if [ "${pending#*:}" = "$pending" ] || ! summary_uint "${pending%%:*}" ||
+       ! summary_uint "${pending#*:}" ||
+       { [ "${pending#*:}" != 0 ] && [ ! -s "$STATE_DIR/newhosts.txt" ]; }; then
+        : > "$STATE_DIR/newhosts.txt" || return 1
+        pending=$(awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" -v out="$STATE_DIR/newhosts.txt" '
             BEGIN {
                 while ((getline l < nm) > 0) {
                     if (++rows > 50000) { reset=1; break }
@@ -804,6 +813,7 @@ $second"
                 if (count && close(out)!=0) exit 1
                 printf "%d:%s%d",NR,(reset ? "reset:" : ""),count
             }' "$STATE_DIR/dnsmap.tsv" 2>/dev/null) || return 1
+    fi
     ROUND_DNS_LINES=${pending%%:*}
     pending=${pending#*:}
     case "$pending" in
@@ -841,6 +851,7 @@ poll_ct() {
     CT_CONTIGUOUS=0
     WINDOW_OK=0
     CT_NEW_CPS=
+    ROUND_FLOW_LINES=
     CT_SOURCE_TICK=
     now=$(date +%s)
     mono=0
@@ -871,9 +882,12 @@ poll_ct() {
     if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
         -v sources="$STATE_DIR/flow.sources" -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
         -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
-        -v recent="$recent" -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
+        -v recent="$recent" -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" -v report_rows=1 \
         -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") &&
        mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
+        case "$CT_NEW_CPS" in
+            *:*) ROUND_FLOW_LINES=${CT_NEW_CPS%%:*}; CT_NEW_CPS=${CT_NEW_CPS#*:} ;;
+        esac
         CT_CONTIGUOUS=1
         CT_SOURCE_TICK=$mono
         WINDOW_OK=1
@@ -1969,25 +1983,53 @@ record_sample() {
 # never touches the overlay, because it is written every round.
 # Collapse dual-stack addresses only with an unambiguous current MAC.
 # Never merge by hostname, and do not alter the address-keyed byte ledger.
+DEVICE_AWK='
+    function valid_mac(hw) {
+        return length(hw)==17 && hw!="00:00:00:00:00:00" &&
+            hw ~ /^[0-9a-f][02468ace](:[0-9a-f][0-9a-f])+$/
+    }
+'
 app_clients() {
-    awk -F'\t' -v prev="$1" -v devices="$STATE_DIR/devices.tsv" '
+    # The current-hour and session leaders share the same address/MAC lookup,
+    # but only the hourly ranking subtracts the archived baseline.
+    [ -z "${2:-}" ] || printf '' > "$2" || return 1
+    awk -F'\t' -v prev="$1" -v devices="$STATE_DIR/devices.tsv" -v session="${2:-}" "$DEVICE_AWK"'
         BEGIN {
-            while ((getline l < prev)>0) { split(l,f,"\t"); base[f[1],f[2]]=f[3] }
+            while ((getline l < prev)>0) { split(l,f,"\t"); base[f[1],f[2]]=f[3]; have_base=1 }
             close(prev)
-            while ((getline l < devices)>0) { split(l,f,"\t"); mac[f[1]]=f[2] }
+            while ((getline l < devices)>0)
+                if (split(l,f,"\t")==4 && f[1]!="" && valid_mac(f[2])) mac[f[1]]=f[2]
             close(devices)
         }
         {
-            d=$3-base[$1,$2]
-            if (d<=0) next
+            d=have_base ? $3-base[$1,$2] : $3+0
+            if (d<=0 && (session=="" || $3+0<=0)) next
             key=$1 SUBSEP (($2 in mac)?mac[$2]:$2)
+            if (session!="" && have_base && $3+0>0) {
+                if (!(key in all_bytes)) all_count[$1]++
+                all_bytes[key]+=$3
+                if ($3+0>all_peak[key]) { all_peak[key]=$3+0; all_ip[key]=$2 }
+                if (all_bytes[key]>all_best[$1]) { all_best[$1]=all_bytes[key]; all_who[$1]=key }
+            }
+            if (d<=0) next
             if (!(key in bytes)) count[$1]++
             bytes[key]+=d
             if (d>peak[key]) { peak[key]=d; ip[key]=$2 }
             if (bytes[key]>best[$1]) { best[$1]=bytes[key]; who[$1]=key }
         }
         END {
-            for (app in count) printf "%s\t%.0f\t%.0f\t%s\n",app,count[app],best[app],ip[who[app]]
+            for (app in count) {
+                printf "%s\t%.0f\t%.0f\t%s\n",app,count[app],best[app],ip[who[app]]
+                if (session!="" && !have_base) {
+                    printf "%s\t%.0f\t%.0f\t%s\n",app,count[app],best[app],ip[who[app]] > session
+                    wrote=1
+                }
+            }
+            for (app in all_count) {
+                printf "%s\t%.0f\t%.0f\t%s\n",app,all_count[app],all_best[app],all_ip[all_who[app]] > session
+                wrote=1
+            }
+            if (wrote && close(session)!=0) exit 1
         }' "$STATE_DIR/ac.tsv" 2>/dev/null
 }
 
@@ -2031,7 +2073,7 @@ write_current() {
     mkdir -p "$arch" 2>/dev/null
 
     # Compare each client against the prior hour before selecting the leader.
-    app_clients "$arch/ac.tsv" > "$STATE_DIR/hour.agg" || return 1
+    app_clients "$arch/ac.tsv" "${2:-}" > "$STATE_DIR/hour.agg" || return 1
     awk -F'\t' -v snap="$arch/totals.tsv" -v agg="$STATE_DIR/hour.agg" '
         BEGIN {
             while ((getline l < snap) > 0) {
@@ -2340,9 +2382,19 @@ SUMMARY_AWK='
     }
 '
 
+# Only reuse the aggregation made by a successful publish in this call.
+# Pending rollovers and failed writes must still get a fresh session summary.
+publish_round() {
+    local agg=
+    if [ -n "$2" ] && publish_current "$2" "$STATE_DIR/ac.agg"; then
+        agg="$STATE_DIR/ac.agg"
+    fi
+    write_summary "$1" "$2" "$agg"
+}
+
 write_summary() {
-    local stamp hour flows dnsmap wd wu devices client_bytes pending rounds router
-    local totals="$STATE_DIR/totals.tsv"
+    local stamp hour flows dnsmap wd wu coverage pending rounds router
+    local totals="$STATE_DIR/totals.tsv" acagg="${3:-}"
     [ -f "$totals" ] && [ -r "$totals" ] || totals=/dev/null
     if [ "$#" -eq 0 ]; then
         sample_clock
@@ -2361,43 +2413,18 @@ write_summary() {
     # wc -l, not "grep -c . || echo 0": an empty file makes grep print 0 *and*
     # exit non-zero, so the fallback would append a second 0 and the "field":
     # value would end up spanning two lines, which is not valid JSON.
-    flows=$(wc -l < "$STATE_DIR/flow.state" 2>/dev/null || echo 0)
+    flows=${ROUND_FLOW_LINES:-}
+    summary_uint "$flows" || flows=$(wc -l < "$STATE_DIR/flow.state" 2>/dev/null) || flows=0
+    summary_uint "$flows" || flows=0
     dnsmap=${ROUND_DNS_LINES:-}
-    summary_uint "$dnsmap" || dnsmap=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
+    summary_uint "$dnsmap" || dnsmap=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null) || dnsmap=0
+    summary_uint "$dnsmap" || dnsmap=0
 
-    # Omit both client readings if the ledger cannot be aggregated.
-    devices=
-    # Keep the billing ledger address-keyed. Present a confirmed dual-stack
-    # station once, using its busiest address as a stable display key.
-    : > "$STATE_DIR/device-totals.tsv"
-    devices=$(awk -F'\t' -v devices="$STATE_DIR/devices.tsv" -v out="$STATE_DIR/device-totals.tsv" "$SUMMARY_AWK"'
-        BEGIN {
-            while ((getline l < devices)>0) {
-                split(l,f,"\t"); mac[f[1]]=f[2]
-            }
-            close(devices)
-        }
-        {
-            if (!$1 || !amount($2)) { invalid = 1; next }
-            id=($1 in mac)?mac[$1]:$1
-            total[id]+=$2
-            bytes+=$2
-            if ($2>peak[id]) { primary[id]=$1; peak[id]=$2 }
-        }
-        END {
-            if (invalid) exit 1
-            for (id in total) if (total[id]>0) {
-                printf "%s\t%.0f\n",primary[id],total[id] > out
-                count++
-            }
-            if (count && close(out)!=0) exit 1
-            printf "%d:%.0f",count,bytes
-        }' "$STATE_DIR/clients.tsv" 2>/dev/null) || devices=
-    client_bytes=${devices#*:}
-    devices=${devices%%:*}
-    if ! summary_uint "$devices" || ! summary_uint "$client_bytes"; then
-        devices=; client_bytes=
-        : > "$STATE_DIR/device-totals.tsv"
+    coverage=observed
+    if [ "$ACCT_ON" != 1 ] && [ "${CLIENT_CT_OK:-0}" != 1 ]; then
+        coverage=unavailable
+    elif [ "${CLIENT_LIMITED:-0}" = 1 ]; then
+        coverage=limited
     fi
 
     {
@@ -2412,13 +2439,6 @@ write_summary() {
         printf '"version":"%s"' "$COLLECTOR_VERSION"
         printf ',"identification":"%s","evidence":%s' "$CFG_MODE" "$IDENTITY"
         printf ',"acct":%s' "$ACCT_ON"
-        if [ -z "$devices" ] || { [ "$ACCT_ON" != 1 ] && [ "${CLIENT_CT_OK:-0}" != 1 ]; }; then
-            printf ',"client_coverage":"unavailable"'
-        elif [ "${CLIENT_LIMITED:-0}" = 1 ]; then
-            printf ',"client_coverage":"limited"'
-        else
-            printf ',"client_coverage":"observed"'
-        fi
         # Forcing the nft counters on a router that offloads is the one
         # combination that undercounts silently, so the page is told to say so
         # rather than leaving the reader to notice that the client traffic is
@@ -2462,13 +2482,16 @@ write_summary() {
         # which addresses count as the box itself: shown by the page, and the
         # first thing to look at when a client list seems to have the box in it
         printf ',"self":"%s"' "$(summary_self "$CFG_SELF")"
-        app_clients /dev/null > "$STATE_DIR/ac.agg"
-        printf ',"querylog":"%s","apps":[' "$(json_escape "$CFG_QUERYLOG")"
+        if [ -z "$acagg" ]; then
+            acagg="$STATE_DIR/ac.agg"
+            app_clients /dev/null > "$acagg" || acagg=/dev/null
+        fi
+        printf ',"querylog":"%s"' "$(json_escape "$CFG_QUERYLOG")"
         # Preserve the previous selection order, including ties. Index the
         # maximum in each block so large catalogues need no full rescan per row.
-        awk -F'\t' -v acagg="$STATE_DIR/ac.agg" -v leases="$STATE_DIR/devices.tsv" \
+        awk -F'\t' -v acagg="$acagg" -v leases="$STATE_DIR/devices.tsv" \
             -v top="$CFG_TOP_APPS" -v client_top="$CFG_TOP_CLIENTS" \
-            -v device_file="$STATE_DIR/device-totals.tsv" -v counters="$STATE_DIR/stat.tsv" "$SUMMARY_AWK"'
+            -v clients="$STATE_DIR/clients.tsv" -v coverage="$coverage" -v counters="$STATE_DIR/stat.tsv" "$SUMMARY_AWK$DEVICE_AWK"'
           function best_in(first,last,    p,best) {
               best=first
               for (p=first+1;p<=last;p++) if (val[p]>val[best]) best=p
@@ -2483,9 +2506,26 @@ write_summary() {
               close(acagg)
               # Use the same verified identity snapshot for both lists.
               while ((getline l < leases) > 0) {
-                  if (split(l, f, "\t")==4) lname[f[1]]=f[3]
+                  if (split(l,f,"\t")!=4 || f[1]=="" || !valid_mac(f[2])) continue
+                  lname[f[1]]=f[3]
+                  mac[f[1]]=f[2]
               }
               close(leases)
+              # Keep billing address-keyed. Merge verified dual-stack devices
+              # for display only and retain the busiest address as the label.
+              while ((rc=getline l < clients) > 0) {
+                  split(l,f,"\t")
+                  if (!f[1] || !amount(f[2])) { invalid=1; break }
+                  id=(f[1] in mac)?mac[f[1]]:f[1]
+                  total[id]+=f[2]; bytes+=f[2]
+                  if (f[2]+0>peak[id]) { primary[id]=f[1]; peak[id]=f[2]+0 }
+              }
+              close(clients)
+              if (rc<0 || !amount(sprintf("%.0f",bytes+0))) invalid=1
+              if (!invalid) for (id in total) if (total[id]>0) {
+                  nc++; cip[nc]=primary[id]; cby[nc]=total[id]
+              }
+              printf ",\"client_coverage\":\"%s\",\"apps\":[",(invalid?"unavailable":coverage)
               # The names below are not applications at all.  They are the last
               # resort of the attribution - what the protocol and port alone said
               # about a flow whose destination never got a name - and together they
@@ -2534,12 +2574,7 @@ write_summary() {
               }
               # Reuse the same device names and validated application totals.
               printf "],\"clients\":["
-              n = 0
-              while ((getline l < device_file) > 0) {
-                  if (split(l,f,"\t")!=2 || f[2]+0<=0) continue
-                  n++; cip[n]=f[1]; cby[n]=f[2]+0
-              }
-              close(device_file)
+              n = nc+0
               k = (n < client_top) ? n : client_top
               for (i = 1; i <= k; i++) {
                   m = i
@@ -2558,10 +2593,9 @@ write_summary() {
                   printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", counts[1],counts[2],counts[3],counts[4]
               }
               close(counters)
+              if (!invalid) printf ",\"client_bytes\":%.0f,\"client_count\":%d",bytes+0,nc+0
           }' "$totals" 2>/dev/null || return 1
-        [ -z "$client_bytes" ] || printf ',"client_bytes":%s' "$client_bytes"
         printf ',"router":%s' "$router"
-        [ -z "$devices" ] || printf ',"client_count":%s' "$devices"
         printf '}}\n'
     } > "$STATE_DIR/summary.json.new" 2>/dev/null \
         && mv -f "$STATE_DIR/summary.json.new" "$STATE_DIR/summary.json"
@@ -2618,9 +2652,8 @@ collect_rounds() {
     sample_clock
     if [ -n "$SAMPLE_HOUR" ]; then
         [ -f "$STATE_DIR/hour" ] || printf '%s\n' "$SAMPLE_HOUR" > "$STATE_DIR/hour"
-        publish_current "$SAMPLE_HOUR"
     fi
-    write_summary "$SAMPLE_AT" "$SAMPLE_HOUR"
+    publish_round "$SAMPLE_AT" "$SAMPLE_HOUR"
 
     local hour last_hour now retry=0
     # A reload continues the same state. Restarting this counter at 1
@@ -2689,8 +2722,7 @@ collect_rounds() {
         fi
         ROUNDS=$(( ${ROUNDS:-0} + 1 ))
         printf '%s\n' "$ROUNDS" > "$STATE_DIR/rounds"
-        [ -z "$hour" ] || publish_current "$hour"
-        write_summary "$now" "$hour"
+        publish_round "$now" "$hour"
         # Website fetching is independent of accounting and requires no settings.
         # One asynchronous pass per minute; the runner locks and times out itself.
         if [ "$((now - ${SITE_ICONS_AT:-0}))" -ge 60 ]; then

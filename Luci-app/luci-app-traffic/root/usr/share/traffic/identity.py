@@ -935,7 +935,30 @@ def dual_stack_dns(rows, neighbours, state, conflicts, now):
     return aliases
 
 
-def enrich(directory, mode, dev, agh, log, limit, dump=''):
+def pending_names(directory, scoped, deadline):
+    """Use this round's in-memory DNS keys, never a previous file's row count."""
+    if not scoped or time.monotonic() >= deadline:
+        return ''
+    try:
+        # Only retain candidates from the current snapshot. Keep their order
+        # and let the collector handle oversized caches and catalogue changes.
+        hosts = dict.fromkeys(row[1] for row in scoped if row[1] and row[1] != '-')
+        with open(directory+'/namemap.tsv', encoding='utf-8', newline='\n') as stream:
+            for count, line in enumerate(stream, 1):
+                if count > 50000 or (count % 1024 == 0 and time.monotonic() >= deadline):
+                    return ''
+                hosts.pop(line.partition('\t')[0].rstrip('\n'), None)
+        if time.monotonic() >= deadline:
+            return ''
+        if hosts:
+            write(directory+'/newhosts.txt', ((host,) for host in hosts))
+        return f'names:{len(scoped)}:{len(hosts)}|'
+    except (OSError, UnicodeError):
+        # A failed hint must not invalidate the device or DNS snapshot.
+        return ''
+
+
+def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0):
     os.umask(0o077)
     now = time.time()
     path = directory + '/identity.json'
@@ -1010,7 +1033,8 @@ def enrich(directory, mode, dev, agh, log, limit, dump=''):
     rules = cx0(directory, receipt, guards=(BOOT_GUARD, HARD_FAULT))
     write(directory+'/cx0.tsv', rules)
     write(directory+'/dnsmap.tsv', scoped)
-    return json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':'))
+    hint = pending_names(directory, scoped, scan_until) if scan_until else ''
+    return hint + json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':'))
 
 
 if __name__ == '__main__':
@@ -1019,7 +1043,9 @@ if __name__ == '__main__':
             sys.exit('traffic: guard busy or incomplete, check preserved state before reinstall')
         sys.exit(0)
     started = time.monotonic()
-    receipt = enrich(*sys.argv[1:7], dump=os.environ.pop('TRAFFIC_NEIGH6', ''))
+    # Fall back to the collector scan before the three-second identity timeout.
+    receipt = enrich(*sys.argv[1:7], dump=os.environ.pop('TRAFFIC_NEIGH6', ''),
+                     scan_until=started + 2 if os.environ.get('TRAFFIC_SCAN_NAMES') == '1' else 0)
     prefix = ''
     if len(sys.argv) == 9 and sys.argv[7] == '--idle-window':
         # Leave a full two seconds for the standalone helper if enrichment

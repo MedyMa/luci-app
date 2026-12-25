@@ -767,13 +767,15 @@
 .uf-gw-protect, .uf-gw-trial {
 	display: grid; justify-items: start; gap: 5px; padding-top: 12px; border-top: 1px solid var(--uf-line);
 }
+.uf-settings.uf-gw-protect { position: relative; margin: 0; }
 .uf-gw-message .uf-check { font-size: var(--uf-label-size); font-weight: 500; margin: 0; }
 .uf-gw-message .uf-gw-trial .btn { margin: 0; }
 .uf-gw-samples { background: var(--uf-wash); border-radius: 9px; padding: 12px 14px; font-size: var(--uf-label-size); }
 .uf-gw-sample { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
 .uf-gw-sample + .uf-gw-sample { border-top: 1px solid var(--uf-line); margin-top: 9px; padding-top: 9px; }
 .uf-gw-sample span { text-align: end; color: var(--uf-muted); }
-.uf-gw-sample .uf-gw-ok { color: var(--uf-accent-ink); font-weight: 600; }
+.uf-gw-sample .uf-gw-ok { color: var(--strength-strong-text, color-mix(in srgb, #19af7c 70%, var(--uf-ink))); font-weight: 600; }
+.uf-gw-sample .uf-gw-optional { color: var(--strength-medium-text, color-mix(in srgb, #de9425 70%, var(--uf-ink))); }
 .uf-gw-route {
 	display: flex; align-items: center; justify-content: space-evenly; gap: 8px;
 	border-radius: var(--radius-control, 6px); padding: 12px 8px;

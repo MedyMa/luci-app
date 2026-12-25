@@ -19,6 +19,8 @@ MARKER = "be14_native"
 TRIAL = "be14_native_trial"
 DEVICES = {"ra0", "rai0", "rax0"}
 TIMEOUT = 100
+CHECK_TTL = 180
+REQUIRED = {"index", "v4_proxy", "v4_response"}
 GATEWAY = "/usr/sbin/be14-gateway"
 FORWARD = "/usr/sbin/be14-forward"
 
@@ -30,6 +32,22 @@ def pending():
     if data["expires"] <= time.monotonic():
         return None
     return data
+
+
+def publish(path, data):
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        staged = Path(folder, "pending")
+        fd = os.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out)
+        staged.replace(path)
+
+
+def return_configured():
+    # A legacy or stale UI must not turn a paired return into an unchecked switch.
+    if not Path(GATEWAY).is_file():
+        return False
+    return json.loads(run([GATEWAY, "pair-status"])).get("paired") is not False
 
 
 def snapshot():
@@ -130,34 +148,53 @@ def probe():
     try:
         data = json.loads(run([GATEWAY, "verify-return"]))
         sample = data["sample"]
-        fields = {"index", "v4_proxy", "v4_response"}
-        if "v6_proxy" in sample:
-            fields.update({"v6_proxy", "v6_response"})
         if (
             type(data["connected"]) is bool
-            and set(sample) == fields
-            and all(type(sample[k]) is int and sample[k] >= 0 for k in fields)
+            and isinstance(sample, dict)
+            and all(type(sample[k]) is int and sample[k] >= 0 for k in REQUIRED)
+            and sample["index"] > 0
         ):
-            return data
+            fields = REQUIRED
+            optional = {"v6_proxy", "v6_response"}
+            if all(type(sample.get(k)) is int and sample[k] >= 0 for k in optional):
+                fields = REQUIRED | optional
+            return {"connected": data["connected"], "sample": {k: sample[k] for k in fields}}
     except (KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError):
         pass
     return {"error": "return_unavailable"}
 
 
-def returning(start, state):
+def return_error(start, state, require_traffic=True):
     sample = state.get("sample", {})
-    return (
-        state.get("connected")
-        and sample.keys() == start.keys()
-        and sample["index"] == start["index"]
-        and all(sample[key] >= start[key] for key in start)
-        and any(
-            sample[family + "_proxy"] > start[family + "_proxy"]
-            and sample[family + "_response"] > start[family + "_response"]
-            for family in ("v4", "v6")
-            if family + "_proxy" in start
-        )
-    )
+    if not state.get("connected"):
+        return "return_unavailable"
+    # IPv6 is independent evidence. It may appear, disappear or reset while
+    # IPv4 remains usable on the same interface.
+    if not REQUIRED.issubset(sample) or not REQUIRED.issubset(start):
+        return "return_unavailable"
+    if sample["index"] != start["index"] or any(sample[k] < start[k] for k in REQUIRED):
+        return "return_reset"
+    if require_traffic and any(sample[k] <= start[k] for k in ("v4_proxy", "v4_response")):
+        return "return_unverified_v4"
+    return None
+
+
+def check_window(path, window, state, require_traffic=True):
+    # Once a reset has been observed, later traffic must not make the same
+    # ticket valid again. Keep the trial record available for rollback.
+    if window.get("invalid"):
+        return "return_reset"
+    error = return_error(window.get("seen", window["baseline"]), state, False)
+    if error == "return_reset":
+        window["invalid"] = True
+        publish(path, window)
+    if error or not require_traffic:
+        return error
+    error = return_error(window["baseline"], state)
+    if error and window.get("seen") != state["sample"]:
+        window["seen"] = state["sample"]
+        publish(path, window)
+    return error
 
 
 def confirm(job):
@@ -191,12 +228,10 @@ def confirm(job):
 def transaction(action, revision):
     with locked(blocking=False):
         job = pending()
-        if action in ("confirm", "revert"):
+        if action in ("confirm", "revert", "reconnected"):
             if not job or not secrets.compare_digest(job["token"], revision):
                 return {"error": "expired"}
-            if action == "confirm":
-                if "baseline" in job and not returning(job["baseline"], probe()):
-                    return {"error": "return_unverified"}
+            if action != "revert":
                 enabled, sections, _ = snapshot()
                 if (
                     enabled != job["target"]
@@ -204,6 +239,29 @@ def transaction(action, revision):
                     or time.monotonic() >= job["expires"]
                 ):
                     return {"error": "wait"}
+                if action == "reconnected":
+                    if "baseline" not in job:
+                        return {"error": "conflict"}
+                    # Discard all evidence from before the radios joined br-wan.
+                    # A lost RPC reply must not move this baseline a second time.
+                    if not job.get("reconnected"):
+                        state = probe()
+                        if error := check_window(PENDING, job, state, False):
+                            return {"error": error}
+                        if time.monotonic() >= job["expires"]:
+                            return {"error": "expired"}
+                        job.update(baseline=state["sample"], reconnected=True)
+                        publish(PENDING, job)
+                    if job.get("invalid"):
+                        return {"error": "return_reset"}
+                    return {"ready": True, "baseline": job["baseline"]}
+                if "baseline" in job:
+                    if not job.get("reconnected"):
+                        return {"error": "wait"}
+                    if error := check_window(PENDING, job, probe()):
+                        return {"error": error}
+                elif enabled and return_configured():
+                    return {"error": "protected_required"}
             session = job["session"]
             saved = True
             if action == "confirm":
@@ -217,20 +275,41 @@ def transaction(action, revision):
         if job or wifi.progress(None).get("state") == "working":
             return {"error": "busy"}
         if (
-            action not in ("on", "on-protected", "off")
+            action not in ("on", "on-protected", "off", "prepare")
             or run(["/sbin/uci", "-q", "changes", "wireless"]).strip()
         ):
             return {"error": "conflict"}
         enabled, sections, current = snapshot()
         target = action != "off"
+        check = PENDING.with_suffix(".check")
+        if action == "on-protected":
+            if not check.is_file():
+                return {"error": "return_reset"}
+            trial = json.loads(check.read_text())
+            if not secrets.compare_digest(trial["token"], revision) or time.monotonic() >= trial["expires"]:
+                return {"error": "return_reset"}
+            revision = trial["revision"]
         if target == enabled or current != revision or any(
             TRIAL in row for row in wifi.config_rows().values()
         ):
             return {"error": "conflict"}
+        if action == "on" and return_configured():
+            return {"error": "protected_required"}
+        if action == "prepare":
+            # Keep all three radios on LAN while testing a separate UCG client.
+            check.unlink(missing_ok=True)
+            state = probe()
+            start = state.get("sample", {})
+            if error := return_error(start, state, False):
+                return {"error": error}
+            token = secrets.token_hex(16)
+            publish(check, dict(token=token, revision=current, baseline=start,
+                                expires=time.monotonic() + CHECK_TTL))
+            return {"ticket": token}
         if action == "on-protected":
             state = probe()
-            if not state.get("connected"):
-                return {"error": "return_unavailable"}
+            if error := check_window(check, trial, state):
+                return {"error": error}
         session = {
             "ubus_rpc_session": wifi.ubus("session", "create", {"timeout": TIMEOUT + 50})[
                 "ubus_rpc_session"
@@ -268,10 +347,8 @@ def transaction(action, revision):
             if action == "on-protected":
                 # Re-read just before starting rollback protection. Reject a restarted tunnel.
                 latest = probe()
-                if (
-                    not latest.get("connected")
-                    or latest["sample"]["index"] != state["sample"]["index"]
-                ):
+                if return_error(state["sample"], latest, False) or time.monotonic() >= trial["expires"]:
+                    check.unlink(missing_ok=True)
                     raise ValueError("return tunnel changed")
                 job["baseline"] = latest["sample"]
             if (
@@ -280,13 +357,9 @@ def transaction(action, revision):
             ):
                 raise ValueError("concurrent edit")
             # Publish a complete record immediately before rpcd starts its rollback timer.
-            with tempfile.TemporaryDirectory(dir=PENDING.parent) as folder:
-                staged = Path(folder, "pending")
-                job["expires"] = time.monotonic() + TIMEOUT
-                fd = os.open(staged, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as out:
-                    json.dump(job, out)
-                staged.replace(PENDING)
+            check.unlink(missing_ok=True)
+            job["expires"] = time.monotonic() + TIMEOUT
+            publish(PENDING, job)
             wifi.ubus("uci", "apply", dict(session, rollback=True, timeout=TIMEOUT))
         except Exception:
             PENDING.unlink(missing_ok=True)
@@ -306,6 +379,10 @@ def change(action, value):
         with locked(blocking=False):
             if pending():
                 return {"error": "busy"}
+            if action != "server":
+                if any(row.get(MARKER) == "lan" for row in wifi.config_rows().values()):
+                    return {"error": "restore_lan"}
+                PENDING.with_suffix(".check").unlink(missing_ok=True)
             return json.loads(run([GATEWAY, action], input=value.encode()))
     try:
         return transaction(action, value)

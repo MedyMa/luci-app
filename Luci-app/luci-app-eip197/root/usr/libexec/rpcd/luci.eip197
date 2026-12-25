@@ -538,14 +538,10 @@ def tx(mode, boot=False, missing=None):
     return ''
 
 
-def vision_preference(committed=False, key="vision"):
+def vision_preference(key="vision"):
     import subprocess
     try:
-        if committed:
-            value = subprocess.check_output(['/sbin/uci', '-q', 'get', '/etc/config/eip197.main.' + key],
-                                            timeout=.5).decode().strip()
-        else:
-            value = uci('get', 'eip197.main.' + key)
+        value = uci('get', 'eip197.main.' + key)
         return value if value in (PAIR_MODES if key in ('mihomo', 'xray') else VISION_MODES) else None
     except subprocess.CalledProcessError:
         return 'off off' if key in ('mihomo', 'xray') else 'off'  # Older configs omit optional policies.
@@ -705,22 +701,35 @@ def run_locked(action, data, missing=None):
 
 
 def saved_preferences():
-    """Use an absolute UCI package path to exclude uncommitted delta files."""
+    """Read the committed section once, including optional application policies."""
     import subprocess
     try:
         st = os.stat('/etc/config/eip197')
         if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= 16384:
-            return None
-        values = subprocess.run(
-            ['/sbin/uci', '-q', 'batch'], check=True, timeout=0.5,
-            input=b'get /etc/config/eip197.main.mode\nget /etc/config/eip197.main.tx_mode\n',
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-        mode, tx_mode = values.decode('ascii').splitlines()
-        if mode in ('auto', 'cpu') and tx_mode in TX_MODES:
-            return {'mode': mode, 'tx_mode': tx_mode}
+            return {}
+        # Absolute path excludes staged changes. Named options cannot shift
+        # position when an older installation omits one of the policies.
+        lines = subprocess.check_output(
+            ['/sbin/uci', '-q', '-X', 'show', '/etc/config/eip197.main'],
+            timeout=.5, stderr=subprocess.DEVNULL).decode().splitlines()
+        if not lines:
+            return {}
+        section, _, kind = lines[0].partition('=')
+        if section not in ('eip197.main', '/etc/config/eip197.main') or not kind:
+            return {}
+        choices = {'mode': ('auto', 'cpu'), 'tx_mode': TX_MODES, 'vision': VISION_MODES,
+                   'mihomo': PAIR_MODES, 'xray': PAIR_MODES}
+        values = {'vision': 'off', 'mihomo': 'off off', 'xray': 'off off'}
+        for line in lines[1:]:
+            if not line.startswith(section + '.'):
+                return {}
+            key, _, raw = line[len(section)+1:].partition('=')
+            if key in choices:
+                # Accept only the exact quoted scalars emitted by uci show.
+                values[key] = next((v for v in choices[key] if raw == "'" + v + "'"), None)
+        return values
     except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return None
+        return {}
 
 
 def core_present():
@@ -762,21 +771,15 @@ def diagnostic_status(include_history):
         if read(PARAM + 'prefer_hw') != expected or sampler_epoch() != result['epoch']:
             return dict(ok=False, error='changed')
         result['history'] = rows
-    import subprocess
     result['vision_mode'] = vision_mode()
     result['vision_stats'] = vision_stats()
-    try:
-        result['vision_saved'] = vision_preference(committed=True)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        result['vision_saved'] = None
+    result['vision_saved'] = saved.get('vision')
     for key in ('mihomo', 'xray'):
         result[key + '_mode'] = pair_mode(key)
         result[key + '_stats'] = pair_stats(key)
-        try:
-            result[key + '_saved'] = vision_preference(committed=True, key=key)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            result[key + '_saved'] = None
-    result['saved'] = saved
+        result[key + '_saved'] = saved.get(key)
+    result['saved'] = ({'mode': saved['mode'], 'tx_mode': saved['tx_mode']}
+                       if saved.get('mode') and saved.get('tx_mode') else None)
     result['core_present'] = present
     result['sample_age_ms'] = time.monotonic_ns() // 1000000 - result['sampled']
     return result

@@ -917,8 +917,8 @@ msgstr "断线保护"
 msgid "Block matching traffic if the VPN drops. Unmatched traffic can still go direct."
 msgstr "开启后，隧道中断时阻止匹配的流量直连。未匹配的流量仍可直连。"
 
-msgid "Play a video and check the client in UniFi Flows. The outbound interface should be the VPN client. A handshake alone does not confirm routing."
-msgstr "播放视频后，在 UniFi「流量」中查看该终端的出接口，应为所选 VPN 客户端。仅握手成功无法确认策略生效。"
+msgid "Check IPv4 VPN egress in UniFi Flows. Route IPv6 through the VPN only when IPv6 return is available."
+msgstr "请在 UniFi Flows 核对 IPv4 的 VPN 出口。确认 IPv6 回送可用后，再把 IPv6 加入 VPN 策略。"
 
 msgid "Pair WireGuard"
 msgstr "配对 WireGuard"
@@ -986,11 +986,11 @@ msgstr "配置测试 Wi-Fi"
 msgid "Check again"
 msgstr "重新检测"
 
-msgid "Route one device through the VPN on the UCG. Start a new video on that device, then check again."
-msgstr "在 UCG 上将一台设备的流量送入 VPN。用这台设备打开新视频，再点「重新检测」。"
+msgid "Start a new proxied IPv4 connection on a UCG test device, then check again. IPv6 is optional."
+msgstr "请在接入 UCG 的测试设备上发起新的 IPv4 代理连接，再点「重新检测」。IPv6 可选。"
 
-msgid "Counters are shared by all tunnel clients. Confirm playback and the VPN egress for this device in UniFi Flows."
-msgstr "结果汇总了隧道内所有设备的流量。请确认视频能播放，并在 UniFi 流量记录中核对这台设备的出口是否为 VPN。"
+msgid "Tunnel counters are shared. Check the device in UniFi Flows. The switch will recheck IPv4 traffic."
+msgstr "隧道计数由所有设备共享。请在 UniFi Flows 核对设备出口，切换时会重新验证 IPv4 流量。"
 
 msgid "Only the selected band may briefly reconnect."
 msgstr "应用设置时，所选频段的设备可能会短暂重连。"
@@ -1007,17 +1007,47 @@ msgstr "已收到请求，等待回包"
 msgid "Waiting for new proxy traffic"
 msgstr "等待新的代理流量"
 
-msgid "I verified playback on the reconnected device."
-msgstr "已在重连后的设备上确认视频能播放"
+msgid "I confirmed IPv4 VPN egress for this device in UniFi Flows."
+msgstr "我已在 UniFi Flows 确认该设备的 IPv4 走 VPN。"
 
-msgid "No new two-way proxy traffic detected. Check the UCG route or revert now."
-msgstr "尚未检测到新增的双向代理流量。请检查 UCG 策略，或立即回退。"
+msgid "IPv4 verified on the tunnel. Check this device before keeping changes."
+msgstr "隧道已检测到 IPv4 回送。请核对本机出口后保留更改。"
+
+msgid "Start a new proxied IPv4 connection on the reconnected device. Tunnel counters are shared."
+msgstr "请在重连设备上发起新的 IPv4 代理连接。隧道计数由所有设备共享。"
+
+msgid "No new two-way IPv4 proxy traffic. Check the IPv4 VPN route and retry."
+msgstr "未检测到新增的 IPv4 双向代理流量。请核对 IPv4 的 VPN 路由后重试。"
+
+msgid "Return unavailable"
+msgstr "回送暂不可用"
+
+msgid "Return not configured"
+msgstr "未配置回送"
+
+msgid "Unverified · optional"
+msgstr "未验证 · 不影响切换"
+
+msgid "IPv6 return is optional. Depending on UCG policy, IPv6 may go direct or be blocked."
+msgstr "IPv6 回送可选。回送不可用时，IPv6 可能直连或被阻断，取决于 UCG 策略。"
+
+msgid "Restore R4 LAN before changing the return tunnel."
+msgstr "调整回送隧道前，请先将三个主 Wi-Fi 恢复到 R4 LAN。"
+
+msgid "PassWall is paired. Refresh and verify IPv4 return before switching."
+msgstr "PassWall 已配对。请刷新页面并验证 IPv4 回送后再切换。"
+
+msgid "The tunnel or verification window changed. Cancel or revert, then start again."
+msgstr "隧道、计数或验证时限已变化。请取消或回退后重新验证。"
 
 msgid "Protect PassWall access"
 msgstr "保护 PassWall 访问"
 
-msgid "Requires a working tunnel. Verify video playback and two-way proxy traffic before keeping changes."
-msgstr "切换前检查隧道，切换后需确认视频可播放且代理有双向流量。"
+msgid "Start a new proxied IPv4 connection on a UCG test device within 3 minutes. IPv6 verification is optional."
+msgstr "请在 3 分钟内用接入 UCG 的测试设备发起新的 IPv4 代理连接。IPv6 未通过验证也可切换。"
+
+msgid "Pair a return tunnel first to protect PassWall access."
+msgstr "要保留 PassWall 分流，请先配对回送隧道。"
 
 msgid "Switch without checking PassWall. Sites that depend on it may be unavailable."
 msgstr "将跳过 PassWall 检查。依赖代理的网站可能无法访问。"

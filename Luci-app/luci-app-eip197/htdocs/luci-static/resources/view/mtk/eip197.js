@@ -536,7 +536,7 @@ return view.extend({
 					if (!result.ok) throw new Error(messages[result.error]||app+' 策略切换失败');
 					miSelected=false;
 				} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
-				finally { busy=false; reading=false; await refresh(true); controls(); }
+				finally { await readback(); }
 			};
 			function update(s) {
 				if (!miSelected) [miTrojan.value,miVision.value]=miValid(s[key+'_mode'])?s[key+'_mode'].split(' '):['',''];
@@ -611,7 +611,7 @@ return view.extend({
 		});
 		openclash.hidden=true;
 		const root = E('section',{'class':'ei-page','aria-label':'EIP-197'},[
-			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r39'}),
+			E('link',{rel:'stylesheet',href:L.resource('view/mtk/eip197.css')+'?v=1.0-r41'}),
 			div('ei-overview',[
 				div('ei-id',[E('span',{'class':'ei-chip','aria-hidden':'true'}),div('',[E('h2',{},'EIP-197'),E('small',{},'MT7988 · AES-GCM')])]),
 				div('ei-head-state',[field('updated','small'),field('actual','span'),info('ei-about','关于 EIP-197','就绪表示自检通过。速率需两次采样，不含 IPsec。')])
@@ -712,7 +712,7 @@ return view.extend({
 		// The slow snapshot and the fast rates have separate lifetimes. Use
 		// router monotonic time for deltas, browser monotonic time for expiry.
 		let fullStart, rateStart, lastGood, lastSample, fullStamp, readingRate=false, revision=0;
-		let mounted=false;
+		let mounted=false, rateSource, missedRate=false, retryOnce=false, historyAfter=0;
 		const stamp=()=>new Date().toLocaleTimeString('zh-CN',{hour12:false});
 		const rateText=when=>'速率接收 '+when+'　加密 / 解密 '+cells.encrypt.textContent+' / '+cells.decrypt.textContent;
 		function showSnapshot() {
@@ -761,25 +761,40 @@ return view.extend({
 		// Never renew its timestamps or enable writes before a full readback.
 		function interrupted(reason) {
 			checkAge();
-			if (!current) return failed(reason);
+			if (!current) {
+				if (!rateSource) failed(reason);
+				return;
+			}
+			// Borrow a fast tick for diagnostics only when both reads failed.
+			if (!retrying) retryOnce=missedRate || !rateSource;
 			retrying=true;
 			cells.actual.textContent='正在重试';
 			cells.actual.className='ei-pill ei-warn';
 			cells.fresh.textContent=reason+' · 状态接收 '+fullStamp;
-			note.textContent='暂时保留上次读数，等待新的状态确认。';
+			note.textContent='诊断状态正在重试，策略操作已暂停。';
 			controls();
 		}
-		function failed(reason) {
-			retrying=false;
+		function failed(reason,expired=false) {
+			// Only a timeout can retain the last verified rate scope. Invalid
+			// replies, changes of driver or mode and failed writes invalidate it.
+			const keep=expired && rateSource;
+			retrying=retryOnce=false;
 			current=null;
-			revision++;
-			measure({});
-			for (const cell of Object.values(cells)) cell.textContent='—';
+			if (!keep) {
+				rateSource=null;
+				missedRate=false;
+				revision++;
+				measure({});
+			}
+			for (const [key,cell] of Object.entries(cells)) {
+				if (keep && ['encrypt','decrypt','peak','updated'].includes(key)) continue;
+				cell.textContent='—';
+			}
 			for (const node of [cells.sbBadge,cells.xray_miBadge,cells.mihomo_miBadge]) tag(node,'未知',false);
-			cells.actual.textContent='读取失败';
+			cells.actual.textContent=keep?'诊断重试中':'读取失败';
 			cells.actual.className='ei-pill ei-warn';
 			cells.fresh.textContent=reason;
-			clearRates('当前速率缺测');
+			if (!keep) clearRates('当前速率缺测');
 			showDiagnostics('诊断数据暂不可用，等待刷新。');
 			note.textContent='状态不可用，稍后自动重试。';
 			showSnapshot();
@@ -788,41 +803,52 @@ return view.extend({
 		function rateMissing(reason) {
 			showSnapshot();
 			clearRates('速率暂缺');
-			badge(current,null);
+			if (current && !retrying) badge(current,null);
+			else cells.updated.textContent='—';
 			cells.fresh.textContent=reason+' · 状态接收 '+fullStamp;
 		}
 		function checkAge() {
-			if (!current || busy) return;
+			if (busy) return;
 			const now=performance.now();
-			if (now<fullStart || now<rateStart || now-fullStart>=10000) failed('状态已过期');
-			else if (current.state==='ready' && current.mode && now-rateStart>=3000)
+			if ((current || rateSource) && (now<fullStart || now<rateStart)) return failed('本机时钟已变化');
+			if (current && now-fullStart>=10000) failed('诊断状态已过期',true);
+			if (rateSource && now-rateStart>=3000)
 				rateMissing('速率已过期，等待新样本');
 		}
 		async function live() {
+			if (!mounted) return;
 			if (!root.isConnected) return detach();
 			if (document.hidden || busy) return;
 			checkAge();
-			if (retrying) return refresh();
-			const s=current, id=generation, rev=revision;
-			if (readingRate || !s?.loaded || !isEpoch(s.epoch) || !s.mode || s.state!=='ready') return;
+			// Retry once early, then leave subsequent retries to the full poll.
+			// Never run a slow diagnostic request on every one-second tick.
+			if (retryOnce && !reading && (missedRate || !rateSource)) {
+				retryOnce=false;
+				return refresh();
+			}
+			const s=rateSource, id=generation, rev=revision;
+			if (readingRate || !s) return;
 			const start=performance.now();
 			readingRate=true;
 			try {
 				let d;
 				try { d=await bounded(getRate(),1800); }
 				catch (_) {
-					if (!busy && id===generation && rev===revision && s===current && root.isConnected && !document.hidden)
+					if (!busy && id===generation && rev===revision && s===rateSource && root.isConnected && !document.hidden) {
+						missedRate=true;
 						checkAge();
+					}
 					return;
 				}
-				if (busy || retrying || id!==generation || rev!==revision || !root.isConnected || document.hidden || s!==current) return;
+				if (busy || id!==generation || rev!==revision || !root.isConnected || document.hidden || s!==rateSource) return;
 				const elapsed=performance.now()-start;
 				if (elapsed<0 || elapsed>=1800 || !d || !isTime(d.sampled) ||
 				    !isCounter(d.tx) || !isCounter(d.rx) || !isCounter(d.pending))
 					return rateMissing('速率刷新失败，等待新样本');
 				if (d.epoch!==s.epoch || d.mode!==s.mode)
 					return failed('驱动代次或模式已变化，等待状态回读');
-				if (performance.now()-fullStart>=10000) return failed('状态已过期');
+				checkAge();
+				if (s!==rateSource) return;
 				if (d.sampled<s.sampled) return rateMissing('采样时间倒退');
 				if (d.sampled===s.sampled) {
 					if (d.tx!==s.tx || d.rx!==s.rx) rateMissing('同一采样时间的计数不一致');
@@ -830,15 +856,19 @@ return view.extend({
 				}
 				// A regular sample can beat the one-shot first-paint poll.
 				clearTimeout(warm);
+				missedRate=retryOnce=false;
 				s.sampled=d.sampled;
 				lastSample={epoch:s.epoch,sampled:d.sampled};
 				s.tx=d.tx; s.rx=d.rx; s.pending=d.pending;
 				rateStart=start;
-				badge(s,draw(s));
+				const activity=draw(s);
+				if (current && !retrying) badge(s,activity);
 				const when=stamp();
-				cells.updated.textContent='更新于 '+when;
-				if (lastGood && cells.encrypt.textContent!=='—') lastGood.rate=rateText(when);
-				snapshot.hidden=true;
+				cells.updated.textContent=(current && !retrying?'更新于 ':'速率更新于 ')+when;
+				if (current && !retrying) {
+					if (lastGood && cells.encrypt.textContent!=='—') lastGood.rate=rateText(when);
+					snapshot.hidden=true;
+				}
 				cells.fresh.textContent='速率接收 '+when+' · 状态接收 '+fullStamp;
 			} finally { readingRate=false; }
 		}
@@ -851,14 +881,18 @@ return view.extend({
 			// Only merge across the same ready driver and policy. Keep the
 			// original diagnostic timestamp for TLS deltas and freshness.
 			const diagnosticsSample=s;
-			const newer=driver && current && lastSample!==prior && s.epoch===current.epoch &&
-				s.state==='ready' && current.state===s.state && s.mode===current.mode &&
-				s.sampled<=current.sampled && (prior?.epoch!==s.epoch || s.sampled>prior.sampled) &&
-				isCounter(s.tx) && isCounter(s.rx) && isCounter(current.tx) && isCounter(current.rx) &&
-				BigInt(s.tx)<=BigInt(current.tx) && BigInt(s.rx)<=BigInt(current.rx) &&
-				(s.sampled<current.sampled || (s.tx===current.tx && s.rx===current.rx));
+			const fast=rateSource;
+			const newer=driver && fast && lastSample!==prior && s.epoch===fast.epoch &&
+				s.state==='ready' && s.mode===fast.mode &&
+				s.sampled<=fast.sampled && (prior?.epoch!==s.epoch || s.sampled>=prior.sampled) &&
+				isCounter(s.tx) && isCounter(s.rx) && isCounter(fast.tx) && isCounter(fast.rx) &&
+				BigInt(s.tx)<=BigInt(fast.tx) && BigInt(s.rx)<=BigInt(fast.rx) &&
+				(s.sampled<fast.sampled || (s.tx===fast.tx && s.rx===fast.rx));
 			if (newer) {
-				s={...s,sampled:current.sampled,tx:current.tx,rx:current.rx,pending:current.pending,history:null};
+				// A duplicate diagnosis must neither renew write access nor erase
+				// an independent, newer rate received while it was in flight.
+				if (prior?.epoch===s.epoch && prior.sampled===s.sampled) return checkAge();
+				s={...s,sampled:fast.sampled,tx:fast.tx,rx:fast.rx,pending:fast.pending,history:null};
 			} else if (driver && lastSample?.epoch===s.epoch && s.sampled<=lastSample.sampled) {
 				if (current && s.sampled===current.sampled && s.mode===current.mode &&
 				    s.state===current.state && s.tx===current.tx && s.rx===current.rx)
@@ -874,13 +908,14 @@ return view.extend({
 			const saved=s.saved;
 			const savedMode=known(modeLabels,saved?.mode)?modeLabels[saved.mode]:'—';
 			const savedPolicy=known(txLabels,saved?.tx_mode)?txLabels[saved.tx_mode]:'—';
-			retrying=false;
+			retrying=retryOnce=missedRate=false;
 			fullStart=Math.min(start,performance.now()-(s.sample_age_ms||0));
 			if (!newer) rateStart=fullStart;
 			s.tlsSampled=diagnosticsSample.sampled;
 			cells.tlsDelta.textContent=tlsCompletions(current,diagnosticsSample,'tls_');
 			cells.tlsRxDelta.textContent=tlsCompletions(current,diagnosticsSample,'tls_rx_');
 			current=s;
+			rateSource=driver && s.state==='ready' && s.mode ? s : null;
 			cores.forEach(c=>c.update(s));
 			tag(cells.sbBadge,s.core_present===true?'运行中':s.core_present===false?'未运行':'未知',s.core_present===true);
 			if (!visionSelected) visionMode.value=known(visionLabels,s.vision_mode)?s.vision_mode:'';
@@ -918,19 +953,36 @@ return view.extend({
 			clearTimeout(warm);
 			reading=true;
 			const prior=lastSample;
-			const id=generation, start=performance.now();
+			const id=generation, rev=revision, start=performance.now();
 			const unavailable=afterWrite ? failed : interrupted;
 			try {
 				const gap=!current || start-fullStart>=10000;
-				const s=await bounded(getStatus(gap || graph.classList.contains('ei-empty')),4000);
+				// A failed history read must not prevent a current-only recovery.
+				const history=start>=historyAfter && (gap || graph.classList.contains('ei-empty'));
+				if (history) historyAfter=start+30000;
+				const s=await bounded(getStatus(history),4000);
 				if (mounted && !root.isConnected) return detach();
-				if (id!==generation || document.hidden) return;
+				if (id!==generation || rev!==revision || document.hidden) return;
 				const elapsed=performance.now()-start;
-				if (elapsed<0 || elapsed>=4000) unavailable('状态响应超时');
+				if (elapsed<0 || elapsed>=4000 || (s?.ok===true && isTime(s.sample_age_ms) && s.sample_age_ms>=4000))
+					unavailable('状态响应超时');
 				else update(s,start,prior);
 			}
-			catch (_) { if (id===generation && !document.hidden && (!mounted || root.isConnected)) unavailable('状态刷新失败'); }
+			catch (_) { if (id===generation && rev===revision && !document.hidden && (!mounted || root.isConnected)) unavailable('状态刷新失败'); }
 			finally { if (id===generation) reading=false; }
+		}
+		function readback() {
+			// A hidden tab can skip refresh() or discard its reply. Only a
+			// fresh full snapshot may re-enable writes and the rate scope.
+			busy=reading=false;
+			retrying=true;
+			retryOnce=missedRate=false;
+			rateSource=null;
+			clearRates('等待策略回读');
+			cells.actual.textContent='等待回读';
+			cells.actual.className='ei-pill ei-warn';
+			controls();
+			return refresh(true);
 		}
 		async function save(load) {
 			if (apply.disabled || busy || !current || (load && current.loaded)) return;
@@ -940,7 +992,7 @@ return view.extend({
 				if(!r.ok) throw new Error(messages[r.error]||'切换失败，请检查系统日志');
 				selected=false;
 			} catch(e) { ui.addNotification(null,E('p',{},e.message),'error'); }
-			finally { busy=false; reading=false; await refresh(true); controls(); }
+			finally { await readback(); }
 		}
 		visionMode.onchange=()=>{ visionSelected=true; controls(); };
 		txMode.onchange=()=>{ txSelected=true; controls(); };
@@ -970,7 +1022,7 @@ return view.extend({
 				}
 			} catch(e) {
 				ui.addNotification(null,E('p',{},(savedTx?'Trojan 已保存。':'')+e.message),'error');
-			} finally { busy=false; reading=false; await refresh(true); controls(); }
+			} finally { await readback(); }
 		};
 		mode.onchange=()=>{ selected=true;controls(); };
 		apply.onclick=()=>{
@@ -991,12 +1043,16 @@ return view.extend({
 			poll.remove?.(live);
 			poll.remove?.(full);
 			document.removeEventListener('visibilitychange',resume);
+			root.ownerDocument?.defaultView?.removeEventListener('pageshow',resume);
+			root.ownerDocument?.defaultView?.removeEventListener('online',resume);
 		}
 		function full() {
+			if (!mounted) return;
 			if (!root.isConnected) return detach();
 			if (!document.hidden) return refresh();
 		}
-		function resume() {
+		function resume(event) {
+			if (event?.type==='pageshow' && !event.persisted) return;
 			if (!root.isConnected) return detach();
 			generation++;
 			reading=false;
@@ -1008,15 +1064,18 @@ return view.extend({
 				return;
 			}
 			checkAge();
-			if (current?.state==='ready') rateMissing('重新获取速率');
+			if (rateSource) rateMissing('重新获取速率');
 			if (poll.active()) refresh();
 		}
 		let warm;
 		return refresh().then(()=>{
-			mounted=true;
+			// LuCI can run the first poll inside add(), before render() returns the root.
 			poll.add(live,1);
 			poll.add(full,3);
+			mounted=true;
 			document.addEventListener('visibilitychange',resume);
+			root.ownerDocument?.defaultView?.addEventListener('pageshow',resume);
+			root.ownerDocument?.defaultView?.addEventListener('online',resume);
 			if (current?.loaded && current.state==='ready' && current.mode && graph.classList.contains('ei-empty'))
 				warm=setTimeout(full,800);
 			return root;
