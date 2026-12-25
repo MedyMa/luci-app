@@ -19,7 +19,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r75' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r77' });
 		stylesheetReady = new Promise(resolve => {
 			const timer = setTimeout(() => {
 				link.onload = link.onerror = null;
@@ -1576,18 +1576,33 @@ function gatewaySettings(reload, back) {
 	function showGuide(event) {
 		const origin = event.currentTarget;
 		closeSettingsHelp(area);
-		const item = (label, message) => div('uf-gw-instruction', [E('strong', {}, t(label)), E('span', {}, t(message))]);
+		const item = (label, value, detail, warning) => div('uf-gw-instruction', [
+			E('strong', {}, t(label)),
+			E('b', {}, t(value)),
+			text(detail),
+			...(warning ? [E('small', { 'class': 'uf-gw-caution' }, t(warning))] : [])
+		]);
 		const guide = div('uf-gw-guide', [
 			text(_('UniFi Network → Settings → Policy Engine → Policy-Based Routes → Create')),
 			div('uf-gw-instructions', [
-				item(_('Interface'), _('Select the WireGuard VPN client paired with this R4.')),
-				item(_('Source'), _('Select individual Wi-Fi clients. Exclude the R4 and the entire Default network.')),
-				item(_('Destination'), _('Route public TCP and UDP traffic for the selected IP families. A single site IP will miss video and CDN connections.')),
-				item(_('DNS'), _('For R4 DNS use 223.5.5.5 or, with dual stack, 2400:3200::1. Include TCP/UDP port 53 in the policy.')),
-				item(_('IPv6'), _('For dual stack, include IPv6 in the UCG route. The UCG must translate the source to the tunnel IPv6 address.')),
-				item(_('Kill Switch'), _('Block matching traffic if the VPN drops. Unmatched traffic can still go direct.'))
+				item(_('Interface'), _('WireGuard client'),
+					_('Select the tunnel paired with this router by its name in UCG.')),
+				item(_('Kill Switch'), _('On (recommended)'),
+					_('If the VPN drops, matching traffic stops. Other traffic can still go direct.')),
+				item(_('Source'), _('Device / Network'),
+					_('Select only the clients that need PassWall, such as your Mac.'),
+					_('Avoid Any, the entire Default network and the R4 itself to prevent routing loops.')),
+				item(_('Destination'), 'Any',
+					_('Let PassWall handle public TCP and UDP traffic, including CDN connections.')),
+				item(_('DNS'), '223.5.5.5',
+					_('For R4 DNS, set this on the client and route TCP/UDP port 53. For dual stack, add 2400:3200::1.')),
+				item(_('IPv6'), _('Optional'),
+					_('Check IPv4 first. Only add IPv6 when return is available and the UCG translates the source to the tunnel IPv6 address.'))
 			]),
-			div('uf-gw-verify', [icon('controller'), E('span', {}, t(_('Check IPv4 VPN egress in UniFi Flows. Route IPv6 through the VPN only when IPv6 return is available.')))])
+			div('uf-gw-verify', [icon('controller'), div('', [
+				E('b', {}, t(_('Check the return path'))),
+				E('span', {}, t(_('Open a new connection on the selected device. In UniFi Flows, check that it uses the R4 VPN. A handshake alone does not confirm the route.')))
+			])])
 		]);
 		const done = btn(_('Back'), 'btn cbi-button', () => {
 			content.parentElement.removeAttribute('aria-label');

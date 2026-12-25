@@ -732,15 +732,23 @@
 	padding-block: 8px; margin-block: -6px -8px; border-top: 1px solid var(--uf-line);
 }
 .uf-gw-actions .btn { margin: 0; }
-#modal_overlay > .uf-settings-dialog.uf-gw-guide-dialog { --uf-dialog-width: 35rem; }
 .uf-gw-guide-dialog > .right:has(> .btn) { display: flex; justify-content: end; }
 .uf-gw-guide { display: grid; gap: 14px; font-size: var(--uf-label-size); line-height: 1.6; overflow-wrap: anywhere; }
 .uf-gw-message .uf-gw-guide > small { color: var(--uf-accent-ink); font-weight: 500; }
-.uf-gw-instruction { display: grid; grid-template-columns: 7rem minmax(0,1fr); gap: 14px; padding-block: 10px; }
+.uf-gw-instruction {
+	display: grid; grid-template-columns: 8.5rem minmax(0,1fr); align-items: baseline;
+	gap: 3px 14px; padding-block: 10px;
+}
 .uf-gw-instruction:first-child { padding-top: 0; }
 .uf-gw-instruction:last-child { padding-bottom: 0; }
 .uf-gw-instruction + .uf-gw-instruction { border-top: 1px solid var(--uf-line); }
 .uf-gw-instruction strong { font-weight: 500; color: var(--uf-muted); }
+.uf-gw-instruction b { font-weight: 600; }
+.uf-gw-instruction small { grid-column: 2; line-height: 1.55; text-wrap: pretty; }
+.uf-gw-instruction .uf-gw-caution { color: var(--warning-text, #a54b09); }
+:is([data-argon-mode=dark],[data-darkmode=true],[data-theme=dark],.dark) .uf-gw-instruction .uf-gw-caution { color: #ffb773; }
+.uf-gw-verify b { display: block; font-weight: 600; margin-bottom: 2px; }
+.uf-gw-verify span { color: var(--uf-muted); }
 .uf-gw-verify {
 	display: grid; grid-template-columns: auto 1fr; gap: 9px; align-items: start; padding: 11px 12px;
 	background: var(--uf-wash); border-radius: 9px; font-size: var(--uf-meta-size);
@@ -764,13 +772,15 @@
 @media (max-width: 510px) {
 	.uf-gw-heading:has(.uf-gw-families:not([hidden])) { flex-wrap: wrap; }
 	.uf-gw-heading .uf-gw-status:has(.uf-gw-families:not([hidden])) { flex: 1 0 calc(100% - 42px); }
-	.uf-gw-instruction { grid-template-columns: minmax(0,1fr); gap: 2px; padding-block: 8px; }
-	.uf-gw-instruction strong { font-size: var(--uf-caption-size); }
+	.uf-gw-instruction { grid-template-columns: 1fr 1fr; gap: 4px 10px; padding-block: 9px; }
+	.uf-gw-instruction b { text-align: end; }
+	.uf-gw-instruction small { grid-column: 1 / -1; }
 }
 
 #modal_overlay > .uf-settings-dialog.uf-gw-dialog {
 	--uf-dialog-width: 32rem; aspect-ratio: auto; height: auto;
 }
+#modal_overlay > .uf-settings-dialog.uf-gw-guide-dialog { --uf-dialog-width: 39rem; }
 .uf-gw-dialog .uf-gw-message {
 	display: grid; gap: 14px; min-height: 0; overflow-y: auto;
 	padding: 18px var(--uf-inset); line-height: 1.65;

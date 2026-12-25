@@ -905,35 +905,56 @@ msgstr "UniFi Network → 设置 → 策略引擎 → 策略路由 → 新建"
 msgid "Interface"
 msgstr "接口 / VPN 隧道"
 
-msgid "Select the WireGuard VPN client paired with this R4."
-msgstr "选择与这台 R4 配对的 WireGuard 客户端。"
+msgid "WireGuard client"
+msgstr "WireGuard 客户端"
+
+msgid "Select the tunnel paired with this router by its name in UCG."
+msgstr "选择与本机配对的隧道，名称以 UCG 设置为准。"
+
+msgid "Kill Switch"
+msgstr "Kill Switch"
+
+msgid "On (recommended)"
+msgstr "建议开启断线保护"
+
+msgid "If the VPN drops, matching traffic stops. Other traffic can still go direct."
+msgstr "隧道断开时，仅阻止匹配此策略的流量直连。"
 
 msgid "Source"
-msgstr "来源设备"
+msgstr "来源 Source"
 
-msgid "Select individual Wi-Fi clients. Exclude the R4 and the entire Default network."
-msgstr "只选需要分流的终端。不要选 R4，也不要选整个 Default 网络。"
+msgid "Device / Network"
+msgstr "设备 / 网络"
+
+msgid "Select only the clients that need PassWall, such as your Mac."
+msgstr "只勾选需要使用 PassWall 的终端，例如 Mac。"
+
+msgid "Avoid Any, the entire Default network and the R4 itself to prevent routing loops."
+msgstr "勿选 Any、整个 Default 网络或 R4，以免回送循环。"
 
 msgid "Destination"
-msgstr "目标地址"
+msgstr "目标 Destination"
 
-msgid "Route public TCP and UDP traffic for the selected IP families. A single site IP will miss video and CDN connections."
-msgstr "回送所选设备的公网流量，涵盖 TCP 和 UDP。只填单个 IP 会漏掉视频和 CDN 连接。"
+msgid "Let PassWall handle public TCP and UDP traffic, including CDN connections."
+msgstr "由 PassWall 分流公网 TCP 和 UDP 流量。"
 
 msgid "DNS"
 msgstr "DNS"
 
-msgid "For R4 DNS use 223.5.5.5 or, with dual stack, 2400:3200::1. Include TCP/UDP port 53 in the policy."
-msgstr "如需 R4 解析，终端使用 223.5.5.5，双栈可加 2400:3200::1。请将 TCP/UDP 53 端口纳入策略。"
+msgid "For R4 DNS, set this on the client and route TCP/UDP port 53. For dual stack, add 2400:3200::1."
+msgstr "如需 R4 解析，终端使用此地址，并将 TCP/UDP 53 端口纳入策略。双栈可加 2400:3200::1。"
 
-msgid "Kill Switch"
-msgstr "断线保护"
+msgid "Optional"
+msgstr "按需开启"
 
-msgid "Block matching traffic if the VPN drops. Unmatched traffic can still go direct."
-msgstr "开启后，隧道中断时阻止匹配的流量直连。未匹配的流量仍可直连。"
+msgid "Check IPv4 first. Only add IPv6 when return is available and the UCG translates the source to the tunnel IPv6 address."
+msgstr "先验证 IPv4。确认 IPv6 回送可用，且 UCG 将源地址转换为隧道 IPv6 地址后，再启用 IPv6 策略。"
 
-msgid "Check IPv4 VPN egress in UniFi Flows. Route IPv6 through the VPN only when IPv6 return is available."
-msgstr "请在 UniFi Flows 核对 IPv4 的 VPN 出口。确认 IPv6 回送可用后，再把 IPv6 加入 VPN 策略。"
+msgid "Check the return path"
+msgstr "验证回送"
+
+msgid "Open a new connection on the selected device. In UniFi Flows, check that it uses the R4 VPN. A handshake alone does not confirm the route."
+msgstr "用所选终端发起新连接，在 UniFi Flows 核对 VPN 出口。仅凭握手无法确认回送成功。"
 
 msgid "Pair WireGuard"
 msgstr "配对 WireGuard"
@@ -976,9 +997,6 @@ msgstr "双栈"
 
 msgid "IPv6"
 msgstr "IPv6"
-
-msgid "For dual stack, include IPv6 in the UCG route. The UCG must translate the source to the tunnel IPv6 address."
-msgstr "双栈需让策略覆盖 IPv6，并确认 UCG 将源地址转换为隧道 IPv6 地址。"
 
 msgid "Check IPv6 uplink, PassWall IPv6 TPROXY and the shared rules before retrying."
 msgstr "请检查 IPv6 上联、PassWall 的 IPv6 透明代理和共享分流规则。"
