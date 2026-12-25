@@ -265,10 +265,10 @@ return view.extend({
 	_aghPollHandles: [],
 	_aghThemeRoot: null,
 	_aghCleanupRegistered: false,
-	_aghOnPageHide: function() { this._aghStopAll(); },
-	_aghOnBeforeUnload: function() { this._aghStopAll(); },
+	_aghOnPageHide: function(event) {
+		if (!event.persisted) this._aghStopAll();
+	},
 	_aghBoundPageHide: null,
-	_aghBoundBeforeUnload: null,
 	_aghBoundVisibility: null,
 
 	_aghStopPoll: function() {
@@ -298,10 +298,6 @@ return view.extend({
 				window.removeEventListener('pagehide', this._aghBoundPageHide);
 				this._aghBoundPageHide = null;
 			}
-			if (this._aghBoundBeforeUnload) {
-				window.removeEventListener('beforeunload', this._aghBoundBeforeUnload);
-				this._aghBoundBeforeUnload = null;
-			}
 		}
 		this._aghCleanupRegistered = false;
 	},
@@ -310,9 +306,7 @@ return view.extend({
 		this._aghCleanupRegistered = true;
 		if (typeof window !== 'undefined') {
 			this._aghBoundPageHide = this._aghOnPageHide.bind(this);
-			this._aghBoundBeforeUnload = this._aghOnBeforeUnload.bind(this);
 			window.addEventListener('pagehide', this._aghBoundPageHide);
-			window.addEventListener('beforeunload', this._aghBoundBeforeUnload);
 		}
 	},
 
@@ -411,6 +405,10 @@ return view.extend({
 			infoValues[3].textContent=yes(s.redirect_compat)?(s.redirect_compat_reason==='passwall2-dns-redirect'?'PassWall2':'PassWall')+' · '+t('Ready','已适配'):t('Standard mode','标准接入');
 			infoValues[3].className=yes(s.redirect_compat)?'agh-ok':'';
 			panelOperation.lastElementChild.href=panelUrl(s);
+			var paths = root.querySelectorAll('.agh-path code');
+			[s.binpath, s.configpath, s.workdir].forEach(function(value, i) {
+				if (paths[i]) paths[i].textContent = text(value, '-');
+			});
 			var checks=root.querySelectorAll('.agh-check');
 			[s.core_ready,s.config_ready,s.workdir_ready].forEach(function(ready,i){
 				var cls=yes(ready)?'agh-ok':'agh-bad';
@@ -457,36 +455,37 @@ return view.extend({
 			}
 		}
 
-		var _pollHandles = this._aghPollHandles;
-		var _view = this;
-		var statusPending = null, statsPending = null;
+		var statusPending = null, statsPending = null, epoch = 0;
 		function refreshStatus() {
-			if(document.hidden)return Promise.resolve();
-			if(statusPending)return statusPending;
-			statusPending=safeCall(callGetStatus(), {}).then(function(s) {
-				status=s; refreshStatusChips(s);
-				if(!yes(s.running))updateStatsCards({ok:false});
-			}).then(function(){statusPending=null;});
+			if (document.hidden || !root.isConnected) return Promise.resolve();
+			if (statusPending) return statusPending;
+			statusPending = safeCall(callGetStatus(), {}).then(function(s) {
+				var changed = yes(status.running) !== yes(s.running) ||
+					status.httpport !== s.httpport || status.binpath !== s.binpath;
+				if (changed) epoch++;
+				var previous = status;
+				status = s;
+				if (previous._rpc_error || s._rpc_error || JSON.stringify(previous) !== JSON.stringify(s)) refreshStatusChips(s);
+				if (changed || !yes(s.running)) updateStatsCards({ ok: false });
+			}).finally(function() { statusPending = null; });
 			return statusPending;
 		}
 		function refreshStats() {
-			if(document.hidden || !yes(status.running))return Promise.resolve();
-			if(statsPending)return statsPending;
-			statsPending=safeCall(callGetStats(), {ok:false}).then(updateStatsCards).then(function(){statsPending=null;});
+			if (document.hidden || !root.isConnected || !yes(status.running)) return Promise.resolve();
+			if (statsPending) return statsPending;
+			var requestEpoch = epoch;
+			statsPending = safeCall(callGetStats(), { ok: false }).then(function(result) {
+				if (epoch === requestEpoch && root.isConnected) updateStatsCards(result);
+			}).finally(function() { statsPending = null; });
 			return statsPending;
 		}
 
-		function startPoll() {
-			_view._aghStopPoll();
-			_pollHandles.length = 0;
-			if (typeof poll !== 'undefined' && poll.add) {
-				_pollHandles.push(poll.add(refreshStatus, 15));
-				_pollHandles.push(poll.add(refreshStats, 10));
-			}
+		// LuCI removes polls by callback identity, not by the result of add().
+		if (typeof poll !== 'undefined' && poll.add) {
+			this._aghPollHandles.push(refreshStatus, refreshStats);
+			poll.add(refreshStatus, 15);
+			poll.add(refreshStats, 10);
 		}
-
-		if (typeof poll !== 'undefined' && poll.add)
-			startPoll();
 		this._aghBoundVisibility=function(){if(!document.hidden)refreshStatus().then(refreshStats);};
 		document.addEventListener('visibilitychange',this._aghBoundVisibility);
 

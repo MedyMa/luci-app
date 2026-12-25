@@ -21,15 +21,10 @@ _has_cmd() {
 	command -v "$1" >/dev/null 2>&1
 }
 
-_port_listen_regex() {
-	local port="$1"
-	is_valid_port "$port" || return 1
-	printf '[:.]%s([[:space:]]|$)\n' "$port"
-}
-
 port_is_listening() {
 	local port="$1" pattern checked
-	pattern=$(_port_listen_regex "$port") || return 1
+	is_valid_port "$port" || return 1
+	pattern="[:.]${port}([[:space:]]|$)"
 	checked=0
 	if _has_cmd ss; then
 		checked=1
@@ -60,76 +55,7 @@ _uci_bool_enabled() {
 	return 1
 }
 
-cache_get() {
-	local file="$1" key="$2"
-	[ -s "$file" ] || return 1
-	awk -F '=' -v key="$key" '$1 == key { value = $2 } END { gsub(/^"|"$/, "", value); if (value != "") print value }' "$file"
-}
-
-scan_cache_dns_port() {
-	local file="$1"
-	[ -s "$file" ] || return 1
-	awk -F '=' '
-		{
-			key = tolower($1)
-		}
-		key ~ /dns/ && key ~ /port/ {
-			value = $2
-			gsub(/^"|"$/, "", value)
-			if (value ~ /^[0-9]+$/ && value >= 1 && value <= 65535 && value != 53) {
-				print value
-				exit
-			}
-		}' "$file"
-}
-
-scan_chain_redirect_port() {
-	local vendor="$1" text port
-	case "$vendor" in
-		passwall2)
-			if command -v nft >/dev/null 2>&1; then
-				text=$(nft list chain inet passwall2 PSW2_DNS 2>/dev/null)
-			fi
-			if [ -z "$text" ] && command -v iptables >/dev/null 2>&1; then
-				text=$(iptables -t nat -S PSW2_DNS 2>/dev/null)
-			fi
-			;;
-		*)
-			if command -v nft >/dev/null 2>&1; then
-				text=$(nft list chain inet passwall PSW_DNS 2>/dev/null)
-			fi
-			if [ -z "$text" ] && command -v iptables >/dev/null 2>&1; then
-				text=$(iptables -t nat -S PSW_DNS 2>/dev/null)
-			fi
-			;;
-	esac
-	port=$(printf '%s\n' "$text" | sed -n \
-		-e 's/.*redirect[[:space:]]\+to[[:space:]]*:\([0-9][0-9]*\).*/\1/p' \
-		-e 's/.*--to-ports[[:space:]]\+\([0-9][0-9]*\).*/\1/p' | head -n 1)
-	is_valid_port "$port" || return 1
-	printf '%s\n' "$port"
-}
-
-detect_front_port() {
-	local vendor="$1" file port
-	case "$vendor" in
-		passwall2) file='/tmp/etc/passwall2/var' ;;
-		*) file='/tmp/etc/passwall/var' ;;
-	esac
-	for port in \
-		"$(cache_get "$file" ACL_default_dns_port 2>/dev/null)" \
-		"$(scan_cache_dns_port "$file" 2>/dev/null)" \
-		"$(scan_chain_redirect_port "$vendor" 2>/dev/null)" \
-		"$(uci -q get "$vendor.@global[0].dns_port" 2>/dev/null)" \
-		"$(uci -q get "$vendor.@global[0].dns_forward_port" 2>/dev/null)"
-	do
-		is_valid_port "$port" && {
-			printf '%s\n' "$port"
-			return 0
-		}
-	done
-	return 1
-}
+. /usr/share/AdGuardHome/passwall_dns.sh
 
 passwall_chain_ready() {
 	if command -v nft >/dev/null 2>&1 && nft list chain inet passwall PSW_DNS >/dev/null 2>&1; then
@@ -151,85 +77,38 @@ passwall2_chain_ready() {
 # GLOBAL_DNSMASQ_CONF points into the system dnsmasq conf-dir.  That is still a
 # state AdGuard Home has to track, otherwise the managed upstream is never
 # re-synced when PassWall switches between the two layouts.
-passwall_dnsmasq_shunt_conf() {
-	case "$1" in
-		passwall2) cache_get /tmp/etc/passwall2/var GLOBAL_DNSMASQ_CONF 2>/dev/null | tail -n 1 ;;
-		*) cache_get /tmp/etc/passwall/var GLOBAL_DNSMASQ_CONF 2>/dev/null | tail -n 1 ;;
-	esac
-}
-
-passwall_dnsmasq_shunt_active() {
-	local conf
-	conf=$(passwall_dnsmasq_shunt_conf "$1" 2>/dev/null)
-	case "$conf" in
-		''|/tmp/etc/passwall/*|/tmp/etc/passwall2/*) return 1 ;;
-	esac
-	# PassWall only stretches the system dnsmasq while its own "DNS 重定向" is
-	# off; with the redirect on the shunt lives in its dedicated instance.
-	case "$1" in
-		passwall2) [ "$(uci -q get passwall2.@global[0].dns_redirect 2>/dev/null)" = '0' ] || return 1 ;;
-		*) [ "$(uci -q get passwall.@global[0].dns_redirect 2>/dev/null)" = '0' ] || return 1 ;;
-	esac
-	case "$1" in
-		passwall2) passwall2_chain_ready ;;
-		*) passwall_chain_ready ;;
-	esac
-}
-
-# Port of the system dnsmasq carrying PassWall's stretched shunt.  It has to be
-# part of the tracked state: uci reports the port dnsmasq was moved to (for
-# example after the exchange mode swapped it), and a port change with the same
-# layout would otherwise go unnoticed and leave AdGuard Home pointing at the
-# previous port.
-passwall_dnsmasq_shunt_port() {
-	local port
-	passwall_dnsmasq_shunt_active "$1" || return 1
-	port=$(uci -q get dhcp.@dnsmasq[0].port 2>/dev/null)
-	[ -n "$port" ] || port='53'
-	is_valid_port "$port" || return 1
-	printf '%s\n' "$port"
-}
-
-# Replicates resolve_redirect_compat_state logic from init.d/AdGuardHome.
-# Checks UCI switch + DNS chain readiness AND that the PassWall DNS front port
-# is actually listening, so a killed/crashed PassWall (leftover UCI switch or
-# nft chain) is treated as down instead of keeping a dead upstream in AGH.
+# Prefer either dedicated front-end before a system dnsmasq shunt, as in init.
+# Check a vendor's chain and shunt layout only once per sample.
 passwall_state() {
-	local enabled dns_redirect port
-
-	enabled=$(uci -q get passwall.@global[0].enabled 2>/dev/null)
-	if _uci_bool_enabled "$enabled"; then
-		dns_redirect=$(uci -q get passwall.@global[0].dns_redirect 2>/dev/null)
-		if [ "$dns_redirect" != '0' ] && passwall_chain_ready; then
-			port=$(detect_front_port passwall 2>/dev/null || true)
-			if is_valid_port "$port" && port_listening_or_unknown "$port"; then
-				printf 'passwall:%s' "$port"
-				return 0
-			fi
+	local vendor enabled dns_redirect port conf shunt
+	for vendor in passwall passwall2; do
+		enabled=$(uci -q get "$vendor.@global[0].enabled" 2>/dev/null)
+		_uci_bool_enabled "$enabled" || continue
+		dns_redirect=$(uci -q get "$vendor.@global[0].dns_redirect" 2>/dev/null)
+		if [ "$dns_redirect" = 0 ]; then
+			conf=$(agh_passwall_cache "$vendor" conf)
+			case "$conf" in
+				''|/tmp/etc/passwall/*|/tmp/etc/passwall2/*) continue ;;
+			esac
 		fi
-		if passwall_dnsmasq_shunt_active passwall; then
-			printf 'passwall:dnsmasq:%s' "$(passwall_dnsmasq_shunt_port passwall 2>/dev/null || printf 'none')"
-			return 0
+		case "$vendor" in
+			passwall) passwall_chain_ready || continue ;;
+			passwall2) passwall2_chain_ready || continue ;;
+		esac
+		if [ "$dns_redirect" = 0 ]; then
+			[ -n "$shunt" ] || shunt=$vendor
+			continue
 		fi
-	fi
-
-	enabled=$(uci -q get passwall2.@global[0].enabled 2>/dev/null)
-	if _uci_bool_enabled "$enabled"; then
-		dns_redirect=$(uci -q get passwall2.@global[0].dns_redirect 2>/dev/null)
-		if [ "$dns_redirect" != '0' ] && passwall2_chain_ready; then
-			port=$(detect_front_port passwall2 2>/dev/null || true)
-			if is_valid_port "$port" && port_listening_or_unknown "$port"; then
-				printf 'passwall2:%s' "$port"
-				return 0
-			fi
-		fi
-		if passwall_dnsmasq_shunt_active passwall2; then
-			printf 'passwall2:dnsmasq:%s' "$(passwall_dnsmasq_shunt_port passwall2 2>/dev/null || printf 'none')"
-			return 0
-		fi
-	fi
-
-	return 1
+		port=$(agh_front_port "$vendor") || continue
+		port_listening_or_unknown "$port" || continue
+		printf '%s:%s' "$vendor" "$port"
+		return 0
+	done
+	[ -n "$shunt" ] || return 1
+	port=$(uci -q get dhcp.@dnsmasq[0].port 2>/dev/null)
+	port=${port:-53}
+	is_valid_port "$port" && port_listening_or_unknown "$port" || port=none
+	printf '%s:dnsmasq:%s' "$shunt" "$port"
 }
 
 # AdGuard Home's DNS port, read from the dns: block of its YAML config.
@@ -264,7 +143,7 @@ agh_redirect_rule_active() {
 	is_valid_port "$port" || return 2
 	if _has_cmd nft; then
 		checked=1
-		pattern=$(printf 'redirect to :%s([[:space:]]|$)\n' "$port")
+		pattern="redirect to :${port}([[:space:]]|$)"
 		nft list chain ip nat PREROUTING 2>/dev/null | grep -Eq "$pattern" && return 0
 		nft list chain ip6 nat PREROUTING 2>/dev/null | grep -Eq "$pattern" && return 0
 	fi
@@ -294,23 +173,21 @@ agh_redirect_rule_active() {
 # real mismatch, so a healthy system is left untouched.
 agh_redirect_needs_repair() {
 	local configpath enabled redirect port rule_state
-	enabled=$(uci -q get "$AGH_CONFIG.enabled" 2>/dev/null)
-	_uci_bool_enabled "$enabled" || return 1
 	# Only the firewall-redirect mode installs rules that can be lost.  An unset
 	# value is NOT this mode: the package default is dnsmasq-upstream.
 	redirect=$(uci -q get "$AGH_CONFIG.redirect" 2>/dev/null)
 	[ "$redirect" = 'redirect' ] || return 1
+	enabled=$(uci -q get "$AGH_CONFIG.enabled" 2>/dev/null)
+	_uci_bool_enabled "$enabled" || return 1
 	configpath=$(uci -q get "$AGH_CONFIG.configpath" 2>/dev/null)
 	[ -n "$configpath" ] || configpath='/etc/config/adGuardConfig/AdGuardHome.yaml'
 	port=$(agh_dns_port "$configpath") || return 1
 	is_valid_port "$port" || return 1
-	# Never repair towards a port that is not listening: that is exactly the
-	# state _do_redirect refuses to create on purpose.  An unverifiable port
-	# state (neither ss nor netstat) is treated as "do not touch".
-	port_is_listening "$port" || return 1
+	# Only scan sockets if the rule is known to be missing. A repair still
+	# requires a confirmed listener (unknown is not enough).
 	agh_redirect_rule_active "$port"
 	rule_state=$?
-	[ "$rule_state" = '1' ]
+	[ "$rule_state" = 1 ] && port_is_listening "$port"
 }
 
 # Re-apply through the init script, throttled.  Each attempt either restores the
@@ -346,17 +223,13 @@ repair_agh_redirect_once() {
 	"$AGH_INIT" do_redirect 1
 }
 
-load_last_state() {
-	[ -f "$LAST_STATE_FILE" ] && cat "$LAST_STATE_FILE" 2>/dev/null
-}
-
 save_state() {
 	printf '%s\n' "$1" > "$LAST_STATE_FILE"
 }
 
 reapply() {
-	logger -t AdGuardHome "passwall watch: state changed, reapplying redirect configuration"
 	if "$AGH_INIT" isrunning >/dev/null 2>&1; then
+		logger -t AdGuardHome "passwall watch: state changed, reapplying redirect configuration"
 		# Verify AGH DNS port before redirecting.
 		# If the router lacks ss/netstat, trust the running process instead of deadlocking.
 		local configpath agh_port listen_state
@@ -366,45 +239,27 @@ reapply() {
 			port_is_listening "$agh_port"
 			listen_state="$?"
 			case "$listen_state" in
-				0|2)
-					"$AGH_INIT" do_redirect 1
-					return 0
-					;;
+				0|2) "$AGH_INIT" do_redirect 1; return $? ;;
 			esac
 			logger -t AdGuardHome "passwall watch: AGH DNS port ${agh_port} not listening yet, deferring redirect"
 			return 1
 		else
 			"$AGH_INIT" do_redirect 1
-			return 0
+			return $?
 		fi
 	fi
-	return 0
+	# procd may still be starting the DNS core. Do not acknowledge a change
+	# that was never applied.
+	return 1
 }
 
-# Initialise persisted state
-if last=$(load_last_state); then
-	# File existed - use its value (may be empty)
-	:
-else
-	# File didn't exist - probe current state
-	if state=$(passwall_state); then
-		last="$state"
-	else
-		last=''
-	fi
-	save_state "$last"
-fi
-
-# Re-apply once after startup. This covers watcher restarts and boot races where
-# PassWall is already in the same state but our bypass/redirect rules are absent.
+# A failed initial apply must be retried even if the persisted state matches.
+# Sample before applying so a transition during apply is seen next tick.
+last=$(passwall_state 2>/dev/null || true)
+retry=1
 if reapply; then
-	if state=$(passwall_state); then
-		save_state "$state"
-		last="$state"
-	else
-		save_state ''
-		last=''
-	fi
+	save_state "$last"
+	retry=0
 fi
 
 # Monitor PassWall state transitions indefinitely. An empty state is valid and
@@ -413,10 +268,13 @@ while :; do
 	sleep 10
 	state=''
 	state=$(passwall_state 2>/dev/null || true)
-	if [ "$state" != "$last" ]; then
+	if [ "$retry" = 1 ] || [ "$state" != "$last" ]; then
 		if reapply; then
-			save_state "${state:-}"
-			last="${state:-}"
+			save_state "$state"
+			last="$state"
+			retry=0
+		else
+			retry=1
 		fi
 	fi
 	# Independent of PassWall transitions: make sure our own port-53 redirect

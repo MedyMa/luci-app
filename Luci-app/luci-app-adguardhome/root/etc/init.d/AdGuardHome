@@ -113,73 +113,7 @@ _uci_bool_enabled() {
 	return 1
 }
 
-passwall_cache_get() {
-	local key="$1"
-	[ -n "$key" ] || return 1
-	[ -s /tmp/etc/passwall/var ] || return 1
-	awk -F '=' -v key="$key" '$1 == key { value = $2 } END { gsub(/^"|"$/, "", value); if (value != "") print value }' /tmp/etc/passwall/var
-}
-
-passwall2_cache_get() {
-	local key="$1"
-	[ -n "$key" ] || return 1
-	[ -s /tmp/etc/passwall2/var ] || return 1
-	awk -F '=' -v key="$key" '$1 == key { value = $2 } END { gsub(/^"|"$/, "", value); if (value != "") print value }' /tmp/etc/passwall2/var
-}
-
-first_valid_port() {
-	local port
-	for port in "$@"; do
-		is_valid_port "$port" || continue
-		printf '%s\n' "$port"
-		return 0
-	done
-	return 1
-}
-
-scan_passwall_cache_dns_port() {
-	local file="$1"
-	[ -s "$file" ] || return 1
-	awk -F '=' '
-		{
-			key = tolower($1)
-		}
-		key ~ /dns/ && key ~ /port/ {
-			value = $2
-			gsub(/^"|"$/, "", value)
-			if (value ~ /^[0-9]+$/ && value >= 1 && value <= 65535 && value != 53) {
-				print value
-				exit
-			}
-		}' "$file"
-}
-
-scan_passwall_chain_redirect_port() {
-	local vendor="$1" text port
-	case "$vendor" in
-		passwall2)
-			if command -v nft >/dev/null 2>&1; then
-				text=$(nft list chain inet passwall2 PSW2_DNS 2>/dev/null)
-			fi
-			if [ -z "$text" ] && command -v iptables >/dev/null 2>&1; then
-				text=$(iptables -t nat -S PSW2_DNS 2>/dev/null)
-			fi
-			;;
-		*)
-			if command -v nft >/dev/null 2>&1; then
-				text=$(nft list chain inet passwall PSW_DNS 2>/dev/null)
-			fi
-			if [ -z "$text" ] && command -v iptables >/dev/null 2>&1; then
-				text=$(iptables -t nat -S PSW_DNS 2>/dev/null)
-			fi
-			;;
-	esac
-	port=$(printf '%s\n' "$text" | sed -n \
-		-e 's/.*redirect[[:space:]]\+to[[:space:]]*:\([0-9][0-9]*\).*/\1/p' \
-		-e 's/.*--to-ports[[:space:]]\+\([0-9][0-9]*\).*/\1/p' | head -n 1)
-	is_valid_port "$port" || return 1
-	printf '%s\n' "$port"
-}
+. "${IPKG_INSTROOT}/usr/share/AdGuardHome/passwall_dns.sh"
 
 passwall_dns_redirect_enabled() {
 	local enabled dns_redirect
@@ -200,29 +134,11 @@ passwall2_dns_redirect_enabled() {
 }
 
 resolve_passwall_dns_front_port() {
-	local port
-	port=$(first_valid_port \
-		"$(passwall_cache_get ACL_default_dns_port 2>/dev/null | tail -n 1)" \
-		"$(scan_passwall_cache_dns_port /tmp/etc/passwall/var 2>/dev/null)" \
-		"$(scan_passwall_chain_redirect_port passwall 2>/dev/null)" \
-		"$(uci -q get passwall.@global[0].dns_port 2>/dev/null)" \
-		"$(uci -q get passwall.@global[0].dns_forward_port 2>/dev/null)" \
-		2>/dev/null)
-	is_valid_port "$port" || return 1
-	printf '%s\n' "$port"
+	agh_front_port passwall
 }
 
 resolve_passwall2_dns_front_port() {
-	local port
-	port=$(first_valid_port \
-		"$(passwall2_cache_get ACL_default_dns_port 2>/dev/null | tail -n 1)" \
-		"$(scan_passwall_cache_dns_port /tmp/etc/passwall2/var 2>/dev/null)" \
-		"$(scan_passwall_chain_redirect_port passwall2 2>/dev/null)" \
-		"$(uci -q get passwall2.@global[0].dns_port 2>/dev/null)" \
-		"$(uci -q get passwall2.@global[0].dns_forward_port 2>/dev/null)" \
-		2>/dev/null)
-	is_valid_port "$port" || return 1
-	printf '%s\n' "$port"
+	agh_front_port passwall2
 }
 
 passwall_dns_chain_ready() {
@@ -250,10 +166,7 @@ passwall2_dns_chain_ready() {
 #      public resolvers - poisoning every foreign lookup.
 # In layout 2 the resolver to query is the system dnsmasq itself.
 passwall_dnsmasq_shunt_conf() {
-	case "$1" in
-		passwall2) passwall2_cache_get GLOBAL_DNSMASQ_CONF 2>/dev/null | tail -n 1 ;;
-		*) passwall_cache_get GLOBAL_DNSMASQ_CONF 2>/dev/null | tail -n 1 ;;
-	esac
+	agh_passwall_cache "$1" conf
 }
 
 passwall_dnsmasq_shunt_active() {
@@ -2192,7 +2105,7 @@ start_service() {
 	write_keep_file
 	if [ ! -x "$binpath" ]; then
 		_do_redirect 0
-		sh /usr/share/AdGuardHome/update_core.sh > /tmp/AdGuardHome_update.log 2>&1 &
+		sh /usr/share/AdGuardHome/update_core.sh >> /tmp/AdGuardHome_update.log 2>&1 &
 		return 0
 	fi
 	if _isrunning; then
