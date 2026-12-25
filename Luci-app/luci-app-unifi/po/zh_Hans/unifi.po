@@ -803,8 +803,23 @@ msgstr "UCG 客户端公钥（Public Key）"
 msgid "Applying configuration changes…"
 msgstr "正在应用配置…"
 
-msgid "Waiting for the radios and management connection. Retry or allow automatic rollback."
-msgstr "等待无线和管理连接恢复。请重试或等待超时自动回退。"
+msgid "Waiting for the radios and management connection. Checking automatically…"
+msgstr "正在自动检查无线和管理连接，恢复后即可保留更改。"
+
+msgid "Reverting changes…"
+msgstr "正在恢复原设置…"
+
+msgid "Checking whether the changes were saved…"
+msgstr "正在核对更改结果…"
+
+msgid "Changes are still pending. Retry or revert."
+msgstr "更改尚未确认，请重试或立即回退。"
+
+msgid "Could not confirm the wireless configuration. Retry or revert the changes."
+msgstr "无线配置确认失败，请重试或立即回退。"
+
+msgid "This switch is no longer pending. Refresh to check the current network."
+msgstr "本次切换已结束，请刷新查看当前网络。"
 
 msgid "Check client access. Automatic rollback in %ds."
 msgstr "请确认设备能正常上网。%d 秒后将恢复原设置。"
@@ -977,8 +992,8 @@ msgstr "验证 PassWall 回送"
 msgid "Test a single device on a separate Wi-Fi before switching the three networks."
 msgstr "建议先用一台设备连接独立 Wi-Fi，验证通过后再切换三频网络。"
 
-msgid "Check WireGuard pairing, the UCG route and PassWall. Generate traffic on the test device and retry."
-msgstr "请先完成 WireGuard 配对，检查 UCG 策略和 PassWall，再用测试设备访问网站后重试。"
+msgid "Check WireGuard pairing, the UCG route and PassWall, then retry."
+msgstr "请检查 WireGuard 配对、UCG 路由和 PassWall 后重试。"
 
 msgid "Set up a test Wi-Fi"
 msgstr "配置测试 Wi-Fi"
@@ -989,8 +1004,8 @@ msgstr "重新检测"
 msgid "Start a new proxied IPv4 connection on a UCG test device, then check again. IPv6 is optional."
 msgstr "请在接入 UCG 的测试设备上发起新的 IPv4 代理连接，再点「重新检测」。IPv6 可选。"
 
-msgid "Tunnel counters are shared. Check the device in UniFi Flows. The switch will recheck IPv4 traffic."
-msgstr "隧道计数由所有设备共享。请在 UniFi Flows 核对设备出口，切换时会重新验证 IPv4 流量。"
+msgid "Tunnel counters are shared. Check the device in UniFi Flows. Traffic is optional for switching."
+msgstr "隧道计数由所有设备共享。请在 UniFi Flows 核对设备出口。没有代理流量也可切换。"
 
 msgid "Only the selected band may briefly reconnect."
 msgstr "应用设置时，所选频段的设备可能会短暂重连。"
@@ -1004,29 +1019,32 @@ msgstr "已检测到双向代理流量"
 msgid "No proxy response yet"
 msgstr "已收到请求，等待回包"
 
-msgid "Waiting for new proxy traffic"
-msgstr "等待新的代理流量"
+msgid "No new proxy traffic"
+msgstr "暂无新增代理流量"
 
-msgid "I confirmed IPv4 VPN egress for this device in UniFi Flows."
-msgstr "我已在 UniFi Flows 确认该设备的 IPv4 走 VPN。"
+msgid "Only proxy replies observed"
+msgstr "仅检测到代理回包"
 
-msgid "IPv4 verified on the tunnel. Check this device before keeping changes."
-msgstr "隧道已检测到 IPv4 回送。请核对本机出口后保留更改。"
+msgid "Tunnel counters are shared. Check this device in UniFi Flows."
+msgstr "隧道计数由所有设备共享，请在 UniFi Flows 核对本机出口。"
 
-msgid "Start a new proxied IPv4 connection on the reconnected device. Tunnel counters are shared."
-msgstr "请在重连设备上发起新的 IPv4 代理连接。隧道计数由所有设备共享。"
+msgid "Tunnel connected. Return traffic is unverified. You can keep the changes."
+msgstr "隧道已连接，回送效果待验证。可以保留更改。"
 
-msgid "No new two-way IPv4 proxy traffic. Check the IPv4 VPN route and retry."
-msgstr "未检测到新增的 IPv4 双向代理流量。请核对 IPv4 的 VPN 路由后重试。"
+msgid "Restoring the PassWall return tunnel…"
+msgstr "正在恢复 PassWall 回送隧道…"
 
-msgid "Return unavailable"
-msgstr "回送暂不可用"
+msgid "Enable IPv6 return on the R4 when saving (requires IPv6 on the UCG)"
+msgstr "保留更改时在 R4 启用 IPv6 回送（需在 UCG 配置 IPv6）"
+
+msgid "Wi-Fi saved. Could not enable IPv6 return. Check the R4 gateway service."
+msgstr "Wi-Fi 已保存。未能启用 IPv6 回送，请检查 R4 网关服务。"
+
+msgid "IPv6 not ready · retrying automatically"
+msgstr "IPv6 尚未就绪，正在自动重试"
 
 msgid "Return not configured"
 msgstr "未配置回送"
-
-msgid "Unverified · optional"
-msgstr "未验证 · 不影响切换"
 
 msgid "IPv6 return is optional. Depending on UCG policy, IPv6 may go direct or be blocked."
 msgstr "IPv6 回送可选。回送不可用时，IPv6 可能直连或被阻断，取决于 UCG 策略。"
@@ -1034,8 +1052,8 @@ msgstr "IPv6 回送可选。回送不可用时，IPv6 可能直连或被阻断�
 msgid "Restore R4 LAN before changing the return tunnel."
 msgstr "调整回送隧道前，请先将三个主 Wi-Fi 恢复到 R4 LAN。"
 
-msgid "PassWall is paired. Refresh and verify IPv4 return before switching."
-msgstr "PassWall 已配对。请刷新页面并验证 IPv4 回送后再切换。"
+msgid "PassWall is paired. Refresh and check the tunnel before switching."
+msgstr "PassWall 已配对。请刷新页面并检查隧道后再切换。"
 
 msgid "The tunnel or verification window changed. Cancel or revert, then start again."
 msgstr "隧道、计数或验证时限已变化。请取消或回退后重新验证。"
@@ -1043,8 +1061,8 @@ msgstr "隧道、计数或验证时限已变化。请取消或回退后重新验
 msgid "Protect PassWall access"
 msgstr "保护 PassWall 访问"
 
-msgid "Start a new proxied IPv4 connection on a UCG test device within 3 minutes. IPv6 verification is optional."
-msgstr "请在 3 分钟内用接入 UCG 的测试设备发起新的 IPv4 代理连接。IPv6 未通过验证也可切换。"
+msgid "Switch within 3 minutes. IPv4 reconnects automatically. Dual-stack pairings also retry IPv6. No proxy traffic is required."
+msgstr "请在 3 分钟内切换。切换后自动恢复 IPv4，双栈配对还会自动重试 IPv6。没有代理流量也可保留更改。"
 
 msgid "Pair a return tunnel first to protect PassWall access."
 msgstr "要保留 PassWall 分流，请先配对回送隧道。"

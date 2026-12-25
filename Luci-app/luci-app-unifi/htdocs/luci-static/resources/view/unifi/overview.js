@@ -19,7 +19,7 @@ const unknown = '—';
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r74' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r75' });
 		stylesheetReady = new Promise(resolve => {
 			const timer = setTimeout(() => {
 				link.onload = link.onerror = null;
@@ -1295,17 +1295,18 @@ function gatewaySettings(reload, back) {
 		return content;
 	}
 
-	const unavailable = _('Check WireGuard pairing, the UCG route and PassWall. Generate traffic on the test device and retry.');
+	const unavailable = _('Check WireGuard pairing, the UCG route and PassWall, then retry.');
 	const optional6 = _('IPv6 return is optional. Depending on UCG policy, IPv6 may go direct or be blocked.');
 	const restoreLAN = _('Restore R4 LAN before changing the return tunnel.');
-	const waitRadios = _('Waiting for the radios and management connection. Retry or allow automatic rollback.');
+	const waitRadios = _('Waiting for the radios and management connection. Checking automatically…');
 	function returnMessage(code, fallback) {
 		switch (code) {
 		case 'return_unavailable': return unavailable;
 		case 'restore_lan': return restoreLAN;
-		case 'protected_required': return _('PassWall is paired. Refresh and verify IPv4 return before switching.');
+		case 'protected_required': return _('PassWall is paired. Refresh and check the tunnel before switching.');
 		case 'return_reset': return _('The tunnel or verification window changed. Cancel or revert, then start again.');
-		case 'return_unverified_v4': return _('No new two-way IPv4 proxy traffic. Check the IPv4 VPN route and retry.');
+		case 'confirm_failed': return _('Could not confirm the wireless configuration. Retry or revert the changes.');
+		case 'expired': return _('This switch is no longer pending. Refresh to check the current network.');
 		default: return fallback;
 		}
 	}
@@ -1327,11 +1328,11 @@ function gatewaySettings(reload, back) {
 			}
 			const request = now[sent] > base[sent], response = now[received] > base[received];
 			const ok = request && response;
-			const message = !available ? (current?.vpn_state?.ipv6 ? _('Return unavailable') : _('Return not configured')) :
+			const message = !available ? (current?.vpn_state?.ipv6 ? _('IPv6 not ready · retrying automatically') : _('Return not configured')) :
 				reset ? _('Counters reset. Test again.') : ok ? _('New proxy traffic in both directions') :
-				request ? _('No proxy response yet') : family === 'v6' ? _('Unverified · optional') : _('Waiting for new proxy traffic');
+				request ? _('No proxy response yet') : response ? _('Only proxy replies observed') : _('No new proxy traffic');
 			rows.push(div('uf-gw-sample', [E('b', {}, t('IP' + family)), E('span', {
-				'class': ok ? 'uf-gw-ok' : family === 'v6' ? 'uf-gw-optional' : ''
+				'class': ok ? 'uf-gw-ok' : 'uf-gw-optional'
 			}, t(message))]));
 		}
 		summary.replaceChildren(...rows);
@@ -1356,7 +1357,7 @@ function gatewaySettings(reload, back) {
 		const content = dialog(verifyTitle, [
 			E('p', {}, t(_('Start a new proxied IPv4 connection on a UCG test device, then check again. IPv6 is optional.'))),
 			summary,
-			text(_('Tunnel counters are shared. Check the device in UniFi Flows. The switch will recheck IPv4 traffic.')),
+			text(_('Tunnel counters are shared. Check the device in UniFi Flows. Traffic is optional for switching.')),
 			...(trial.disabled ? [] : [div('uf-gw-trial', [trial, text(_('Only the selected band may briefly reconnect.'))])])
 		], [btn(_('Back'), 'btn', done), check]);
 		async function sample() {
@@ -1411,26 +1412,37 @@ function gatewaySettings(reload, back) {
 		const note = E('small', { role: 'alert' });
 		const undo = btn(_('Revert now'), 'btn', () => finish('revert'));
 		const keep = btn(_('Keep changes'), 'btn cbi-button cbi-button-apply important', () => finish('confirm'));
-		const playback = E('input', { type: 'checkbox' });
 		const controls = [info];
 		const summary = div('uf-gw-samples', []);
-		const prompt4 = _('Start a new proxied IPv4 connection on the reconnected device. Tunnel counters are shared.');
+		const idle = _('Tunnel connected. Return traffic is unverified. You can keep the changes.');
+		const restoring = _('Restoring the PassWall return tunnel…');
+		const dual = E('input', { type: 'checkbox' });
 		let baseline, lastProbe;
-		let ready = !protectedMode, checking = false, nextCheck = 0;
+		let ready = false, checking = false, nextCheck = 0, resolving = false;
+		keep.disabled = true;
+		note.textContent = waitRadios;
 		if (protectedMode) {
-			keep.disabled = playback.disabled = true;
-			note.textContent = waitRadios;
-			playback.addEventListener('change', () => { keep.disabled = !ready || !playback.checked; });
 			summary.hidden = true;
-			controls.push(summary, text(optional6), E('label', { 'class': 'uf-check' }, [playback,
-				t(_('I confirmed IPv4 VPN egress for this device in UniFi Flows.'))]));
+			controls.push(summary);
+			if (current?.vpn_state?.pair_id && !current.vpn_state.ipv6) {
+				dual.checked = true;
+				controls.push(E('label', { 'class': 'uf-check' }, [dual,
+					t(_('Enable IPv6 return on the R4 when saving (requires IPv6 on the UCG)'))]));
+			}
+			controls.push(text(optional6));
 		}
 		const content = dialog(_('Check Wi-Fi connectivity'), [...controls, note], [undo, keep]);
 		function stopVerification(code) {
 			if (code === 'return_reset' || code === 'expired') {
 				nextCheck = Infinity;
 				ready = false;
-				keep.disabled = playback.disabled = true;
+				keep.disabled = true;
+			}
+			if (code === 'expired') {
+				window.clearInterval(timer);
+				info.textContent = '';
+				keep.remove();
+				undo.replaceWith(btn(_('Close'), 'btn', close));
 			}
 		}
 		function close() {
@@ -1440,63 +1452,112 @@ function gatewaySettings(reload, back) {
 			ui.hideModal();
 			reload(true);
 		}
+		// Bound each request across a radio restart. A timeout does not mean the
+		// write failed, so only read the receipt until its outcome is known.
+		async function request(op) {
+			let timeout;
+			try {
+				return await Promise.race([
+					gatewayChange(op, op === 'probe' ? '' : job.token),
+					new Promise(resolve => { timeout = window.setTimeout(() => resolve(null), 6000); })
+				]) || {};
+			} catch (_) { return {}; }
+			finally { window.clearTimeout(timeout); }
+		}
 		async function finish(op) {
 			if (undo.disabled || !content.isConnected || (op === 'confirm' && keep.disabled)) return;
-			undo.disabled = keep.disabled = playback.disabled = true;
-			const reply = await gatewayChange(op, job.token).catch(() => ({}));
-			if (reply.saved) return close();
+			undo.disabled = keep.disabled = dual.disabled = true;
+			note.textContent = op === 'confirm' ? _('Saving…') : _('Reverting changes…');
+			handleResult(await request(op === 'confirm' && dual.checked ? 'confirm-dual' : op));
+		}
+		function handleResult(reply) {
+			if (!content.isConnected) return;
+			if (reply.saved === true) {
+				close();
+				if (reply.ipv6_error)
+					ui.addNotification(null, E('p', {}, t(_('Wi-Fi saved. Could not enable IPv6 return. Check the R4 gateway service.'))), 'warning');
+				return;
+			}
+			resolving = false;
 			if (reply.error === 'trial_pending') {
 				window.clearInterval(timer);
 				info.textContent = _('Could not save confirmation. The previous network will be restored on reboot.');
+				note.textContent = '';
 				undo.replaceWith(btn(_('Close'), 'btn', close));
 				return;
 			}
-			undo.disabled = false;
-			playback.disabled = !ready;
-			keep.disabled = protectedMode && (!ready || !playback.checked);
+			if ((!reply.error && !reply.pending) || reply.error === 'busy') {
+				resolving = true;
+				nextCheck = Date.now() + 1000;
+				note.textContent = _('Checking whether the changes were saved…');
+				return;
+			}
+			if (reply.error === 'wait' || reply.error === 'return_unavailable') {
+				ready = false;
+				summary.hidden = true;
+				nextCheck = 0;
+			}
+			undo.disabled = dual.disabled = false;
+			keep.disabled = !ready;
 			stopVerification(reply.error);
-			note.textContent = returnMessage(reply.error, waitRadios);
+			note.textContent = returnMessage(reply.error, ready ? _('Changes are still pending. Retry or revert.') : waitRadios);
 		}
 		async function checkReturn() {
 			checking = true;
-			const result = await (ready ? gatewayChange('probe', '') :
-				gatewayChange('reconnected', job.token)).catch(() => null) || {};
+			const op = resolving ? 'result' : ready ? 'probe' : 'reconnected';
+			const result = await request(op);
 			checking = false;
+			if (op === 'result') return handleResult(result);
 			if (nextCheck === Infinity) return;
-			nextCheck = Date.now() + 3000;
-			if (!content.isConnected || undo.disabled) return;
+			if (!content.isConnected || undo.disabled || (op === 'probe' && !ready)) return;
+			nextCheck = Date.now() + (ready ? 3000 : 1500);
+			if (!protectedMode) {
+				ready = result.ready === true;
+				keep.disabled = !ready;
+				stopVerification(result.error);
+				note.textContent = ready ? '' : returnMessage(result.error, waitRadios);
+				return;
+			}
 			if (ready) {
 				const now = result.sample;
-				if (now && (now.index !== lastProbe.index ||
+				if (now && (now.pair_id !== lastProbe.pair_id || now.index !== lastProbe.index ||
 					now.v4_proxy < lastProbe.v4_proxy || now.v4_response < lastProbe.v4_response)) {
-					stopVerification('return_reset');
-					note.textContent = returnMessage('return_reset', waitRadios);
+					// The server rechecks the bridge and pairing before rebasing.
+					ready = false;
+					keep.disabled = true;
+					nextCheck = 0;
+					note.textContent = restoring;
 					summary.hidden = true;
 					return;
 				}
 				if (now) lastProbe = now;
-				const observed = result.connected && now && now.v4_proxy > baseline.v4_proxy &&
-					now.v4_response > baseline.v4_response;
+				keep.disabled = !result.connected || !now;
+				const observed = now && ['v4', 'v6'].some(family =>
+					now[family + '_proxy'] > baseline[family + '_proxy'] &&
+					now[family + '_response'] > baseline[family + '_response']);
 				baseline = showSamples(summary, baseline, result) || baseline;
-				note.textContent = observed ? _('IPv4 verified on the tunnel. Check this device before keeping changes.') : prompt4;
+				note.textContent = keep.disabled ? restoring : observed ?
+					_('Tunnel counters are shared. Check this device in UniFi Flows.') : idle;
 				return;
 			}
-			ready = result.ready === true;
-			if (ready && result.baseline) {
+			ready = result.ready === true && !!result.baseline;
+			if (ready) {
 				lastProbe = result.baseline;
 				baseline = showSamples(summary, null, { connected: true, sample: result.baseline });
 				summary.hidden = false;
 			}
-			playback.disabled = !ready;
+			keep.disabled = !ready;
 			stopVerification(result.error);
-			note.textContent = ready ? prompt4 : returnMessage(result.error, waitRadios);
+			note.textContent = ready ? idle : result.error === 'return_unavailable' ? restoring :
+				returnMessage(result.error, waitRadios);
 		}
 		function tick() {
 			if (!content.isConnected) return window.clearInterval(timer);
 			const remaining = Math.ceil((end - Date.now()) / 1000);
 			info.textContent = _('Check client access. Automatic rollback in %ds.').format(Math.max(0, remaining));
 			if (remaining <= 0) return close();
-			if (protectedMode && (!ready || baseline) && !checking && !undo.disabled && Date.now() >= nextCheck) checkReturn();
+			const verify = !undo.disabled && (!ready || (protectedMode && baseline));
+			if ((resolving || verify) && !checking && Date.now() >= nextCheck) checkReturn();
 		}
 		const timer = window.setInterval(tick, 1000);
 		tick();
@@ -1741,7 +1802,7 @@ function gatewaySettings(reload, back) {
 			const label = E('label', { 'class': 'uf-check' }, [protect, t(title)]);
 			if (paired) {
 				const help = settingsHelp('gw-protect', title,
-					_('Start a new proxied IPv4 connection on a UCG test device within 3 minutes. IPv6 verification is optional.'));
+					_('Switch within 3 minutes. IPv4 reconnects automatically. Dual-stack pairings also retry IPv6. No proxy traffic is required.'));
 				protect.setAttribute('aria-describedby', help.body.id);
 				advice.appendChild(div('uf-settings uf-gw-protect', [
 					div('uf-form-caption', [label, help.trigger]), help.body]));

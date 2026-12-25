@@ -25,11 +25,11 @@ GATEWAY = "/usr/sbin/be14-gateway"
 FORWARD = "/usr/sbin/be14-forward"
 
 
-def pending():
+def pending(include_result=False):
     if not PENDING.exists():
         return None
     data = json.loads(PENDING.read_text())
-    if data["expires"] <= time.monotonic():
+    if data["expires"] <= time.monotonic() or ("result" in data and not include_result):
         return None
     return data
 
@@ -50,7 +50,14 @@ def return_configured():
     return json.loads(run([GATEWAY, "pair-status"])).get("paired") is not False
 
 
-def snapshot():
+def check_trial(rows, job):
+    before = "lan" if job["target"] else "wan"
+    trials = {name: row[TRIAL] for name, row in rows.items() if TRIAL in row}
+    if trials != dict.fromkeys(job["sections"], before):
+        raise ValueError("trial changed")
+
+
+def snapshot(job=None):
     topology = wifi.topology()
     if (
         topology["issue"]
@@ -60,6 +67,8 @@ def snapshot():
     ):
         raise ValueError("topology")
     rows = wifi.config_rows()
+    if job is not None:
+        check_trial(rows, job)
     active = [
         v
         for d in wifi.ubus("network.wireless", "status").values()
@@ -158,13 +167,16 @@ def probe():
             optional = {"v6_proxy", "v6_response"}
             if all(type(sample.get(k)) is int and sample[k] >= 0 for k in optional):
                 fields = REQUIRED | optional
-            return {"connected": data["connected"], "sample": {k: sample[k] for k in fields}}
+            counters = {k: sample[k] for k in fields}
+            if re.fullmatch(r"[a-f0-9]{64}", data.get("pair_id", "")):
+                counters["pair_id"] = data["pair_id"]
+            return {"connected": data["connected"], "sample": counters}
     except (KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError):
         pass
     return {"error": "return_unavailable"}
 
 
-def return_error(start, state, require_traffic=True):
+def return_error(start, state):
     sample = state.get("sample", {})
     if not state.get("connected"):
         return "return_unavailable"
@@ -172,27 +184,30 @@ def return_error(start, state, require_traffic=True):
     # IPv4 remains usable on the same interface.
     if not REQUIRED.issubset(sample) or not REQUIRED.issubset(start):
         return "return_unavailable"
+    if start.get("pair_id") != sample.get("pair_id"):
+        return "return_reset"
     if sample["index"] != start["index"] or any(sample[k] < start[k] for k in REQUIRED):
         return "return_reset"
-    if require_traffic and any(sample[k] <= start[k] for k in ("v4_proxy", "v4_response")):
-        return "return_unverified_v4"
+    # Counter growth is diagnostic only. An idle or one-way sample does not
+    # invalidate a connected tunnel or prove that a client's policy works.
     return None
 
 
-def check_window(path, window, state, require_traffic=True):
+def check_window(path, window, state, rejoining=False):
     # Once a reset has been observed, later traffic must not make the same
     # ticket valid again. Keep the trial record available for rollback.
     if window.get("invalid"):
         return "return_reset"
-    error = return_error(window.get("seen", window["baseline"]), state, False)
+    error = return_error(window.get("seen", window["baseline"]), state)
     if error == "return_reset":
+        # A radio reload can restart procd's gateway. Only a new handshake
+        # with the same key pair may start a fresh post-switch sample window.
+        identity = window["baseline"].get("pair_id")
+        if rejoining and identity and identity == state["sample"].get("pair_id"):
+            window.pop("seen", None)
+            window.pop("reconnected", None)
+            return None
         window["invalid"] = True
-        publish(path, window)
-    if error or not require_traffic:
-        return error
-    error = return_error(window["baseline"], state)
-    if error and window.get("seen") != state["sample"]:
-        window["seen"] = state["sample"]
         publish(path, window)
     return error
 
@@ -200,15 +215,10 @@ def check_window(path, window, state, require_traffic=True):
 def confirm(job):
     # The trial marker is part of the rpcd transaction. A normal rollback removes
     # it automatically. On power loss, S17 restores the original network at boot.
-    sections = job["sections"]
-    before = "lan" if job["target"] else "wan"
-    rows = wifi.config_rows()
-    trials = {name: row[TRIAL] for name, row in rows.items() if TRIAL in row}
-    if trials != dict.fromkeys(sections, before):
-        raise ValueError("trial changed")
+    check_trial(wifi.config_rows(), job)
     with tempfile.TemporaryDirectory() as savedir:
         uci = ["/sbin/uci", "-q", "-t", savedir]
-        for name in sections:
+        for name in job["sections"]:
             run(uci + ["delete", f"wireless.{name}.{TRIAL}"])
         if run(["/sbin/uci", "-q", "changes", "wireless"]).strip():
             raise ValueError("concurrent wireless edit")
@@ -227,12 +237,24 @@ def confirm(job):
 
 def transaction(action, revision):
     with locked(blocking=False):
+        if action == "result":
+            # A Wi-Fi reconnect can lose the reply after rpcd has already confirmed.
+            # Only return the outcome of this exact trial, never infer it from the bridge.
+            record = pending(include_result=True)
+            if not record or not secrets.compare_digest(record["token"], revision):
+                return {"error": "expired"}
+            return record.get("result", {"pending": True})
         job = pending()
+        enable_dual = action == "confirm-dual"
+        if enable_dual:
+            action = "confirm"
         if action in ("confirm", "revert", "reconnected"):
             if not job or not secrets.compare_digest(job["token"], revision):
                 return {"error": "expired"}
+            if enable_dual and not job.get("baseline", {}).get("pair_id"):
+                return {"error": "conflict"}
             if action != "revert":
-                enabled, sections, _ = snapshot()
+                enabled, sections, _ = snapshot(job)
                 if (
                     enabled != job["target"]
                     or sections != job["sections"]
@@ -241,37 +263,63 @@ def transaction(action, revision):
                     return {"error": "wait"}
                 if action == "reconnected":
                     if "baseline" not in job:
-                        return {"error": "conflict"}
+                        return {"ready": True}
+                    if job["baseline"].get("pair_id") and not job.get("resumed"):
+                        # Request recovery once per switch, never on each status poll.
+                        try:
+                            run([GATEWAY, "resume-return"])
+                        except (OSError, subprocess.SubprocessError):
+                            return {"error": "return_unavailable"}
+                        job["resumed"] = True
+                        publish(PENDING, job)
+                    state = probe()
+                    if error := check_window(PENDING, job, state, rejoining=True):
+                        return {"error": error}
+                    if time.monotonic() >= job["expires"]:
+                        return {"error": "expired"}
                     # Discard all evidence from before the radios joined br-wan.
                     # A lost RPC reply must not move this baseline a second time.
                     if not job.get("reconnected"):
-                        state = probe()
-                        if error := check_window(PENDING, job, state, False):
-                            return {"error": error}
-                        if time.monotonic() >= job["expires"]:
-                            return {"error": "expired"}
                         job.update(baseline=state["sample"], reconnected=True)
                         publish(PENDING, job)
-                    if job.get("invalid"):
-                        return {"error": "return_reset"}
                     return {"ready": True, "baseline": job["baseline"]}
                 if "baseline" in job:
                     if not job.get("reconnected"):
                         return {"error": "wait"}
-                    if error := check_window(PENDING, job, probe()):
+                    state = probe()
+                    if error := check_window(PENDING, job, state, rejoining=True):
                         return {"error": error}
+                    if not job.get("reconnected"):
+                        return {"error": "wait"}
                 elif enabled and return_configured():
                     return {"error": "protected_required"}
             session = job["session"]
             saved = True
             if action == "confirm":
-                saved = confirm(job)
+                try:
+                    saved = confirm(job)
+                except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
+                    return {"error": "confirm_failed"}
             else:
                 wifi.ubus("uci", "rollback", session)
-            PENDING.unlink(missing_ok=True)
+            result = {"saved": True} if saved else {"error": "trial_pending"}
+            if saved and enable_dual:
+                # Do not persist the IPv6 preference on rollback or a failed
+                # Wi-Fi commit. A failed optional upgrade must not undo IPv4.
+                try:
+                    run([GATEWAY, "enable-dual"], input=job["baseline"]["pair_id"].encode())
+                except (OSError, subprocess.SubprocessError):
+                    result["ipv6_error"] = True
+            # Replace the pending job atomically, dropping the session and all evidence.
+            # A receipt never blocks the next switch or extends the rollback timer.
+            try:
+                publish(PENDING, dict(token=revision, expires=time.monotonic() + TIMEOUT, result=result))
+            except OSError:
+                with contextlib.suppress(OSError):
+                    PENDING.unlink(missing_ok=True)
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 wifi.ubus("session", "destroy", session)
-            return {"saved": True} if saved else {"error": "trial_pending"}
+            return result
         if job or wifi.progress(None).get("state") == "working":
             return {"error": "busy"}
         if (
@@ -300,7 +348,7 @@ def transaction(action, revision):
             check.unlink(missing_ok=True)
             state = probe()
             start = state.get("sample", {})
-            if error := return_error(start, state, False):
+            if error := return_error(start, state):
                 return {"error": error}
             token = secrets.token_hex(16)
             publish(check, dict(token=token, revision=current, baseline=start,
@@ -347,7 +395,7 @@ def transaction(action, revision):
             if action == "on-protected":
                 # Re-read just before starting rollback protection. Reject a restarted tunnel.
                 latest = probe()
-                if return_error(state["sample"], latest, False) or time.monotonic() >= trial["expires"]:
+                if return_error(state["sample"], latest) or time.monotonic() >= trial["expires"]:
                     check.unlink(missing_ok=True)
                     raise ValueError("return tunnel changed")
                 job["baseline"] = latest["sample"]
