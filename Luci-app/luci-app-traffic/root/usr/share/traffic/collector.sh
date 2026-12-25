@@ -635,25 +635,34 @@ worker_ready() {
 }
 
 worker_call() {
-    local operation="$1" response
+    local operation="$1" response= failures
     shift
+    WORKER_RESULT=
     # Only a short notification travels over the pipe. The NUL-delimited
     # payload can include empty paths, whitespace and a multi-line NDP dump.
     if printf '%s\000' "$@" > "$WORKER_DIR/request" &&
        printf '%s\n' "$operation" >&7 && IFS= read -r -t 4 response <&8; then
         case "$response" in
-            'ok '*) WORKER_RESULT=${response#ok }; WORKER_TIMEOUTS=0; return 0 ;;
-            'last '*) WORKER_RESULT=${response#last }; worker_stop; return 0 ;;
-            failed) worker_stop; return 1 ;;
+            'ok '*|'last '*)
+                WORKER_RESULT=${response#* }
+                case "$operation" in
+                    identity) IDENTITY_FAILURES=0 ;;
+                    window) WINDOW_FAILURES=0 ;;
+                esac
+                case "$response" in 'last '*) worker_stop ;; esac
+                return 0 ;;
         esac
     fi
     # Never replay a possibly completed CX0 submission or PPE window.
-    worker_stop timeout
-    # A persistent transport failure must not lose every subsequent round.
-    WORKER_TIMEOUTS=$((${WORKER_TIMEOUTS:-0} + 1))
-    if [ "$WORKER_TIMEOUTS" -ge 2 ]; then
+    if [ "$response" = failed ]; then worker_stop; else worker_stop timeout; fi
+    # Successful identity calls must not hide repeated window failures.
+    case "$operation" in
+        identity) failures=$((${IDENTITY_FAILURES:-0} + 1)); IDENTITY_FAILURES=$failures ;;
+        window) failures=$((${WINDOW_FAILURES:-0} + 1)); WINDOW_FAILURES=$failures ;;
+    esac
+    if [ "$failures" -ge 2 ]; then
         TRAFFIC_RESIDENT=0
-        log "resident worker unavailable, using one-shot helpers"
+        log "resident $operation failed twice, using one-shot helpers"
     fi
     return 1
 }
@@ -667,7 +676,7 @@ publish_window() {
 }
 
 identify() {
-    local dev result neighbours= project=0
+    local dev result neighbours= project=0 resident=
     ROUND_NAMES=
     ROUND_HINTS=
     ROUND_LABELS=
@@ -696,6 +705,7 @@ identify() {
     fi
     [ ! -s "$STATE_DIR/flow.delta" ] || project=1
     if worker_ready; then
+        resident=1
         result=
         worker_call identity "$CFG_MODE" "$dev" "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" \
             "$neighbours" "$project" "${NAME_LIMIT:-50000}" "$CFG_VETO4" "$CFG_VETO6" "$CFG_SELF" &&
@@ -732,7 +742,13 @@ identify() {
         : > "$STATE_DIR/devices.tsv"
         rm -f "$STATE_DIR/window-devices.tsv" "$STATE_DIR/affiliations.tsv"
         : > "$STATE_DIR/cx0.tsv"
-        rm -f "$STATE_DIR/observer.json" "$STATE_DIR/epoch" "$STATE_DIR/pins.tsv" "$STATE_DIR/identity.json"
+        # Suppress all unacknowledged evidence this round. Preserve the DNS
+        # cursor and lifetime pins through a worker restart. Only a successful
+        # enrichment can republish the matching scope and owner epoch.
+        rm -f "$STATE_DIR/observer.json" "$STATE_DIR/epoch"
+        if [ -z "$resident" ]; then
+            rm -f "$STATE_DIR/pins.tsv" "$STATE_DIR/identity.json"
+        fi
     fi
 }
 
@@ -958,13 +974,56 @@ compact_names() {
     [ "$NAME_LIMIT" -le 150000 ] || NAME_LIMIT=150000
 }
 
+# A catalogue replacement changes how a host is labelled, not the evidence
+# binding it to a connection. Include pins even after their DNS TTL expired.
+rebuild_names() {
+    local fp="$1" count hosts="$STATE_DIR/newhosts.txt" map="$STATE_DIR/namemap.tsv"
+    local pins="$STATE_DIR/pins.tsv" epoch="$STATE_DIR/epoch"
+    [ -s "$pins" ] && [ -s "$epoch" ] || pins=/dev/null
+    rm -f "$STATE_DIR/catalog-v1/ready" || return 1
+    count=$(awk -F'\t' -v pins="$pins" -v epoch="$epoch" -v out="$hosts" '
+        function include_host(h) {
+            if (h!="" && h!="-" && !(h in seen)) {
+                seen[h]=1; print h > out; count++
+            }
+        }
+        BEGIN {
+            if ((getline g < pins)>0 && g!="" && (getline current < epoch)>0 && g==current) {
+                while ((rc=getline l < pins)>0) {
+                    if (split(l,f,"\t")==3) include_host(f[2])
+                }
+                if (rc<0) exit 1
+            }
+            close(pins); close(epoch)
+        }
+        { include_host($2) }
+        END {
+            if (count && close(out)!=0) exit 1
+            printf "%d", count
+        }' "$STATE_DIR/dnsmap.tsv") || return 1
+    : > "$map.next" || return 1
+    if [ "$count" -gt 0 ]; then
+        resolve_batch "$hosts" "$count" > "$map.next" || return 1
+        [ "$(wc -l < "$map.next")" -eq "$count" ] || return 1
+    fi
+    [ "$(catalog_fingerprint)" = "$fp" ] || return 1
+    printf '%s\n' "$fp" > "$STATE_DIR/catfp.next" &&
+        mv -f "$map.next" "$map" && mv -f "$STATE_DIR/catfp.next" "$STATE_DIR/catfp" || return 1
+    printf '0\n' > "$STATE_DIR/pending"
+    printf '%s\n' "${SAMPLE_AT:-0}" > "$STATE_DIR/nmtime"
+    rm -f "$STATE_DIR/resolve.now"
+    log "catalogue updated, resolved $count current and pinned host names"
+}
+
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
     local fp previous= second= pending="${ROUND_NAMES:-}" count now last
     ROUND_NAMES=
     ROUND_DNS_LINES=
-    if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
+    if [ ! -s "$STATE_DIR/dnsmap.tsv" ] &&
+       { [ ! -s "$STATE_DIR/pins.tsv" ] || [ ! -s "$STATE_DIR/epoch" ] ||
+         [ ! -s "$STATE_DIR/flow.delta" ]; }; then
         ROUND_DNS_LINES=0
         printf '0\n' > "$STATE_DIR/pending"
         return 0
@@ -980,13 +1039,13 @@ $second"
     if [ "$previous" != "$fp" ]; then
         ROUND_LABELS=
         NAME_LIMIT=50000
-        pending=
-        rm -f "$STATE_DIR/catalog-v1/ready" || return 1
-        : > "$STATE_DIR/namemap.tsv"
-        printf '0\n' > "$STATE_DIR/nmtime"
-        rm -f "$STATE_DIR/pins.tsv"
-        printf '%s\n' "$fp" > "$STATE_DIR/catfp" || return 1
-        log "catalogue changed, re-resolving known host names"
+        rebuild_names "$fp"
+        return $?
+    fi
+    if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
+        ROUND_DNS_LINES=0
+        printf '0\n' > "$STATE_DIR/pending"
+        return 0
     fi
     # A reset hint carries all current hosts, not just unresolved ones.
     # Re-scan only on invalidation or a missing/incomplete helper result.
@@ -1064,6 +1123,9 @@ scan_connections() {
                 "$CFG_SELF" "${NATIVE_MODE:-compare}"); then
             if [ "${NATIVE_MODE:-compare}" = run ]; then
                 CT_NEW_CPS=$native_report
+                # Recheck on a fresh shared snapshot after long uptimes.
+                NATIVE_LEFT=$((NATIVE_LEFT - 1))
+                if [ "$NATIVE_LEFT" -le 0 ]; then NATIVE_MODE=compare; fi
                 return 0
             fi
             mode=compare
@@ -1087,11 +1149,12 @@ scan_connections() {
             return 1
         }
     if [ "$mode" = compare ]; then
-        if [ ! -s "$STATE_DIR/flow.delta" ]; then
+        if [ ! -s "$STATE_DIR/flow.delta" ] && [ ! -s "$STATE_DIR/native.delta" ]; then
             NATIVE_SKIP=3
         elif [ "$native_report" = "$CT_NEW_CPS" ] &&
              timeout 3 python3 -BS "$SELF_DIR/worker.py" --compare "$STATE_DIR"; then
             NATIVE_MODE=run
+            NATIVE_LEFT=4096
             log "native connection accounting matched the reference snapshot"
         else
             NATIVE_MODE=disabled

@@ -220,9 +220,9 @@ def tail(path, cursor):
     if not path:
         return [], {}, False
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as f:
-            st = os.fstat(fd)
+        # Let FileIO own the descriptor even if wrapping a directory fails.
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as f:
+            st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
                 return [], {}, False
             end = st.st_size
@@ -896,17 +896,17 @@ def flow_ids(directory, pending):
     return ids
 
 
-def dual_stack_dns(rows, neighbours, state, conflicts, now):
+def dual_stack_dns(rows, neighbours, state, conflicts, now, options=os.environ):
     """Match A over IPv6 and AAAA over IPv4 without sharing hints across devices."""
     tick = time.monotonic()
     old = state.pop('neighbours', None)
     if len(neighbours) > 8192:
         return []
-    veto = set(os.environ.get('TRAFFIC_VETO4', '').split())
-    veto.update(os.environ.get('TRAFFIC_VETO6', '').split())
+    veto = set(options.get('TRAFFIC_VETO4', '').split())
+    veto.update(options.get('TRAFFIC_VETO6', '').split())
     if 'all' in veto:
         return []
-    veto.update(os.environ.get('TRAFFIC_LOCAL', '').split())
+    veto.update(options.get('TRAFFIC_LOCAL', '').split())
     veto.update(conflicts)
     by_mac = {}
     for ip, hw in neighbours.items():
@@ -976,7 +976,7 @@ def active_hints(directory, scoped, deadline):
         return None
 
 
-def pending_names(directory, scoped, deadline, active=None):
+def pending_names(directory, scoped, deadline, active=None, options=os.environ):
     """Use this round's in-memory DNS keys, never a previous file's row count."""
     if not scoped or time.monotonic() >= deadline:
         return ''
@@ -999,7 +999,7 @@ def pending_names(directory, scoped, deadline, active=None):
                             wanted.add(line.partition('\t')[2].partition('\t')[0].rstrip('\n'))
             except FileNotFoundError:
                 pass
-        limit = os.environ.get('TRAFFIC_NAME_LIMIT', '')
+        limit = options.get('TRAFFIC_NAME_LIMIT', '')
         limit = int(limit) if re.fullmatch(r'[0-9]{5,6}', limit) else 50000
         limit = min(150000, max(50000, limit))
         rows = 0
@@ -1040,7 +1040,7 @@ def pending_names(directory, scoped, deadline, active=None):
         return ''
 
 
-def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0):
+def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0, options=os.environ):
     os.umask(0o077)
     now = time.time()
     path = directory + '/identity.json'
@@ -1106,7 +1106,7 @@ def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0):
         state['token'] = os.urandom(16).hex()
         save(control, [dev, mode, state['token']])
     scoped = dict.fromkeys(scope_hosts(directory, rows, state, now))
-    scoped.update(dict.fromkeys(dual_stack_dns(rows, neighbours, state, conflicts, now)))
+    scoped.update(dict.fromkeys(dual_stack_dns(rows, neighbours, state, conflicts, now, options)))
     save(path, state)
     # Never share a previous mode or previous IP owner with lifetime pins.
     write(directory+'/epoch', [(state['token'],)])
@@ -1115,13 +1115,13 @@ def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0):
     rules = cx0(directory, receipt, guards=(BOOT_GUARD, HARD_FAULT))
     write(directory+'/cx0.tsv', rules)
     write(directory+'/dnsmap.tsv', scoped)
-    project = os.environ.get('TRAFFIC_ACTIVE_HINTS') == '1'
+    project = options.get('TRAFFIC_ACTIVE_HINTS') == '1'
     active = active_hints(directory, scoped, scan_until) if project else None
     labels = active
     # A small DNS set can still refer to a large session name cache.
     if project and active is None and len(scoped) < 128:
         labels = scoped
-    hint = pending_names(directory, scoped, scan_until, labels) if scan_until else ''
+    hint = pending_names(directory, scoped, scan_until, labels, options) if scan_until else ''
     if active is not None:
         hint = 'active:' + hint
     return hint + json.dumps(dict(sources=sources, cx0=len(rules), classifier=receipt), separators=(',', ':'))

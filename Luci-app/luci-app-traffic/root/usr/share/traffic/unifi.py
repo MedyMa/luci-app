@@ -72,14 +72,19 @@ def index(entries):
 
 def load(path=CATALOG, cache=None):
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'rb') as stream:
-            st = os.fstat(fd)
+        def opener(name, flags):
+            return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+        with open(path, 'rb', opener=opener) as stream:
+            st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SIZE:
                 raise ValueError('invalid catalogue')
             raw = stream.read(MAX_SIZE + 1)
-            if len(raw) > MAX_SIZE:
-                raise ValueError('oversize catalogue')
+            after = os.fstat(stream.fileno())
+            if (len(raw) != st.st_size or after.st_size != st.st_size or
+                    after.st_ctime_ns != st.st_ctime_ns or
+                    not os.path.samestat(after, os.lstat(path))):
+                raise ValueError('catalogue changed during read')
             # A replacement can have the same length and timestamp. Reuse
             # only an identical validated catalogue, never a stale fallback.
             if cache is not None:
@@ -91,8 +96,12 @@ def load(path=CATALOG, cache=None):
                 cache.update(raw=raw, names=names)
             return 'ready', names
     except FileNotFoundError:
+        if cache is not None:
+            cache.clear()
         return 'missing', {}
     except (OSError, ValueError, RecursionError):
+        if cache is not None:
+            cache.clear()
         return 'invalid', {}
 
 

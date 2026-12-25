@@ -30,7 +30,7 @@ struct flow {
     bool live, active;
 };
 static struct flow *slots[SLOTS];
-static unsigned entries, observed, live, active, saved, new_seen, merged;
+static unsigned entries, restored, observed, live, active, saved, new_seen, merged;
 static unsigned tagged, capacity;
 static U at, mono, prev_mono, elapsed, floor_id, high, max_id, cursor, seq, gaps;
 static U clients, router, unknown[2], sw[2], hw[2], other[2], total;
@@ -195,7 +195,7 @@ static void restore(char *line)
         metadata |= flag;
         return;
     }
-    REQUIRE(n >= 8 && EQ(v[7], "total:total") && strlen(v[0]) < KEY);
+    REQUIRE(++restored <= SLOTS && n >= 8 && EQ(v[7], "total:total") && strlen(v[0]) < KEY);
     char *p = strstr(v[0], "|id:");
     REQUIRE(p);
     struct flow *f = find_flow(number(p + 4));
@@ -293,7 +293,11 @@ static void parse(char *line, struct record *r, bool closed)
             flags |= bit;
         }
     }
-    REQUIRE(ips[0] && ips[1] && r->id && r->zone <= 65535 && nb == 2 && np == 2);
+    // Both vendor views export the reply tuple, including unconfirmed
+    // connections. A partial tuple cannot prove the DNAT endpoint.
+    REQUIRE(ips[0] == 2 && ips[1] == 2 && r->id && r->zone <= 65535 && nb == 2 && np == 2);
+    unsigned expected_ports = (EQ(r->num,"6") || EQ(r->num,"17")) ? 2 : 0;
+    REQUIRE(ports[0] == expected_ports && ports[1] == expected_ports);
     REQUIRE(!(flags & 4) || (r->stamp && (flags & 2)));
     REQUIRE(bytes <= 2 && packets <= 2 && (!(flags & 248) || (flags & 248) == 248));
     r->c.tagged = (flags & 8) != 0;
@@ -517,20 +521,24 @@ static void publish(bool capture)
     REQUIRE(!fflush(stdout));
 }
 
-static bool read_line(FILE *file, FILE *snapshot, char **buf, size_t *size, size_t limit)
+// The packed @closed row may contain 4096 lifetimes. Bound the read
+// itself so a corrupt newline cannot cause an unbounded getline allocation.
+static char line[1024 * 1024];
+
+static bool read_line(FILE *file, FILE *snapshot, int limit)
 {
     static size_t copied;
-    ssize_t n = getline(buf, size, file);
-    if (n < 0) {
+    if (!fgets(line, limit, file)) {
         REQUIRE(feof(file) && !ferror(file));
         return false;
     }
-    REQUIRE(n > 1 && (size_t)n < limit && (*buf)[n-1] == '\n' && !memchr(*buf,0,n));
+    size_t n = strlen(line);
+    REQUIRE(n > 1 && line[n-1] == '\n');
     if (snapshot) {
         copied += n;
-        REQUIRE(copied <= 8*1024*1024 && fwrite(*buf,1,n,snapshot) == (size_t)n);
+        REQUIRE(copied <= 8*1024*1024 && fwrite(line,1,n,snapshot) == n);
     }
-    (*buf)[n-1] = 0;
+    line[n-1] = 0;
     return true;
 }
 
@@ -567,9 +575,7 @@ int main(int argc, char **argv)
     REQUIRE(capture || EQ(argv[13],"run"));
     REQUIRE(!chdir(argv[1]));
     FILE *file = open_file("flow.state","r");
-    char *line = NULL;
-    size_t size = 0;
-    while (read_line(file,NULL,&line,&size,1024*1024)) restore(line);
+    while (read_line(file,NULL,sizeof(line))) restore(line);
     finish(file);
     REQUIRE((metadata & 31) == 31 && have_cursor && prev_mono && mono > prev_mono);
     elapsed = mono-prev_mono;
@@ -577,22 +583,21 @@ int main(int argc, char **argv)
 
     file = open_file(argv[2],"r");
     FILE *snapshot = capture ? open_file("native.live","w") : NULL;
-    while (read_line(file,snapshot,&line,&size,8192)) account(line,0);
+    while (read_line(file,snapshot,8192)) account(line,0);
     finish(file);
     if (snapshot) finish(snapshot);
 
     // Open the terminal ring after the live scan, exactly as the AWK reader does.
     file = open_file(argv[3],"r");
     snapshot = capture ? open_file("native.recent","w") : NULL;
-    REQUIRE(read_line(file,snapshot,&line,&size,8192));
+    REQUIRE(read_line(file,snapshot,8192));
     header(line);
     for (U stamp = seq; stamp > cursor; stamp--) {
-        REQUIRE(read_line(file,snapshot,&line,&size,8192));
+        REQUIRE(read_line(file,snapshot,8192));
         account(line,stamp);
     }
     finish(file);
     if (snapshot) finish(snapshot);
-    free(line);
     publish(capture);
     return 0;
 }

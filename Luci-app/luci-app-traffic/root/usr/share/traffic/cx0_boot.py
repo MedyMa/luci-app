@@ -28,7 +28,10 @@ def absent(path):
 
 
 def record(path, data, modes, device):
-    with os.fdopen(os.open(path, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY), 'rb') as f:
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, 'rb', opener=opener) as f:
         st = os.fstat(f.fileno())
         require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0
                 and stat.S_IMODE(st.st_mode) in modes and st.st_dev == device

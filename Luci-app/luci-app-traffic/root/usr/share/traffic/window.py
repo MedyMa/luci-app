@@ -194,7 +194,7 @@ def publish(mode, interval, catalogue_cache=None):
             raise ValueError('inconsistent CT coverage')
         ledger = {k: ledger[k] for k in (*fields, 'coverage')}
         partial |= ledger['unknown_bytes'] > 0
-    catalogue, names = unifi.load(cache=catalogue_cache)
+    catalogue, names = unifi.load() if catalogue_cache is None else unifi.load(cache=catalogue_cache)
     groups = {}
     omitted = [0] * 6
     proof = status.get('ct_sources', {})

@@ -81,7 +81,8 @@ available sources. Counters remain available when observations fail.
    cached in `/tmp/traffic/namemap.tsv`. The poll path then reads only that
    cache, which is what keeps a 32,000-key catalogue from costing more than the
    accounting itself. Replacing the catalogue (an upgrade) invalidates the
-   cache and everything is resolved again in one batch.
+   cache. The collector resolves current DNS names and names pinned to
+   connections in the same identity epoch before replacing the old map.
 
 5. **Per-host counters** (the `accounting` option, on by default). Everything
    above is conntrack and DNS, which cannot be the whole story: a conntrack
@@ -280,13 +281,19 @@ current DNS evidence and connections that outlive their DNS records.
 Install the package built for the router's architecture. The native reader
 uses the lifetime counters and descending closed ring. After startup it
 compares a nonempty scan with AWK on identical input before taking over.
-Only the reference result is billed on that scan. A mismatch keeps AWK
-until restart. Missing kernel support, ring gaps, counter resets and
-ambiguous keys use the reference reader. See `logread -e traffic`.
+Only the reference result is billed on that scan. After 4096 native scans
+the collector repeats this check on the next eligible nonempty snapshot.
+It checks that PPE credits follow their corresponding delta rows in order.
+A mismatch keeps AWK until restart. Missing kernel support, ring gaps,
+counter resets and ambiguous keys use the reference reader. See `logread -e traffic`.
 
 Identity and window publishing run sequentially in one collector-owned
 Python interpreter. Each operation reloads current evidence and has its
-own deadline. The worker retires after 4096 operations. For diagnosis,
+own deadline. An unacknowledged identity request suppresses the current
+evidence. The next successful scan checks the identity epoch before
+reusing any pinned names. Two consecutive failures of the same operation
+switch the collector to one-shot helpers until restart. The worker
+retires after 4096 operations. For diagnosis,
 set `TRAFFIC_NATIVE=0` or `TRAFFIC_RESIDENT=0` in the collector environment
 to select the original reader or one-shot Python processes respectively.
 

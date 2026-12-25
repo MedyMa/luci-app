@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Collector-owned interpreter. One request at a time, no shared RPC endpoint."""
 import json
+from itertools import zip_longest
 import os
 import select
 import signal
@@ -10,8 +11,24 @@ import time
 
 
 def compare(state):
-    """Approve a fast path only after a byte-for-byte ledger comparison."""
+    """Compare unordered lifetimes and the ordered credit/delta association."""
     os.chdir(state)
+
+    with open('native.json') as native, open('conntrack.json.new') as reference:
+        status = json.load(native)
+        if status != json.load(reference):
+            return False
+    if status['ct_sources']['coverage'] != 'unavailable':
+        # The classifier consumes credits in lockstep. Sorting both files
+        # independently would approve a permutation that loses PPE proof.
+        tick = str(status['sample_mono_ms']).encode()
+        with open('native.delta', 'rb') as flows, open('native.sources', 'rb') as tags:
+            for flow, tag in zip_longest(flows, tags):
+                if not flow or not tag:
+                    return False
+                fields = tag.rstrip(b'\n').split(b'\t')
+                if len(fields) != 8 or fields[0] != tick or fields[1:4] != flow.rstrip(b'\n').split(b'\t'):
+                    return False
 
     def rows(path, optional=False):
         try:
@@ -30,8 +47,7 @@ def compare(state):
     for suffix, path in [('delta', 'flow.delta'), ('sources', 'flow.sources'), ('state', 'flow.new')]:
         if rows('native.' + suffix) != rows(path, suffix != 'state'):
             return False
-    with open('native.json') as native, open('conntrack.json.new') as reference:
-        return json.load(native) == json.load(reference)
+    return True
 
 
 def prepare(state):
@@ -83,9 +99,11 @@ def serve(state, folder, parent):
             args = [os.fsdecode(item) for item in raw[:-1].split(b'\0')]
             if op == 'identity':
                 mode, dev, agh, log, limit, dump, project, cap, veto4, veto6, local = args
-                os.environ.update(TRAFFIC_ACTIVE_HINTS=project, TRAFFIC_NAME_LIMIT=cap,
-                                  TRAFFIC_VETO4=veto4, TRAFFIC_VETO6=veto6, TRAFFIC_LOCAL=local)
-                result = identity.enrich(state, mode, dev, agh, log, limit, dump, started + 2)
+                # Avoid accumulating putenv strings or passing neighbour lists
+                # into unrelated subprocesses over the lifetime of this worker.
+                options = dict(TRAFFIC_ACTIVE_HINTS=project, TRAFFIC_NAME_LIMIT=cap,
+                               TRAFFIC_VETO4=veto4, TRAFFIC_VETO6=veto6, TRAFFIC_LOCAL=local)
+                result = identity.enrich(state, mode, dev, agh, log, limit, dump, started + 2, options)
             else:
                 mode, interval = args
                 os.chdir(state)
