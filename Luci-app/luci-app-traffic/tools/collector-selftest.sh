@@ -78,14 +78,21 @@ echo "=== sh -n ==="
 apostrophes=$(awk '
     BEGIN { q = 0 }
     {
-        if (q % 2 == 0 && $0 ~ /^[[:space:]]*#/) next
-        line = $0
-        n = gsub(/\x27/, "\x27", line)
-        if (q % 2 == 1 && $0 ~ /^[[:space:]]*#/ && n > 0) {
-            printf "  line %d: %s\n", NR, $0
-            hits++
+        if (!q && $0 ~ /^[[:space:]]*#/) next
+        # Outside single quotes, a backslash escapes the next character
+        # (including a literal apostrophe in a shell case pattern).
+        # Inside single quotes even a backslash cannot escape a quote.
+        comment = ($0 ~ /^[[:space:]]*#/)
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (!q && c == "\\") { i++; continue }
+            if (c != "\047") continue
+            if (comment && q) {
+                printf "  line %d: %s\n", NR, $0
+                hits++
+            }
+            q = !q
         }
-        q += n
     }
     END { exit (hits > 0 ? 1 : 0) }
 ' "$COLLECTOR")
