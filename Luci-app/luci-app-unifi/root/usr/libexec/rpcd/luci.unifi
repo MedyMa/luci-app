@@ -183,6 +183,48 @@ def _management_status(out, cfg, state, snap, data):
                         and set(inactive) == set(snap["bindings"]))
 
 
+def _mlo_details(before, read):
+    """One optional native snapshot per MLO BSS between the two identity checks."""
+    groups, rejected = {}, set()
+    for (name, bssid, _, band), (_, (_, _, cookie, peers)) in before.items():
+        counts = getattr(peers, "link_counts", {})
+        if not counts or not any(record[0] == 2 for record in peers.values()):
+            continue
+        for row in read(name):
+            link, owner = row["link_mac"], row["mld_mac"]
+            if (row["bssid"] != bssid or row["cookie"] != cookie
+                    or peers.get(link) != (2, owner, row["generation"], row["ticket"])
+                    or row["setup"] != (link in peers.setup)
+                    or counts.get(link) != bin(row["valid_links"]).count("1")):
+                rejected.add(owner)
+                continue
+            groups.setdefault(owner, []).append((name, band, row))
+
+    result = {}
+    for owner, rows in groups.items():
+        first = rows[0][2]
+        valid = first["valid_links"]
+        ids = {r["link_id"] for _, _, r in rows}
+        if (owner in rejected or len(ids) != len(rows) or sum(1 << i for i in ids) != valid
+                or sum(r["setup"] for _, _, r in rows) != 1
+                or any(r["ticket"] != first["ticket"] or r["valid_links"] != valid
+                       or r["active_links"] != first["active_links"]
+                       for _, _, r in rows)):
+            continue
+        members = {(name, r["link_mac"]) for name, _, r in rows}
+        if len(members) != len(rows):
+            continue
+        details = []
+        for name, band, r in sorted(rows, key=lambda item: item[2]["link_id"]):
+            item = {k: r[k] for k in ("link_id", "setup", "nstr_bitmap", "tid_map_dl", "tid_map_ul")}
+            item.update(band=band, enabled=bool(first["active_links"] & (1 << r["link_id"])))
+            details.append(item)
+        caps = [key.upper() for key in ("emlsr", "emlmr", "epcs", "mscs")
+                if any(r.get(key + "_capable") for _, _, r in rows)]
+        result[owner] = members, dict(capabilities=caps, links=details)
+    return result
+
+
 def status(radio_details=False, client_details=False, *, model_edits=None, station_view=False):
     supported = StrictIdentity is not None and getattr(mlo_identity, "runtime_abi", lambda: None)() == 2
     if station_view and not supported:
@@ -303,6 +345,11 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
     raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
     # Read only for the client tab and inside the two identity censuses.
     signals = radio_signals(snap["aps"], before) if client_details and identity is not None else {}
+    details = {}
+    if client_details and not station_view and identity is not None:
+        read = getattr(getattr(mlo_identity, "native_collect", None), "link_details", None)
+        if read:
+            details = _mlo_details(before, read)
     if identity is not None:
         # Hold references to RAW link rows: finish() may canonicalize station MACs
         # or remove a whole uncertain VAP. Keep radio metrics indexed by link.
@@ -337,6 +384,15 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
                        configured=live.get("applied_htmode"), configured_width=configured_widths.get(band),
                        width=radio.get("bw"), width_layout=getattr(data, "radio_width_layouts", {}).get(band),
                        clients=radio.get("num_sta"), aps=[])
+            if radio_details:
+                if band == "6e" and live.get("puncture_config") in (15, 61440):
+                    row["puncture_config"] = live["puncture_config"]
+                policy = live.get("mlo_policy")
+                if isinstance(policy, dict):
+                    row["mlo_policy"] = {k: policy[k] for k in
+                        ("eht_emlsr", "eht_eml_timeout", "eht_eml_omn", "eht_t2lm")
+                        if type(policy.get(k)) is int and (0 <= policy[k] <= (10 if k == "eht_eml_timeout" else 1)
+                                                            or (k == "eht_t2lm" and policy[k] == 3))}
             if live.get("incomplete_associations"):
                 row["incomplete_associations"] = True
         for ap in data["vap_table"]:
@@ -403,6 +459,10 @@ def status(radio_details=False, client_details=False, *, model_edits=None, stati
                               uplink_ip=reported.get("uplink_ip"), ipv6=reported.get("ipv6") or [])
                 if identity_key != link or (ap["name"], link) in identity.mld_links:
                     client["mld_mac"] = identity_key
+                    if identity_key in details:
+                        members, info = details.pop(identity_key)
+                        if (ap["name"], link) in members and members <= identity.mld_links:
+                            client["mlo_detail"] = info
                 out["clients"].append(client)
                 if station_view:
                     continue

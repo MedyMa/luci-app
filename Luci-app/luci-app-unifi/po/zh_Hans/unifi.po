@@ -862,3 +862,24 @@ msgstr "R4 使用 PPE 采样和 NPU 辅助计数，Traffic 在本地识别应用
 
 msgid "Includes wired clients. Does not send application usage to the UCG or change routing."
 msgstr "包含有线设备。应用用量仅在本机统计，不上传至 UCG，不改变网络路由。"
+
+msgid "Peer capabilities"
+msgstr "终端能力"
+
+msgid "Setup link"
+msgstr "建立关联的链路"
+
+msgid "TID mapping enabled"
+msgstr "TID 映射已启用"
+
+msgid "TID mapping disabled"
+msgstr "TID 映射已停用"
+
+msgid "Downlink and uplink TID masks, not traffic rates"
+msgstr "下行和上行 TID 位图，不代表实时流量速率"
+
+msgid "Configured puncturing"
+msgstr "已配置的前导码打孔"
+
+msgid "Enabled"
+msgstr "已启用"

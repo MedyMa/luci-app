@@ -39,7 +39,12 @@ class RadioDetails(TestCase):
             self.assertNotIn("mlo_enabled", base)
             sample.assert_not_called()
             read.assert_called_with("overview", provision_network="wan", radio_details=False)
-            detail = rpc.status(True)["radios"][0]["aps"][0]
+            radios["6e"].update(puncture_config=15, mlo_policy=dict(eht_eml_timeout=0, eht_t2lm=2, unrelated=1))
+            result = rpc.status(True)["radios"]
+            six = next(r for r in result if r["band"] == "6e")
+            self.assertEqual(six["mlo_policy"], {"eht_eml_timeout": 0})
+            self.assertEqual(six["puncture_config"], 15)
+            detail = result[0]["aps"][0]
             read.assert_called_with("overview", provision_network="wan", radio_details=True)
             self.assertEqual(detail["multi_user"], local_bss["multi_user"])
             self.assertIs(detail["mlo_enabled"], True)

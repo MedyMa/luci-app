@@ -58,6 +58,44 @@ class NativeCollect(TestCase):
     def feed(self, flag, data):
         self.assertEqual(self.lib.feed(flag, data, len(data)), 0)
 
+    def test_link_details_are_opt_in_and_preserve_protocol_ids(self):
+        peer_row = struct.pack("<6s6s6sBQQBBBBHHHBB", AP, A, OWNER, 2, 31, 24,
+                               1, 2, 2, 13, 5, 5, 1, 0xf0, 0x0f)
+        ordinary = struct.pack("<6s6s6sBQQ12x", AP, B, B, 1, 32, 0)
+        self.feed(0x4d35, table(4))
+        with patch.object(Path, "read_text", return_value=AP.hex(":") + "\n"):
+            self.assertEqual(native.link_details("rai0"), [])
+            self.feed(0x4d3d, table(9, ordinary, peer_row))
+            self.assertEqual(native.link_details("../rai0"), [])
+            self.assertEqual(native.link_details("rai0"), [dict(
+                bssid=AP.hex(":"), link_mac=A.hex(":"), mld_mac=OWNER.hex(":"),
+                generation=31, ticket=24, cookie=37, setup=True, link_id=2,
+                valid_links=5, active_links=5, nstr_bitmap=1,
+                tid_map_dl=0xf0, tid_map_ul=0x0f, emlsr_capable=True,
+                emlmr_capable=False, epcs_capable=True, mscs_capable=True)])
+        self.assertEqual(self.lib.calls(0x4d35), 0)
+        self.assertEqual(self.lib.calls(0x4d3d), 1)
+        with patch.object(native, "library", object()):
+            self.assertEqual(native.link_details("rai0"), [])
+
+    def test_link_details_reject_inconsistent_evidence(self):
+        def row(ap=AP, link=A, link_id=0, valid=3, active=3, nstr=2, caps=2, ticket=24):
+            return struct.pack("<6s6s6sBQQBBBBHHHBB", ap, link, OWNER, 2, 31, ticket,
+                               0, 2, link_id, caps, valid, active, nstr, 255, 255)
+
+        with patch.object(Path, "read_text", return_value=AP.hex(":")):
+            for bad in (table(4, row()), table(9, row(), cookie=0), table(9, row()[:-1]),
+                        table(9, row(), row()), table(9, row(), row(link=B)),
+                        *(table(9, item) for item in (
+                            row(ap=B), row(link_id=16), row(link_id=2), row(valid=1),
+                            row(active=7), row(active=2), row(nstr=1), row(nstr=4),
+                            row(ticket=0), row(caps=16)))):
+                with self.subTest(wire=bad.hex()):
+                    self.lib.reset()
+                    self.feed(0x4d3d, bad)
+                    self.assertEqual(native.link_details("rai0"), [])
+                    self.assertEqual(self.lib.calls(0x4d3d), 1)
+
     def test_activity_and_mlo_match_python_with_ack_and_retry_resets(self):
         def collect(library):
             activity = agent.LocalActivity()

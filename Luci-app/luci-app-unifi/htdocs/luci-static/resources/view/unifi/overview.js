@@ -557,7 +557,11 @@ function radiosPanel(d) {
 			chip(r.up == null ? _('Unavailable') : r.up ? _('Radio up') : _('Radio down'), r.up ? 'ok' : '')]),
 		E('dl', { 'class': 'uf-radio-facts' }, [
 			metric(_('Channel'), r.channel), metric(_('Configured mode'), r.configured),
-			metric(r.up && operatingWidth(r) ? _('Operating width') : _('Channel width'), radioWidth(r))
+			metric(r.up && operatingWidth(r) ? _('Operating width') : _('Channel width'), radioWidth(r)),
+			...(r.puncture_config ? [metric(_('Configured puncturing'), '240 MHz · 0x' + r.puncture_config.toString(16).padStart(4, '0'))] : []),
+			...Object.entries(r.mlo_policy || {}).map(([key, value]) =>
+				metric(_('Configured %s').format(({eht_emlsr:'EMLSR', eht_eml_timeout:'EML TO', eht_eml_omn:'EML OMN', eht_t2lm:'T2LM'})[key]),
+					key === 'eht_eml_timeout' ? String(value) : value ? _('Enabled') : _('Disabled')))
 		]),
 		r.aps.length ? E('ul', { 'class': 'uf-aps', 'aria-label': _('Controller WLAN') }, r.aps.map(ap =>
 			E('li', { 'class': 'uf-ap' }, [
@@ -1100,6 +1104,22 @@ function clientActivity(root) {
 	};
 }
 
+function mloDetailLines(info) {
+	const hex = n => '0x' + n.toString(16).padStart(2, '0');
+	const lines = [];
+	if (info.capabilities.length)
+		lines.push(E('small', {}, t(_('Peer capabilities') + ' · ' + info.capabilities.join(' / '))));
+	for (const link of info.links) {
+		const state = link.enabled ? _('TID mapping enabled') : _('TID mapping disabled');
+		const pair = link.nstr_bitmap ? ' · NSTR ' + hex(link.nstr_bitmap) : '';
+		lines.push(E('small', {}, t('L' + link.link_id + ' · ' + bands[link.band] +
+			(link.setup ? ' · ' + _('Setup link') : '') + ' · ' + state)));
+		lines.push(E('small', { dir: 'ltr', title: _('Downlink and uplink TID masks, not traffic rates') },
+			t('TID ↓ ' + hex(link.tid_map_dl) + ' ↑ ' + hex(link.tid_map_ul) + pair)));
+	}
+	return lines;
+}
+
 function clientBody(group, links, columns, reload, stale) {
 	const first = group[0];
 	const names = new Set(group.map(c => c.name).filter(Boolean));
@@ -1115,6 +1135,7 @@ function clientBody(group, links, columns, reload, stale) {
 			[E('span', { 'class': 'uf-mlo' }, t('MLO'))] : [])]),
 		...(first.mld_mac || client.name ? [E('small', { dir: 'ltr' }, t(first.mld_mac ? 'MLD ' + owner : owner))] : []),
 		...(first.ssid ? [E('small', {}, [t('SSID '), E('bdi', {}, t(first.ssid))])] : []),
+		...(!stale ? group.flatMap(c => c.mlo_detail ? mloDetailLines(c.mlo_detail) : []) : []),
 		...(group.length === 1 && reload.activity ? reload.activity.line(first, stale) : [])
 	])]);
 	const v4 = group.map(c => c.ip).filter(Boolean);

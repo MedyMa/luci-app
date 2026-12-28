@@ -61,7 +61,8 @@ int __wrap_open(const char *path, int flags, ...)
 	} params[] = {
 		{"link_stats_abi", 0x4d33}, {"mpdu_abi", 0x4d38},
 		{"uplink_abi", 0x4d35}, {"dual_abi", 0x4d39},
-		{"inform6_abi", 0x4d3b}, {"rate_retry_abi", 0x4d37}
+		{"inform6_abi", 0x4d3b}, {"rate_retry_abi", 0x4d37},
+		{"link_details_abi", 0x4d3d}
 	};
 	for (unsigned i = 0; i < sizeof(params) / sizeof(*params); i++) {
 		if (!strstr(path, params[i].name) || !find(params[i].flag))

@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: 48cfe37f6de529aba7bd187a147579adfd6a63dc
+            revision: e9f807049ad6d9f3020d57c9b90b4612e751dc9c
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: cac5769f842c3c9b97fd5a81ca9e6d6af4d5b2b3
+            revision: 9c23ee4a3a39bf2b52ef5121bb743fd845f88703
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139
@@ -50,6 +50,7 @@ jobs:
             package/mtk/applications/vlan-bridge
             package/mtk/applications/datconf
             package/mtk/applications/mtwifi-cfg
+            package/mtk/applications/luci-app-mtwifi-cfg
             package/mtk/applications/mtwifi-dot1x
             package/mtk/drivers/wifi-profile
             package/utils/mtk-tops-accounting
@@ -77,6 +78,11 @@ jobs:
             jq -e 'type=="object"' "$f"
           done
           sh -n "$agent/schedule-boot"
+          wifi="$PWD/vendor/package/mtk/applications"
+          sh -n "$wifi/mtwifi-cfg/files/netifd/mtwifi.sh"
+          luac5.1 -p "$wifi/mtwifi-cfg/files/mtwifi-cfg/mtwifi_cfg"
+          node --check "$wifi/luci-app-mtwifi-cfg/root/usr/share/luci-app-mtwifi-cfg/wireless-mtk.js"
+          lua5.1 "$app/tests/mlo-policy.lua" "$wifi/mtwifi-cfg/files/mtwifi-cfg/mtwifi_cfg"
           luac5.1 -p "$PWD/vendor/package/mtk/applications/mtwifi-cfg/files/mtwifi-cfg/mtwifi_mlo"
           for module in client_models multi_user wireless; do
             luac5.1 -p "$agent/$module.lua"
@@ -170,7 +176,7 @@ jobs:
           readelf -h "$agent_lib/be14_collect.so" | grep -E 'Machine:[[:space:]]+AArch64'
           # OpenWrt sstrip removes section headers. Read the loader's dynamic symbol table.
           symbols=$(readelf --symbols --use-dynamic --wide "$agent_lib/be14_collect.so")
-          for symbol in be14_{peers,survey,signals,counters,devices,device_table,free_devices,system,loadavg,sensors,free_sensors,nl80211,airtime,activity_batch,radio_totals}; do
+          for symbol in be14_{peers,survey,signals,counters,devices,device_table,free_devices,system,loadavg,sensors,free_sensors,nl80211,airtime,activity_batch,radio_totals,link_details}; do
             grep -Eq "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+$symbol$" <<<"$symbols"
           done
           # Check the shipped stylesheet after LuCI's packaging filters run.

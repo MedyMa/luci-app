@@ -130,6 +130,36 @@ class BridgeEvidence(unittest.TestCase):
             read.assert_called_once()
 
 
+class MloCapabilities(unittest.TestCase):
+    def test_only_complete_same_association(self):
+        owner = '02:00:00:00:10:01'
+        before, rows = {}, {}
+        for i, link in enumerate((sta1, sta2)):
+            name, bssid = 'ra' + str(i), '02:00:00:01:00:0' + str(i)
+            peers = ident.PeerRecords()
+            peers[link] = (2, owner, i+1, 8)
+            peers.link_counts[link] = 2
+            if i == 0:
+                peers.setup.add(link)
+            before[name, bssid, 'ssid', ('na','6e')[i]] = ('lan', (i+1, 'br-lan', 7, peers))
+            rows[name] = [dict(link_mac=link, mld_mac=owner, bssid=bssid, cookie=7,
+                generation=i+1, ticket=8, setup=i == 0, link_id=i*2, valid_links=5,
+                active_links=1, nstr_bitmap=0, tid_map_dl=0 if i else 255,
+                tid_map_ul=0 if i else 255, epcs_capable=True)]
+        def snapshot():
+            return rpc._mlo_details(before, rows.get)
+        members, info = snapshot()[owner]
+        self.assertEqual(members, {('ra0', sta1), ('ra1', sta2)})
+        self.assertEqual(info['capabilities'], ['EPCS'])
+        self.assertEqual([item['enabled'] for item in info['links']], [True, False])
+        for key, value in dict(cookie=9, ticket=7, generation=1, link_id=0, active_links=5,
+                               valid_links=4, setup=True, bssid=owner).items():
+            with patch.dict(rows['ra1'][0], {key:value}):
+                self.assertEqual(snapshot(), {}, key)
+        rows['ra1'] = []
+        self.assertEqual(snapshot(), {})
+
+
 class LocalTelemetry(unittest.TestCase):
     def test_station_hints_keep_census_without_management_probes(self):
         for kind in ('A', 'B', 'C'):
