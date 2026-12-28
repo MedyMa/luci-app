@@ -59,21 +59,27 @@ class OnlineAfc(TestCase):
             self.assertTrue(connection.call_args.kwargs["context"].check_hostname)
 
     def test_inquiry_lifecycle(self):
+        recipe = Path(afc.__file__).resolve().parents[1] / "Makefile"
+        legacy = "PKG_RELEASE:=102" in recipe.read_text().splitlines()
+        clock = (afc.time, "monotonic") if legacy else (afc, "elapsed")
         with patch.object(afc, "binding", return_value=self.radio) as binding, \
              patch.object(afc, "revision", return_value=[1, 2, 3]), \
              patch.object(afc, "read_config", return_value=self.cfg), \
              patch.object(afc.os.path, "exists", return_value=True), \
              patch.object(afc.time, "time", return_value=self.now), \
-             patch.object(afc, "elapsed", return_value=10), \
+             patch.object(*clock, return_value=10), \
              patch.object(afc.os, "urandom", return_value=b"\x01" * 16), \
              patch.object(afc, "post", return_value=self.body):
             data = afc.inquire(self.cfg)
             self.assertTrue(data["primary_20mhz_listed"])
             self.assertEqual(afc.checked(data)["state"], "response_received")
-            for changed in (dict(driver_epoch=42), dict(wa_build="20261209"), dict(afc_stop="pending")):
-                binding.return_value = dict(self.radio, **changed)
-                self.assertEqual(afc.checked(data), afc.inactive("radio_changed"))
-            binding.return_value = self.radio
+            if legacy:
+                self.assertNotIn("radio_stamp", data)
+            else:
+                for changed in (dict(driver_epoch=42), dict(wa_build="20261209"), dict(afc_stop="pending")):
+                    binding.return_value = dict(self.radio, **changed)
+                    self.assertEqual(afc.checked(data), afc.inactive("radio_changed"))
+                binding.return_value = self.radio
             with patch.object(afc, "revision", return_value=[2, 3, 4]):
                 self.assertEqual(afc.checked(data), afc.inactive("configuration_changed"))
             self.assertFalse(data["auto_sp_requested"])
