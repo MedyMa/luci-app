@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: 0e4e1ce62dcfdb3df43eeb96e8206139d6c3efec
+            branch: mt798x-mt799x-6.6-mtwifi
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: fd8c655defeda21ee4ea7a116538f207d8bdec86
+            branch: main
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139
@@ -39,10 +39,11 @@ jobs:
       - uses: actions/checkout@v6.0.2
 
       - name: Get the BE14 package and its vendor dependency definitions
+        id: vendor_source
         uses: actions/checkout@v6.0.2
         with:
           repository: ${{ matrix.vendor }}
-          ref: ${{ matrix.revision }}
+          ref: refs/heads/${{ matrix.branch }}
           path: vendor
           sparse-checkout: |
             package/mtk/applications/be14-ucg
@@ -147,12 +148,12 @@ jobs:
         env:
           FORMAT: ${{ matrix.format }}
           VENDOR: ${{ matrix.vendor }}
-          REVISION: ${{ matrix.revision }}
+          CHECKED_OUT_SHA: ${{ steps.vendor_source.outputs.commit }}
         run: |
           mkdir artifacts
           vendor_sha=$(git -C vendor rev-parse --verify 'HEAD^{commit}')
           luci_sha=$(git rev-parse --verify 'HEAD^{commit}')
-          [[ "$vendor_sha" == "$REVISION" && "$luci_sha" == "$GITHUB_SHA" ]] || {
+          [[ "$vendor_sha" == "$CHECKED_OUT_SHA" && "$luci_sha" == "$GITHUB_SHA" ]] || {
             echo 'Unexpected UniFi source revision' >&2
             exit 1
           }

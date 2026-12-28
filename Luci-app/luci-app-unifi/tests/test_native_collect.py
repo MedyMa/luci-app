@@ -40,7 +40,7 @@ class NativeCollect(TestCase):
         tmp = TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         source = Path(native.__file__).resolve().parents[1] / "src/be14_collect.c"
-        # The standalone LuCI build pins r102. Only that release lacks BWP2/BMLA.
+        # Keep r102 fixtures usable when testing an older vendor checkout.
         cls.legacy = "PKG_RELEASE:=102" in (source.parents[1] / "Makefile").read_text().splitlines()
         lib = Path(tmp.name) / "fixture.so"
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-std=gnu11", "-O2", "-shared", "-fPIC",
