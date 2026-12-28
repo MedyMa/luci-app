@@ -140,8 +140,17 @@ jobs:
       - name: Collect packages
         env:
           FORMAT: ${{ matrix.format }}
+          VENDOR: ${{ matrix.vendor }}
+          REVISION: ${{ matrix.revision }}
         run: |
           mkdir artifacts
+          vendor_sha=$(git -C vendor rev-parse --verify 'HEAD^{commit}')
+          luci_sha=$(git rev-parse --verify 'HEAD^{commit}')
+          [[ "$vendor_sha" == "$REVISION" && "$luci_sha" == "$GITHUB_SHA" ]] || {
+            echo 'Unexpected UniFi source revision' >&2
+            exit 1
+          }
+          printf 'vendor=%s\nsource=%s\nluci=%s\n' "$VENDOR" "$vendor_sha" "$luci_sha" > artifacts/BUILD-INFO
           for pkg in be14-ucg vlan-bridge luci-app-unifi luci-i18n-unifi-zh-cn; do
             mapfile -t files < <(find sdk/bin/packages -type f \( -name "${pkg}_*.$FORMAT" -o -name "${pkg}-[0-9]*.$FORMAT" \))
             test "${#files[@]}" -eq 1
