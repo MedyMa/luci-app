@@ -4,19 +4,56 @@
 'require dom';
 'require poll';
 
-var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus' });
-var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary' });
-var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', params: [ 'hours', 'cursor', 'offset' ] });
-var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', params: [ 'range' ] });
+var callDpdkSnapshot = rpc.declare({ object: 'luci.dpdk', method: 'snapshot', reject: true, nobatch: true });
+var callNpuStatus = rpc.declare({ object: 'luci.traffic', method: 'getNpuStatus', reject: true, nobatch: true });
+var callSummary = rpc.declare({ object: 'luci.traffic', method: 'getSummary', reject: true, nobatch: true });
+var callHourlyChunk = rpc.declare({ object: 'luci.traffic', method: 'getHourlyChunk', reject: true, nobatch: true, params: [ 'hours', 'cursor', 'offset', 'revision' ] });
+var callSeries  = rpc.declare({ object: 'luci.traffic', method: 'getSeries', reject: true, nobatch: true, params: [ 'range' ] });
 var callResolveNow = rpc.declare({ object: 'luci.traffic', method: 'resolveNow' });
-var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive' });
+var callLive    = rpc.declare({ object: 'luci.traffic', method: 'getLive', reject: true, nobatch: true, params: [ 'compact' ] });
+
+// Keep a stalled RPC out of the other pollers. Late settlements have no
+// side effects. A chunked transfer gets a separate deadline per chunk.
+function timed(read, ms) {
+	return new Promise(function(resolve, reject) {
+		var timer = setTimeout(function() { reject(new Error('timeout')); }, ms || 4500);
+		try {
+			read().then(function(value) { clearTimeout(timer); resolve(value); },
+				function(err) { clearTimeout(timer); reject(err); });
+		}
+		catch (err) { clearTimeout(timer); reject(err); }
+	});
+}
+
+function lastSeen(at) {
+	return at ? _('Last sample') + ' ' + new Date(at).toLocaleTimeString() : _('Status unavailable');
+}
+
+function counter(n) { return Number.isSafeInteger(n) && n >= 0; }
+function bytePair(obj) { return obj && counter(obj.down) && counter(obj.up); }
+function appCounter(obj) { return bytePair(obj) && typeof obj.name === 'string' && obj.name !== ''; }
+
+function npuPercent(milli) {
+	if (!Number.isInteger(milli) || milli < 0 || milli > 100000) return '—';
+	if (milli === 0) return '0%';
+	if (milli < 10) return '<0.01%';
+	// Rounding must not imply that throttling or saturation was reached.
+	var hundredths = Math.round(milli / 10);
+	var below = (hundredths === 9500 || hundredths === 10000) && milli < hundredths * 10;
+	return (below ? '<' : '') + (hundredths / 100).toFixed(2) + '%';
+}
 
 /* Reassemble the complete snapshot before exposing any totals to the view. */
-function callHourly(hours) {
-	var chunks = [], cursor = '', offset = 0, total = null;
+function callHourly(hours, current, known) {
+	var chunks = [], cursor = '', offset = 0, total = null, revision = '';
 	function next() {
-		return callHourlyChunk(hours, cursor, offset).then(function(p) {
+		return timed(function() { return callHourlyChunk(hours, cursor, offset, offset ? '' : known || ''); }).then(function(p) {
+			if (current && !current()) throw new Error('Range changed');
 			if (p && p.error) throw new Error(p.error);
+			if (p && p.unchanged === true) {
+				if (offset || !known || p.revision !== known) throw new Error('Invalid history revision');
+				return null;
+			}
 			if (!p || typeof p.cursor !== 'string' || !p.cursor ||
 				(cursor && p.cursor !== cursor) || p.offset !== offset ||
 				!Number.isInteger(p.total) || p.total < 1 || p.total > 67108864 ||
@@ -27,12 +64,19 @@ function callHourly(hours) {
 				p.next > p.total || p.done !== (p.next === p.total) ||
 				(!p.done && raw.length !== 32768)) throw new Error('Incomplete history chunk');
 			for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+			if (!offset && typeof p.revision === 'string' && p.revision.length <= 64) revision = p.revision;
 			chunks.push(bytes); cursor = p.cursor; total = p.total; offset = p.next;
 			if (!p.done) return next();
 			var all = new Uint8Array(total), at = 0;
 			chunks.forEach(function(b) { all.set(b, at); at += b.length; });
 			var result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(all));
-			if (!result || !Array.isArray(result.hours)) throw new Error('Invalid history snapshot');
+			if (!result || !Array.isArray(result.hours) || !result.hours.every(function(b) {
+				return b && typeof b.hour === 'string' && (b.iface == null || bytePair(b.iface)) &&
+					(b.apps == null || Array.isArray(b.apps) && b.apps.every(appCounter)) &&
+					(b.clients == null || Array.isArray(b.clients)) &&
+					(b.iface || b.apps || b.clients);
+			})) throw new Error('Invalid history snapshot');
+			if (revision) result.revision = revision;
 			return result;
 		});
 	}
@@ -75,7 +119,7 @@ var RANGE_OPTIONS = [
 	/* "Since start" is not a window, so the curve cannot follow it: it keeps the
 	 * day tier, which is what the page opens on.  Every other choice is a window
 	 * and the curve shows exactly that window. */
-	{ value: 'session', label: 'Since start',   tier: '24h' },
+	{ value: 'session', label: 'Since start of period', tier: '24h' },
 	{ value: '1',       label: 'Last hour',     tier: '1h'  },
 	{ value: '12',      label: 'Last 12 hours', tier: '12h' },
 	{ value: '24',      label: 'Last 24 hours', tier: '24h' },
@@ -98,9 +142,7 @@ var CHART_W = 720, CHART_H = 190, CHART_PAD = { l: 10, r: 54, t: 14, b: 22 };
  * are sized in those units, so a 720-unit box scaled into a 275px column renders
  * 9-unit text at about 3.5px and flattens the plot into a 72px ribbon - the curve
  * is there, and nobody can read it.  Fewer units across means the same labels come
- * out at a readable size, and a squarer box keeps a usable plot height.  The
- * breakpoint matches the stylesheet, which lifts the 190px max-height there so the
- * aspect is not fought. */
+ * out at a readable size, and a squarer box keeps a usable plot height. */
 var CHART_NARROW_W = 300, CHART_NARROW_H = 130,
     CHART_NARROW_PAD = { l: 8, r: 42, t: 12, b: 20 },
     CHART_NARROW_MAX = 624;
@@ -116,7 +158,7 @@ var BUCKETS = {
 	'CDN': 1, 'Certificate': 1, 'Cloud Storage': 1, 'Communication': 1,
 	'Crypto': 1, 'DDNS': 1, 'DHCP': 1, 'DNS': 1,
 	'Education': 1, 'Email': 1, 'Entertainment': 1, 'Finance': 1,
-	'FLV': 1, 'Food': 1, 'Forums': 1, 'FTP': 1,
+	'FLV': 1, 'RTMP': 1, 'Food': 1, 'Forums': 1, 'FTP': 1,
 	'Games': 1, 'Geo': 1, 'Government': 1, 'Hardware': 1,
 	'Health': 1, 'HTTP': 1, 'ICMP': 1, 'IPSec': 1,
 	'IPTV': 1, 'L2TP': 1, 'Logistics': 1, 'Media': 1,
@@ -148,6 +190,9 @@ var SERVICE_ALIASES = {
 var SERVICE_TARGETS = {};
 Object.keys(SERVICE_ALIASES).forEach(function(k) { SERVICE_TARGETS[SERVICE_ALIASES[k]] = 1; });
 var ICON_ALIASES = {
+	/* Artwork only. Keep the original site labels and accounting separate. */
+	'googlevideo.com': 'youtube', 'gvt1.com': 'google',
+	'xn--ngstr-lra8j.com': 'google', 'oaistatic.com': 'openai',
 	'小米': 'xiaomi', '红米': 'xiaomi', '联想': 'lenovo', '华为': 'huawei',
 	'苹果': 'apple', '荣耀': 'honor', '三星': 'samsung', '一加': 'oneplus',
 	'华硕': 'asus', '戴尔': 'dell', '惠普': 'hp', '群晖': 'synology',
@@ -215,10 +260,9 @@ function groupServices(items) {
 function headlineTotals(s) {
 	var t = (s && s.totals) || {};
 	var ifc = s && s.iface;
-	if (ifc) {
-		var d = Number(ifc.down), u = Number(ifc.up);
-		if (isFinite(d) && isFinite(u) && d >= 0 && u >= 0)
-			return { down: d, up: u, total: d + u, source: 'iface' };
+	if (bytePair(ifc)) {
+		var d = ifc.down, u = ifc.up;
+		return { down: d, up: u, total: d + u, source: 'iface' };
 	}
 	d = Number(t.down) || 0;
 	u = Number(t.up) || 0;
@@ -274,7 +318,7 @@ var shippedIcons = null, cachedIcons = null, shippedIndexFailed = false,
 function fetchIconIndex(url, limit, fresh) {
 	var controller = typeof AbortController === 'function' ? new AbortController() : null;
 	var timer = controller ? setTimeout(function() { controller.abort(); }, 4000) : null;
-	var options = { credentials: 'omit', redirect: 'error', cache: fresh ? 'no-cache' : 'default' };
+	var options = { credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: fresh ? 'no-cache' : 'default' };
 	if (controller) options.signal = controller.signal;
 	return fetch(url, options).then(function(r) {
 		var length = r.headers && Number(r.headers.get('content-length'));
@@ -574,6 +618,38 @@ function makeDonut(items, total) {
 	return svg;
 }
 
+// TOPS is a static section on wide screens. The mobile button and its
+// expanded state survive polling and viewport changes.
+function hardwareHead(card, title, extra, mirror) {
+	var parts = [ el('span', { 'class': 'tf-tops-title' }, [ title ]) ];
+	if (card.topsToggle) parts.unshift(card.topsToggle);
+	return el(card.topsToggle ? 'div' : 'summary',
+		{ 'class': 'tf-tops-head' + (mirror ? ' tf-mirror-head' : '') }, parts.concat(extra));
+}
+
+function hardwareNote(card, title, state) {
+	dom.content(card, [ hardwareHead(card, title, [
+		el('span', { 'class': 'tf-tops-state' }, [ state ])
+	]) ]);
+	card.style.display = '';
+}
+
+function hardwareCard(title, tops) {
+	var card = el(tops ? 'section' : 'details', { 'class': 'tf-card tf-tops-card' });
+	if (tops) {
+		card.topsToggle = el('button', { type: 'button', 'class': 'tf-tops-toggle',
+			'aria-label': title, 'aria-expanded': 'false', click: function() {
+				var open = card.classList.toggle('tf-tops-open');
+				card.topsToggle.setAttribute('aria-expanded', String(open));
+			} });
+	}
+	else {
+		card.open = !(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(max-width: 52rem)').matches);
+	}
+	hardwareNote(card, title, _('Loading…'));
+	return card;
+}
+
 function el(tag, attrs, children) { return E(tag, attrs || {}, children || []); }
 
 /* Optional metadata only. Keep malformed or incomplete observations distinct
@@ -744,11 +820,15 @@ function topsStatusModel(r) {
 		usage.coverage === 'complete' && usage.unit === 'mean_core_busy_percent' &&
 		usage.core_count === 5 && uint(usage.percent_milli, 100000) ? usage.percent_milli / 1000 : null;
 	var cores = null;
-	if (utilization !== null && usage.cores && typeof usage.cores === 'object') {
+	if (utilization !== null && 'cores' in usage) {
 		var ids = ['Core0','Core1','Core2','Core3','CoreM'];
-		if (Object.keys(usage.cores).length === 5 && ids.every(function(id) { return uint(usage.cores[id], 100000); }) &&
-			Math.abs(ids.reduce(function(v, id) { return v + usage.cores[id]; }, 0) / 5 - usage.percent_milli) < 1)
-			cores = ids.map(function(id) { return { id: id, percent: usage.cores[id] / 1000 }; });
+		if (usage.cores && typeof usage.cores === 'object' && Object.keys(usage.cores).length === 5 &&
+			ids.every(function(id) { return uint(usage.cores[id], 100000); })) {
+			var sum = ids.reduce(function(v, id) { return v + usage.cores[id]; }, 0);
+			if ((sum ? Math.max(1, Math.floor(sum / 5)) : 0) === usage.percent_milli)
+				cores = ids.map(function(id) { return { id: id, percent: usage.cores[id] / 1000 }; });
+		}
+		if (!cores) utilization = null;
 	}
 	return {
 		diagnosis: topsDiagnosisModel(r, entries),
@@ -886,16 +966,12 @@ function makeRow(name, bucket, child, grouped) {
 	var icon = makeIcon(name);
 	var nameEl = el('span', { 'class': 'tf-app-name', 'title': name }, [ name ]);
 	var toggle = grouped ? el('button', { 'class': 'tf-disclose', 'type': 'button',
-		'aria-label': _('Show domains'), 'aria-expanded': 'false' }, [ '▸' ]) : null;
+		'aria-label': _('Show domains'), 'aria-expanded': 'false' }) : null;
 	var cells = {
 		total: el('td', { 'class': 'tf-num tf-total' }),
 		down:  el('td', { 'class': 'tf-num tf-down' }),
 		up:    el('td', { 'class': 'tf-num tf-up' }),
-		/* the cell says which window its figure belongs to: the recorded top
-		 * client is a current-run reading, the byte columns beside it may cover
-		 * the selected range */
-		top:   el('td', { 'class': 'tf-top',
-			'title': _('the busiest client of each application is recorded for the current run, while the byte columns can cover the selected range') }),
+		top:   el('td', { 'class': 'tf-top' }),
 		clients: el('td', { 'class': 'tf-num' })
 	};
 	var tr = el('tr', { 'class': (bucket ? 'tf-isbucket ' : '') +
@@ -925,14 +1001,9 @@ function updateRow(row, a, total, topScope) {
 	var topText = '—';
 	if (a.top) {
 		var tb = a.top_bytes || 0;
-		/* The recorded top client is a current-run figure while this row's own
-		 * bytes can cover the selected range (the archive stores the session
-		 * counters a range view cannot reconcile).  A ratio taken across the two
-		 * windows is not a share, so above 100% it is left off rather than
-		 * printed - 2458.0% in a 总量 column beside "30 MiB" is what it looked
-		 * like on a real page. */
+		// Hourly leaders cannot establish a client's share of the whole range.
 		topText = clientName(a.top) + (topScope === 'range' ? '' :
-			' ' + fmtBytes(tb) + (a.bytes && tb <= a.bytes
+			' ' + fmtBytes(tb) + (!a.limited && a.bytes && tb <= a.bytes
 				? ' (' + (100 * tb / a.bytes).toFixed(1) + '%)' : ''));
 	}
 	setText(row.cells.top, topText);
@@ -979,27 +1050,60 @@ function niceTop(peak) {
  * translucent area, drawn by hand so it needs no chart library and inherits the
  * page's colours.  A flat zero reads as a line on the floor rather than as a
  * gap. */
-function makeChart(series, interval) {
+function chartStats(series) {
+	var stats = { avgMax: 0, down: 0, up: 0, pk: null, pu: null };
+	var active = [];
+	series.forEach(function(p, index) {
+		stats.down += p.down;
+		stats.up += p.up;
+		var rate = Math.max(p.down, p.up);
+		stats.avgMax = Math.max(stats.avgMax, rate);
+		if (rate > 0) active.push(rate);
+		if (!(p.pn > 0)) return;
+		if (!stats.pk || p.pk > stats.pk.value) stats.pk = { index: index, value: p.pk };
+		if (!stats.pu || p.pu > stats.pu.value) stats.pu = { index: index, value: p.pu };
+	});
+	stats.sampleMax = stats.pk ? Math.max(stats.pk.value, stats.pu.value) : 0;
+	stats.top = niceTop(Math.max(stats.avgMax, stats.sampleMax));
+	// Speed tests can dominate even the interval averages. Use the active
+	// 90th percentile only to choose the scale, never to filter samples.
+	if (active.length >= 10 && stats.top >= 16) {
+		active.sort(function(a, b) { return a - b; });
+		var typical = active[Math.ceil(active.length * 0.9) - 1];
+		if (stats.top >= 16 * typical)
+			stats.knee = Math.max(1, niceTop(typical / 8), stats.top / 65536);
+	}
+	// For short series an isolated one-second peak can still dwarf the curves.
+	var avgTop = niceTop(stats.avgMax);
+	stats.split = !stats.knee && stats.avgMax > 0 && stats.top > 4 * avgTop ? avgTop : 0;
+	return stats;
+}
+
+function makeChart(series, interval, stats) {
 	var narrow = (typeof window !== 'undefined') && (window.innerWidth || 0) > 0 &&
 		window.innerWidth <= CHART_NARROW_MAX;
 	var pad = narrow ? CHART_NARROW_PAD : CHART_PAD;
+	if (stats.sampleMax > 0 && stats.sampleMax >= stats.avgMax)
+		pad = { l: pad.l, r: pad.r, t: 21, b: pad.b };
 	var W = narrow ? CHART_NARROW_W : CHART_W;
 	var H = narrow ? CHART_NARROW_H : CHART_H;
 	var iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
 	var n = series.length;
 
-	var peak = 0;
-	for (var i = 0; i < n; i++) {
-		if (series[i].down > peak) peak = series[i].down;
-		if (series[i].up > peak) peak = series[i].up;
-	}
-	var top = niceTop(peak);
+	var top = stats.top, split = stats.split, knee = stats.knee;
+	var logSpan = knee ? Math.log1p(top / knee) : 0;
 
-	var start = series[0].t, span = series[n - 1].t - start;
+	var start = n && series[0].t, span = n && series[n - 1].t - start;
 	var x = function(k) { return pad.l + (span > 0 ? (series[k].t - start) * iw / span : iw / 2); };
-	var y = function(v) { return pad.t + ih - (Math.max(0, Math.min(1, v / top)) * ih); };
+	var y = function(v) {
+		var ratio = v / top;
+		if (knee) ratio = Math.log1p(v / knee) / logSpan;
+		else if (split) ratio = v <= split ? 0.7 * v / split :
+			0.7 + 0.3 * (v - split) / (top - split);
+		return pad.t + ih * (1 - ratio);
+	};
 	var chunks = [], chunk = [];
-	for (i = 0; i < n; i++) {
+	for (var i = 0; i < n; i++) {
 		if (chunk.length && interval > 0 &&
 			(series[i].t - series[i - 1].t > interval * 2.5 || series[i].t <= series[i - 1].t)) {
 			chunks.push(chunk); chunk = [];
@@ -1013,13 +1117,46 @@ function makeChart(series, interval) {
 	});
 
 	/* horizontal grid, with the value on each line */
-	for (var gi = 0; gi <= 2; gi++) {
-		var gv = top * (gi / 2), gy = y(gv);
+	var ticks = split ? [0, split / 2, split, top] : [0, top / 2, top];
+	if (knee) {
+		// Invert the same transform for legible, non-overlapping rate ticks.
+		ticks = [0];
+		var divisions = narrow ? 4 : 5;
+		for (var j = 1; j < divisions; j++) {
+			var tick = niceTop(knee * Math.expm1(logSpan * j / divisions));
+			if (y(ticks[ticks.length - 1]) - y(tick) >= 16 && y(tick) - y(top) >= 16)
+				ticks.push(tick);
+		}
+		ticks.push(top);
+	}
+	// Align vertical guides and time labels on the same elapsed-time scale.
+	var parts = narrow ? 2 : 6, columns = parts * 4;
+	var mesh = S('g', { 'class': 'tf-chart-mesh', 'fill': 'none' });
+	function guide(x1, y1, x2, y2) {
+		mesh.appendChild(S('polyline', {
+			'points': x1 + ',' + y1 + ' ' + x2 + ',' + y2,
+			'vector-effect': 'non-scaling-stroke'
+		}));
+	}
+	for (var col = 0; col <= columns; col++) {
+		var gx = pad.l + iw * col / columns;
+		guide(gx, pad.t, gx, pad.t + ih);
+	}
+	svg.appendChild(mesh);
+	for (var gi = 0; gi < ticks.length; gi++) {
+		var gv = ticks[gi], gy = y(gv);
+		if (gi) {
+			var height = y(ticks[gi - 1]) - gy;
+			var rows = Math.max(1, Math.round(height / (narrow ? 19 : 16)));
+			for (var row = 1; row < rows; row++) {
+				var midY = gy + height * row / rows;
+				guide(pad.l, midY, W - pad.r, midY);
+			}
+		}
 		svg.appendChild(S('line', {
 			'x1': pad.l, 'x2': W - pad.r, 'y1': gy, 'y2': gy,
 			'class': 'tf-grid',
-			'stroke-width': 1,
-			'stroke-dasharray': gi === 0 ? '' : '3 4'
+			'stroke-width': 1, 'vector-effect': 'non-scaling-stroke'
 		}));
 		/* anchored at the SVG's right edge, not the plot's: the right padding is
 		 * the label's own gutter, and anchoring on the plot edge (which is what
@@ -1030,6 +1167,11 @@ function makeChart(series, interval) {
 			'class': 'tf-chart-tick', 'text': fmtRate(gv)
 		}));
 	}
+
+	if (split) svg.appendChild(S('text', {
+		'x': W - pad.r / 2, 'y': (y(split) + y(top)) / 2, 'text-anchor': 'middle',
+		'class': 'tf-chart-break', 'text': '//'
+	}));
 
 	/* A smooth curve through the samples rather than a chain of straight
 	 * segments.  Monotone cubic interpolation - the same shape d3 calls
@@ -1093,6 +1235,12 @@ function makeChart(series, interval) {
 		 * independently so a missing interval is not painted as traffic. */
 		chunks.forEach(function(indices) {
 			var segment = curve(key, indices);
+			if (indices.length === 1) {
+				var only = indices[0];
+				svg.appendChild(S('circle', { 'cx': x(only), 'cy': y(series[only][key]),
+					'r': 1.8, 'class': 'tf-sample-' + key }));
+				return;
+			}
 			d += segment;
 			area += segment + 'L' + x(indices[indices.length - 1]).toFixed(1) + ' ' + base +
 				' L' + x(indices[0]).toFixed(1) + ' ' + base + ' Z';
@@ -1100,37 +1248,54 @@ function makeChart(series, interval) {
 		svg.appendChild(S('path', { 'd': area, 'class': 'tf-area-' + key, 'stroke': 'none' }));
 		svg.appendChild(S('path', {
 			'd': d, 'fill': 'none', 'class': 'tf-curve tf-curve-' + key,
-			'stroke-width': 1.6, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+			'stroke-width': 1.35, 'vector-effect': 'non-scaling-stroke',
+			'stroke-linejoin': 'round', 'stroke-linecap': 'round'
 		}));
 	}
 
+	if (!n) return svg;
 	path('down');
 	path('up');
-	/* A one-second burst can dwarf the interval average. Keep the measured
-	 * average scale and mark clipped bursts at their containing interval. */
-	var maxima = { pk: null, pu: null };
-	for (i = 0; i < n; i++) {
-		if (!(series[i].pn > 0)) continue;
-		['pk', 'pu'].forEach(function(key) {
-			if (series[i][key] > top && (!maxima[key] || series[i][key] > maxima[key].value))
-				maxima[key] = { index: i, value: series[i][key] };
-		});
-	}
-	[['pk', 'down', -4], ['pu', 'up', 4]].forEach(function(mark) {
-		var found = maxima[mark[0]];
-		if (!found) return;
-		var mx = x(found.index) + mark[2], my = pad.t + 3;
+	// The tip uses the same coordinates as the grid. Keep the two markers
+	// on opposite sides of their tips if they share one time bucket.
+	[['pk', 'down', _('Received')], ['pu', 'up', _('Sent')]].forEach(function(mark) {
+		var found = stats[mark[0]];
+		if (!found || !found.value) return;
+		var mx = x(found.index), my = y(found.value);
+		var meanY = y(series[found.index][mark[1]]);
+		if (meanY - my > 10) svg.appendChild(S('line', {
+			'x1': mx, 'x2': mx, 'y1': my, 'y2': meanY,
+			'class': 'tf-guide-' + mark[1], 'stroke-dasharray': '2 3', 'opacity': 0.55
+		}));
+		var above = stats.pk.value >= stats.pu.value ? mark[0] === 'pk' : mark[0] === 'pu';
+		if (above && found.value >= stats.avgMax) {
+			svg.appendChild(S('text', {
+				'x': Math.max(pad.l + 30, Math.min(W - pad.r - 30, mx)),
+				'y': my - 10, 'text-anchor': 'middle',
+				'class': 'tf-peak-label', 'text': fmtRate(found.value)
+			}));
+		}
 		svg.appendChild(S('path', {
-			'd': 'M' + mx.toFixed(1) + ' ' + my + 'l-4 7h8z',
+			'd': 'M' + mx.toFixed(1) + ' ' + my.toFixed(1) + (above ? 'l-4 -7h8z' : 'l-4 7h8z'),
 			'class': 'tf-peak-mark tf-peak-mark-' + mark[1]
-		}, [S('title', { 'text': _('Peak (1 s)') + ': ' + fmtRate(found.value) })]));
+		}, [S('title', { 'text': mark[2] + ' · ' + _('Peak (1 s)') + ' ' + fmtRate(found.value) })]));
 	});
 
-	/* first and last timestamp, so the window is unambiguous */
+	// Place intermediate labels by elapsed time, including any missing intervals.
+	function timeLabel(t) {
+		if (span < 2 * 86400) return hhmm(t);
+		var date = new Date(t * 1000);
+		return (date.getMonth() + 1) + '/' + date.getDate() + ' ' + hhmm(t);
+	}
+	if (span >= parts * 60) {
+		for (var p = 1; p < parts; p++)
+			svg.appendChild(S('text', { 'x': pad.l + iw * p / parts, 'y': H - 6,
+				'text-anchor': 'middle', 'class': 'tf-chart-tick', 'text': timeLabel(start + span * p / parts) }));
+	}
 	svg.appendChild(S('text', { 'x': pad.l, 'y': H - 6, 'class': 'tf-chart-tick',
-		'text': hhmm(series[0].t) }));
+		'text': timeLabel(series[0].t) }));
 	svg.appendChild(S('text', { 'x': W - pad.r, 'y': H - 6, 'text-anchor': 'end',
-		'class': 'tf-chart-tick', 'text': hhmm(series[n - 1].t) }));
+		'class': 'tf-chart-tick', 'text': timeLabel(series[n - 1].t) }));
 
 	return svg;
 }
@@ -1151,8 +1316,11 @@ function realtimeModel(r) {
 		typeof r.device !== 'string' || !/^[a-zA-Z0-9_.:@-]{1,64}$/.test(r.device) ||
 		!finite(r.bps_down) || !finite(r.bps_up) || !packet(r.pps_down) || !packet(r.pps_up) ||
 		(r.ready === 1 && (!finite(r.dt) || r.dt <= 0 || r.dt > 2.5))) return null;
-	var age = Date.now() / 1000 - r.at;
-	return { raw: r, fresh: age >= -2 && age <= 5 };
+	// New RPCs supply the age at read time. Older ones only have wall time.
+	if (r.age_ms !== undefined)
+		return { raw: r, fresh: counter(r.age_ms) && r.age_ms < 5000, age: r.age_ms };
+	var age = Date.now() - r.at * 1000;
+	return { raw: r, fresh: age >= -2000 && age < 5000, age: Math.max(0, age) };
 }
 
 return view.extend({
@@ -1162,10 +1330,16 @@ return view.extend({
 	 * stays available for watching the current session move. */
 	range: '24',
 
-	load: function() { return callSummary(); },
+	load: function() { return Promise.resolve(); },
 
-	render: function(summary) {
-		this.summary = summary || {};
+	render: function() {
+		this.summary = null;
+		// History revision belongs to the rendered DOM, not a previous view.
+		this.historyRequest = null;
+		this.historyAt = null;
+		this.historyRevision = '';
+		this.historyState = _('Loading…');
+		this.summaryState = _('Loading…');
 		var self = this;
 
 		this.rateDown = el('b', {}, [ '—' ]);
@@ -1197,7 +1371,7 @@ return view.extend({
 		this.rowsEl   = el('tbody');
 		this.diagEl   = el('div', { 'class': 'tf-diag' });
 		this.chartEl  = el('div', { 'class': 'tf-chart' });
-		this.chartNote = el('span', { 'class': 'tf-chart-note' });
+		this.chartNote = el('span', { 'class': 'tf-chart-note' }, [ _('Loading…') ]);
 		/* The key for the two curves.  They are drawn in the same colours the
 		 * chart uses, so a small upload curve is identifiable rather than
 		 * looking like a stray line at the floor. */
@@ -1211,9 +1385,14 @@ return view.extend({
 		 * comment on.  Hidden until there is something to say. */
 		this.diagCardEl = el('div', { 'class': 'tf-card tf-diag-card' }, [ this.diagEl ]);
 		this.diagCardEl.style.display = 'none';
-		this.topsCardEl = el('div', { 'class': 'tf-card tf-tops-card',
-			'role': 'region', 'aria-label': _('NPU / TOPS') });
-		this.topsCardEl.style.display = 'none';
+		this.topsCardEl = hardwareCard(_('NPU / TOPS'), true);
+		this.topsHeader = null;
+		// The 2s mirror poll owns this value; keep the node across 5s TOPS redraws.
+		this.topsReturnsEl = el('span', {}, [ '—' ]);
+		if (this.mirrorFields) this.mirrorFields.closeHint();
+		this.mirrorFields = null;
+		this.mirrorUntil = 0;
+		this.mirrorCard = hardwareCard(_('DPDK passive sample'));
 		/* One day by default: it is the window that answers "what has been
 		 * happening", where the hour view is mostly the last few minutes. */
 		/* the chart tier is derived from the range, never chosen separately */
@@ -1242,15 +1421,19 @@ return view.extend({
 					el('div', { 'class': 'tf-hero-cap' }, [ _('TX packets') ]),
 					this.totalEl,
 					el('div', { 'class': 'tf-rate tf-rate-down' }, [
-						el('span', { 'class': 'tf-rate-arrow' }, [ '↓' ]), this.rateDown
+						rateArrow(false), this.rateDown
 					]),
 					el('div', { 'class': 'tf-rate tf-rate-up' }, [
-						el('span', { 'class': 'tf-rate-arrow' }, [ '↑' ]), this.rateUp
+						rateArrow(true), this.rateUp
 					]),
 					el('div', { 'class': 'tf-rate tf-packets' }, [ this.packetsDown ]),
 					el('div', { 'class': 'tf-rate tf-packets' }, [ this.packetsUp ])
 				]),
-				el('div', { 'class': 'tf-hero-ctl' }, [ this.rangePicker.node ])
+				el('div', { 'class': 'tf-hero-ctl' }, [
+					this.rangePicker.node,
+					this.windowNote = el('small', {}, [ _('Loading…') ]),
+					this.liveNote = el('small', {}, [ 'WAN · ' + _('Loading…') ])
+				])
 			]),
 
 
@@ -1268,6 +1451,7 @@ return view.extend({
 
 			statCard,
 			this.topsCardEl,
+			this.mirrorCard,
 
 			/* The composition sits above the table rather than beside it: the two
 			 * were a flexible two-column row, and below the tablet breakpoint that
@@ -1275,7 +1459,7 @@ return view.extend({
 			 * a band of empty page beside the donut.  Above the table it is one
 			 * readable block at every width, and the legend can spread sideways
 			 * instead of being squeezed into one column. */
-			el('div', { 'class': 'tf-card tf-donut-card' }, [
+			this.donutCardEl = el('div', { 'class': 'tf-card tf-donut-card' }, [
 				el('div', { 'class': 'tf-donut-wrap' }, [
 					this.donutEl,
 					/* The legend is its own labelled block: as a bare list of names
@@ -1293,8 +1477,8 @@ return view.extend({
 			]),
 			]),
 
-			el('div', { 'class': 'tf-card tf-list-card' }, [
-				el('table', { 'class': 'table tf-table' }, [
+			this.listCardEl = el('div', { 'class': 'tf-card tf-list-card' }, [
+				el('table', { 'class': 'tf-table' }, [
 					/* the column widths: under fixed layout these are what the
 					 * browser actually uses, and no theme rule on th/td can
 					 * override them */
@@ -1311,16 +1495,7 @@ return view.extend({
 						el('th', { 'class': 'tf-num' }, [ _('Total traffic') ]),
 						el('th', { 'class': 'tf-num' }, [ _('Received') ]),
 						el('th', { 'class': 'tf-num' }, [ _('Sent') ]),
-						/* The per-application client figure is recorded for the
-						 * current run - the archive keeps the correlation it was
-						 * built from, which is the session counters - while the
-						 * byte columns beside it can cover the selected range.  The
-						 * column says which window it belongs to, because a
-						 * percentage taken across the two is what printed 114.7%
-						 * and 2458% on a real page. */
-						el('th', { 'class': 'tf-top-h',
-							'title': _('the busiest client of each application is recorded for the current run, while the byte columns can cover the selected range') },
-							[ _('Top client (this session)') ]),
+						this.topHead = el('th', { 'class': 'tf-top-h' }, [ _('Top client') ]),
 						this.clientsHead = el('th', { 'class': 'tf-num' }, [ _('Client count') ])
 					]) ]),
 					this.rowsEl
@@ -1330,56 +1505,282 @@ return view.extend({
 			this.diagCardEl
 		]);
 
+		this.listCardEl.hidden = true;
 		injectCss();
-		/* which icons exist, shipped and fetched: one small request each, so the
-		 * page never asks for an icon that is not there */
-		ensureIconIndexes();
-		/* the page works out its own dark mode; see watchTheme() */
 		watchTheme(node);
-		this.refresh(false);
+		// LuCI may run its first tick immediately after render. Start reads
+		// now, coalescing that tick without delaying the first paint.
+		function watch(fn, seconds) {
+			var start = performance.now(), first = fn.call(self);
+			poll.add(function() {
+				if (performance.now() - start < 300) return first;
+				return fn.call(self);
+			}, seconds);
+		}
+		this.refresh();
 		this.loadSeries();
-		this.pollTops();
-		poll.add(L.bind(this.pollTops, this), 5);
+		watch(this.pollLive, 1);
+		watch(this.pollMirror, 2);
+		watch(this.pollTops, 5);
+		// Timers may be suspended in a background tab.
+		var topsCard = this.topsCardEl;
+		document.addEventListener('visibilitychange', function visible() {
+			if (!topsCard.isConnected || self.topsCardEl !== topsCard)
+				return document.removeEventListener('visibilitychange', visible);
+			if (!document.hidden) {
+				self.pollTops();
+				self.pollMirror();
+			}
+		});
+		ensureIconIndexes();
+		var started = performance.now();
 		poll.add(L.bind(function() {
+			if (performance.now() - started < 300) return;
 			this.ticks = (this.ticks || 0) + 1;
-			if (this.ticks % 12 === 0 && !document.hidden) refreshWebsiteIcons();
+			if (document.hidden) { this.seriesStale = true; return; }
+			if (this.ticks % 12 === 0) refreshWebsiteIcons();
 			/* the chart moves on a slower clock than the counters: a redraw
 			 * every 5 s of 360 points is work nobody can see.  A tab that was
 			 * hidden is refreshed at once, though, so it never shows stale
 			 * numbers after being brought back. */
 			if (this.seriesStale || this.ticks % 6 === 0) this.loadSeries();
-			return this.refresh(false);
+			// A long archive transfer does not hold up the collector.
+			this.refresh();
 		}, this), 5);
-		/* The realtime meter has its own one-second clock.  LuCI's poll scheduler
-		 * ticks on a 1000 ms setInterval and treats the interval as a number of
-		 * ticks, so 1 is valid and fires on every tick.
-		 *
-		 * pollLive skips hidden tabs. The shared worker also sleeps after all
-		 * watchers stop asking for samples. */
-		poll.add(L.bind(this.pollLive, this), 1);
 		return node;
 	},
 
-	/* Optional provider, metadata only. Never contributes to totals/rates. */
-	pollTops: function() {
+	/* Read a single window. Never feed these observations into WAN accounting. */
+	pollMirror: function() {
+		var card = this.mirrorCard;
 		if (document.hidden) return Promise.resolve();
-		return callNpuStatus().then(L.bind(function(r) {
-			var model = topsStatusModel(r);
-			if (!model) {
-				if (this.lastTops) this.renderTops(this.lastTops, true);
-				else this.topsCardEl.style.display = 'none';
-				return;
+		var seq = this.mirrorSeq = (this.mirrorSeq || 0) + 1;
+		var started = performance.now();
+		// An expired sample loses its numbers, not its place in the page.
+		// Only an explicit stop or sustained unavailability collapses it.
+		var stale = L.bind(function(reason) {
+			if (this.mirrorCard !== card) return;
+			this.mirrorUntil = 0;
+			clearTimeout(this.mirrorExpiry);
+			setText(this.topsReturnsEl, '—');
+			if (!this.mirrorFields || this.mirrorFields.card !== card) return hardwareNote(card, _('DPDK passive sample'), reason || _('Status unavailable'));
+			this.mirrorFields.caption.textContent = reason || _('Snapshot out of date') + ' · ' + lastSeen(this.mirrorAt);
+			this.mirrorFields.values.forEach(function(v) { v.textContent = '—'; });
+			if (reason) card.style.display = '';
+		}, this);
+		var stop = L.bind(function() {
+			if (this.mirrorCard !== card) return;
+			this.mirrorUntil = 0;
+			clearTimeout(this.mirrorExpiry);
+			clearTimeout(this.mirrorRemoval);
+			setText(this.topsReturnsEl, '—');
+			if (this.mirrorFields) this.mirrorFields.closeHint();
+			card.style.display = 'none';
+		}, this);
+		// Background timers may have been suspended. Expire before awaiting RPC.
+		if (this.mirrorUntil && started >= this.mirrorUntil) stale();
+		return timed(callDpdkSnapshot, 1800).then(L.bind(function(r) {
+			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
+			if (r && r.ok === true && r.monitoring === false) return stop();
+			if (r && r.ok === true && r.monitoring === true && r.probing === true)
+				return stale(_('CX0 self-check in progress, sampling has not started'));
+			// current_sample() rejected the record (e.g. link changed or sample
+			// expired). This successful reply invalidates the previous numbers.
+			if (r && r.ok === true && r.monitoring === true && !r.stats) return stale();
+			var s = r && r.stats;
+			var age = r && r.age_ms + performance.now() - started;
+			if (!s || r.ok !== true || !['lan', 'wan', 'dpdkmirror0'].includes(r.source) ||
+			    typeof r.name !== 'string' || !/^[\w.-]{1,15}$/.test(r.name) ||
+			    !Number.isInteger(r.age_ms) || r.age_ms < 0 ||
+			    !['frames', 'bytes', 'duration_ms', 'ipv4', 'ipv6', 'arp', 'tagged'].every(function(k) {
+				    return Number.isSafeInteger(s[k]) && s[k] >= 0;
+			    }) || !s.duration_ms || !!s.frames !== !!s.bytes || (!s.frames && s.socket_drops > 0) ||
+			    s.frames > 65536 || s.ipv4 + s.ipv6 + s.arp > s.frames ||
+			    s.tagged > s.frames || s.limited !== (s.frames === 65536)) throw new Error('Invalid sample');
+
+			if (age >= 8000) return stale();
+			this.mirrorAt = Date.now() - age;
+			this.mirrorUntil = started + 8000 - r.age_ms;
+			var caption = r.name + ' · ' + s.duration_ms + ' ms' +
+				(s.limited ? ' · ' + _('Sample limit reached') : '');
+			var metrics = [[_('Sampled frames'), s.frames], [_('Sampled bytes'), fmtBytes(s.bytes)],
+				['IPv4', s.ipv4], ['IPv6', s.ipv6], ['ARP', s.arp], ['VLAN', s.tagged]];
+			var hasNpu = Number.isSafeInteger(s.npu_frames) && s.npu_frames >= 0 && s.npu_frames <= s.frames;
+			if (s.cpu_frames !== undefined && (!hasNpu || !counter(s.cpu_frames) ||
+			    s.cpu_frames + s.npu_frames !== s.frames)) throw new Error('Inconsistent frame counts');
+			var drops = Number.isSafeInteger(s.socket_drops) && s.socket_drops >= 0 && s.socket_drops <= 4294967295;
+			var loss = '—';
+			if (drops && counter(s.socket_packets) && s.socket_packets > 0 &&
+			    s.socket_packets <= 4294967295 && s.socket_packets >= s.socket_drops + s.frames) {
+				var pct = 100 * s.socket_drops / s.socket_packets;
+				loss = !s.socket_drops ? '0%' : pct < 0.001 ? '<0.001%' : pct.toFixed(3) + '%';
 			}
-			this.lastTops = model;
-			var age = Date.now() / 1000 - r.sampled_at;
-			this.renderTops(model, !Number.isSafeInteger(r.sampled_at) || age < -2 || age > 30);
+			var truncated = Number.isSafeInteger(s.truncated) && s.truncated >= 0 && s.truncated <= s.frames;
+			metrics.push([_('CX0 verified L2 frames'), hasNpu ? s.npu_frames : '—'],
+				[_('CPU-only L2 frames'), hasNpu ? s.frames - s.npu_frames : '—'],
+				[_('Capture socket drops'), drops ? s.socket_drops + ' · ' + loss : '—'],
+				[_('Truncated copies'), truncated ? s.truncated : '—']);
+			// Tuple metrics describe subsets of this sample, never additional bytes.
+			var flow = s.flow;
+			var tuples = flow && flow.enabled === true && flow.invalid === false &&
+				['packets', 'hits', 'verified', 'throttled', 'errors'].every(function(k) {
+					return Number.isSafeInteger(flow[k]) && flow[k] >= 0;
+				}) && flow.packets <= s.ipv4 + s.ipv6 &&
+				flow.hits + flow.verified + flow.throttled <= flow.packets;
+			metrics.push([_('Parsed five-tuple frames'), tuples ? flow.packets : '—'],
+				[_('Tuple cache hits'), tuples ? flow.hits : '—'],
+				[_('CX0 verified frames'), tuples ? flow.verified : '—'],
+				[_('Throttled tuple frames'), tuples ? flow.throttled : '—']);
+			if ((flow && flow.invalid === true) || (s.ppe_delta && s.ppe_delta.rules_error === true))
+				caption += ' · ' + _('Rule file unavailable or invalid');
+			if (s.ppe_delta && s.ppe_delta.cx0_disabled === true)
+				caption += ' · ' + _('PPE verification failed, using CPU');
+			if (s.classifier_reason === 'probe_failed')
+				caption += ' · ' + _('CX0 self-check failed, using CPU');
+			if (s.classifier_reason === 'batch_failed')
+				caption += ' · ' + _('L2 submission or verification failed, using CPU');
+			if (tuples && flow.errors) caption += ' · ' + _('Tuple verification failed, using CPU');
+			var d = s.tops_returns;
+			var returns = d && Number.isSafeInteger(d.frames) && d.frames >= 0 &&
+				Number.isSafeInteger(d.bytes) && d.bytes >= 0;
+			setText(this.topsReturnsEl, returns ? d.frames + ' · ' + fmtBytes(d.bytes) : '—');
+			if (s.reduced === true) {
+				var reduced = s.reduced_reason === 'cooling' ? _('NPU load protection, slower sampling') :
+					s.reduced_reason === 'load_unknown' ? _('Per-core load unavailable, slower sampling') :
+					s.reduced_reason === 'rx_pressure' && s.socket_drops > 0 ? _('Capture drops, slower sampling') : _('Slower sampling');
+				caption += ' · ' + reduced;
+			}
+
+			var fields = this.mirrorFields;
+			if (!fields || fields.card !== card) {
+				fields = this.mirrorFields = { card: card, values: [],
+					caption: el('span', { 'class': 'tf-tops-subtitle' }) };
+				var hint = el('span', { 'class': 'tf-mirror-tip', id: 'tf-mirror-tip', role: 'tooltip' },
+					[ _('Samples may overlap and do not count toward traffic totals.') ]);
+				var help = el('button', { 'class': 'tf-mirror-help', type: 'button', 'aria-describedby': 'tf-mirror-tip',
+					'aria-label': _('DPDK passive sample'), 'aria-expanded': 'false' }, [ 'ⓘ' ]);
+				var anchor = el('span', { 'class': 'tf-mirror-anchor' }, [ help ]);
+				var pinned = false;
+				// Keep the hint above the sampling grid. When the card is at
+				// the top of the viewport, place it below the header.
+				function placeHint() {
+					if (hint.hidden) return;
+					var header = anchor.parentNode;
+					var above = header.getBoundingClientRect().top >= hint.offsetHeight + 12;
+					hint.classList.toggle('tf-above', above);
+					var left = help.offsetLeft + (help.offsetWidth - hint.offsetWidth) / 2;
+					hint.style.left = Math.max(0, Math.min(left, header.clientWidth - hint.offsetWidth)) + 'px';
+				}
+				function dismiss(e) {
+					if (e.key === 'Escape' || (e.type === 'pointerdown' && !anchor.contains(e.target) && !hint.contains(e.target))) closeHint();
+				}
+				function showHint(on) {
+					hint.hidden = !on;
+					help.setAttribute('aria-expanded', String(on));
+					var listen = on ? 'addEventListener' : 'removeEventListener';
+					document[listen]('keydown', dismiss);
+					document[listen]('pointerdown', dismiss, true);
+					window[listen]('resize', placeHint);
+					window[listen]('scroll', placeHint, true);
+					if (on) placeHint();
+				}
+				function closeHint() { pinned = false; showHint(false); }
+				fields.closeHint = closeHint;
+				fields.placeHint = placeHint;
+				hint.hidden = true;
+				anchor.addEventListener('pointerenter', function(e) { if (e.pointerType === 'mouse') showHint(true); });
+				anchor.addEventListener('pointerleave', function() { if (!pinned) showHint(false); });
+				help.addEventListener('focus', function() { showHint(true); });
+				help.addEventListener('click', function(e) {
+					e.preventDefault();
+					help.focus({ preventScroll: true });
+					pinned = !pinned;
+					showHint(pinned);
+				});
+				hint.addEventListener('click', function(e) { e.preventDefault(); });
+				help.addEventListener('blur', closeHint);
+				function metric(pair) {
+					var value = el('b', { 'class': 'tf-tops-value' });
+					fields.values.push(value);
+					var content = [ el('span', { 'class': 'tf-tops-label' }, [ pair[0] ]), value ];
+					return el('div', { 'class': 'tf-tops-metric' }, content);
+				}
+				dom.content(card, [
+					hardwareHead(card, _('DPDK passive sample'), [ anchor, fields.caption, hint ], true),
+					el('div', { 'class': 'tf-tops-metrics' }, metrics.map(metric))
+				]);
+			}
+			if (fields.caption.textContent !== caption) fields.caption.textContent = caption;
+			metrics.forEach(function(pair, i) {
+				var text = String(pair[1]);
+				if (fields.values[i].textContent !== text) fields.values[i].textContent = text;
+			});
+			if (card.style.display === 'none') card.style.display = '';
+			fields.placeHint();
+			clearTimeout(this.mirrorExpiry);
+			clearTimeout(this.mirrorRemoval);
+			this.mirrorExpiry = setTimeout(stale, 8000 - age);
+			this.mirrorRemoval = setTimeout(stop, 30000 - age);
 		}, this)).catch(L.bind(function() {
-			if (this.lastTops) this.renderTops(this.lastTops, true);
-			else this.topsCardEl.style.display = 'none';
+			if (this.mirrorSeq !== seq || this.mirrorCard !== card) return;
+			// The expiry timer still clears every metric eight seconds after sampling.
+			if (card.style.display === 'none') return;
+			if (!this.mirrorUntil || performance.now() >= this.mirrorUntil) return stale();
+			this.mirrorFields.caption.textContent = lastSeen(this.mirrorAt);
 		}, this));
 	},
 
-	renderTops: function(m, stale) {
+	/* Optional provider, metadata only. Never contributes to totals/rates. */
+	expireTops: function() {
+		if (!this.lastTops || performance.now() < this.topsUntil) return;
+		this.renderTops(this.lastTops, true);
+		this.lastTops = null;
+		clearTimeout(this.topsExpiry);
+	},
+
+	pollTops: function() {
+		if (document.hidden) return Promise.resolve();
+		this.expireTops();
+		var started = performance.now(), card = this.topsCardEl;
+		var seq = this.topsSeq = (this.topsSeq || 0) + 1;
+		return timed(callNpuStatus).then(L.bind(function(r) {
+			if (seq !== this.topsSeq || card !== this.topsCardEl) return;
+			if (r && r.available === false) {
+				clearTimeout(this.topsExpiry);
+				this.lastTops = this.topsHeader = null;
+				if (r.coverage === 'provider_missing') card.style.display = 'none';
+				else hardwareNote(card, _('NPU / TOPS'), _('Status unavailable'));
+				return;
+			}
+			var model = topsStatusModel(r);
+			if (!model || !counter(r.sampled_at) || !r.sampled_at) throw new Error('Invalid TOPS sample');
+			if (r.age_ms !== undefined && !counter(r.age_ms)) throw new Error('Invalid TOPS age');
+			var now = performance.now();
+			var age = r.age_ms === undefined ? Date.now() - r.sampled_at * 1000 :
+				r.age_ms + now - started;
+			// A repeated read of the same cache cannot renew its lifetime.
+			var key = r.sample_mono_ms === undefined ? 'wall:' + r.sampled_at : 'boot:' + r.sample_mono_ms;
+			var until = now + 30000 - Math.max(0, age);
+			if (age < -2000) until = now;
+			if (this.topsKey === key) until = Math.min(until, this.topsUntil);
+			else this.topsAt = Date.now() - age;
+			this.topsKey = key;
+			this.topsUntil = until;
+			this.lastTops = model;
+			clearTimeout(this.topsExpiry);
+			if (now >= until) return this.expireTops();
+			this.renderTops(model, false);
+			this.topsExpiry = setTimeout(L.bind(this.expireTops, this), Math.ceil(until - now));
+		}, this)).catch(L.bind(function() {
+			if (seq !== this.topsSeq || card !== this.topsCardEl) return;
+			this.expireTops();
+			if (this.lastTops) this.renderTops(this.lastTops, false, true);
+			else if (!this.topsHeader && card.style.display !== 'none')
+				hardwareNote(card, _('NPU / TOPS'), _('Status unavailable'));
+		}, this));
+	},
+
+	renderTops: function(m, stale, failed) {
 		var metric = function(label, value, note) {
 			return el('div', { 'class': 'tf-tops-metric' }, [
 				el('span', { 'class': 'tf-tops-label' }, [ label ]),
@@ -1389,33 +1790,46 @@ return view.extend({
 		};
 		var firmware = !m.present ? _('Not loaded') : !m.readable ? _('Status unavailable') :
 			m.ready ? _('Ready') : _('Not ready');
-		var header = el('div', { 'class': 'tf-tops-head' }, [
-			el('div', {}, [
-				el('div', { 'class': 'tf-tops-title', 'role': 'heading', 'aria-level': '3' }, [ _('NPU / TOPS') ]),
-				el('span', { 'class': 'tf-tops-subtitle' }, [ _('Tunnel acceleration') ])
-			]),
-			el('span', { 'class': 'tf-tops-badge ' + (stale ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : '') },
-				[ stale ? _('Snapshot out of date') : firmware ])
-		]);
+		// Keep the header and its mobile focus across five-second refreshes.
+		if (!this.topsHeader) {
+			this.topsHeader = { badge: el('span'), body: el('div') };
+			dom.content(this.topsCardEl, [
+				hardwareHead(this.topsCardEl, _('NPU / TOPS'), [
+					el('span', { 'class': 'tf-tops-subtitle' }, [ _('Tunnel acceleration') ]),
+					this.topsHeader.badge
+				]),
+				this.topsHeader.body
+			]);
+		}
+		var badge = this.topsHeader.badge;
+		badge.setAttribute('class', 'tf-tops-badge ' + (stale || failed ? 'tf-tops-warning' : m.ready ? 'tf-tops-ready' : ''));
+		dom.content(badge, [ stale ? _('Snapshot out of date') + ' · ' + lastSeen(this.topsAt) : failed ? lastSeen(this.topsAt) : firmware ]);
 		var versions = [], role = '';
 		m.firmwareInfo.split(/\r?\n/).forEach(function(line) {
 			if (/^npu-(mgmt|offload) FW information:$/.test(line)) role = line.indexOf('mgmt') >= 0 ? 'MGMT' : 'Offload';
 			var v = /^version:\s*([0-9]+(?:\.[0-9]+){1,3})\s*$/.exec(line);
 			if (role && v && v[1].length <= 32) { versions.push(role + ' ' + v[1]); role = ''; }
 		});
-		var content = [ header, el('div', { 'class': 'tf-tops-metrics' }, [
-			metric(_('Firmware'), firmware, versions.length ? versions.join(' · ') : m.platform),
-			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : m.utilization.toFixed(1) + '%',
-				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + c.percent.toFixed(0) + '%'; }).join(' · ') :
+		var content = [ el('div', { 'class': 'tf-tops-metrics tf-tops-summary' }, [
+			metric(_('Firmware'), stale ? '—' : firmware, stale ? '' : versions.length ? versions.join(' · ') : m.platform),
+			metric(_('NPU utilization'), stale || m.utilization == null ? '—' : npuPercent(Math.round(m.utilization * 1000)),
+				!stale && m.cores ? m.cores.map(function(c) { return c.id + ': ' + npuPercent(Math.round(c.percent * 1000)); }).join(' · ') :
 				stale || m.utilization == null ? _('Utilization unavailable') : _('Average busy time of five NPU cores')),
-			metric(_('Synchronized tunnels'), m.complete ? String(m.synced) : '—',
-				_('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types)
+			metric(_('Synchronized tunnels'), !stale && m.complete ? String(m.synced) : '—',
+				stale ? '' : _('Recorded') + ': ' + m.entries.length + ' / ' + m.capacity + ' · ' + _('Registered tunnel types') + ': ' + m.types),
+			metric(_('TOPS tunnel returns to CPU'), this.topsReturnsEl, _('During the latest DPDK sample'))
 		]) ];
-		if (stale) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
+		if (!stale && m.ready && m.complete && m.entries.length && m.diagnosis.flowAvailable) {
+			content.push(el('div', { 'class': 'tf-tops-metrics' }, [1, 2].map(function(path) {
+				return metric(path === 1 ? _('Encapsulation') : _('Decapsulation'),
+					topsDirectionState(m.diagnosis, m.entries, path), _('Observed status for this direction'));
+			})));
+		}
+		if (failed) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
 			[ _('Unable to refresh; showing the last snapshot.') ]));
 		if (!m.complete) content.push(el('div', { 'class': 'tf-tops-alert', 'role': 'status' },
 			[ _('Tunnel state is incomplete or unavailable.') ]));
-		if (m.entries.length) {
+		if (!stale && m.entries.length) {
 			var labels = [ _('Protocol'), _('Local endpoint'), _('Remote endpoint'), _('Direction'), _('NPU to CPU'), _('State') ];
 			var protocols = { gretap: 'GRETAP', vxlan: 'VXLAN', l2tpv2: 'L2TPv2', pptp: 'PPTP' };
 			var rows = m.entries.map(function(t) {
@@ -1451,7 +1865,7 @@ return view.extend({
 			]));
 		}
 
-		dom.content(this.topsCardEl, content);
+		dom.content(this.topsHeader.body, content);
 		this.topsCardEl.style.display = '';
 	},
 
@@ -1459,14 +1873,30 @@ return view.extend({
 	 * two things a range change does - which window the table aggregates and
 	 * which tier the curve reads - can be driven and checked as one step. */
 	setRange: function(v) {
+		if (this.range === v) return;
 		this.range = v;
+		this.historyRequest = null;
+		this.historyAt = null;
+		this.historyRevision = '';
+		this.historyState = _('Loading…');
+		this.archiveEmpty = false;
+		this.lastSig = null;
+		this.lastDrawStats = this.lastDrawItems = null;
+		this.sumBits = [];
+		this.drawDiag([]);
+		this.listCardEl.hidden = this.donutCardEl.hidden = true;
+		setText(this.totalEl, '—');
 		this.setSeriesRange(tierOfRange(v));
-		this.refresh(true);
+		this.updateWindow();
+		this.refresh();
 	},
 
 	setSeriesRange: function(range) {
 		if (!SERIES_RANGES[range] || this.seriesRange === range) return;
 		this.seriesRange = range;
+		this.series = this.seriesAt = null;
+		dom.content(this.chartEl, []);
+		this.chartNote.textContent = _('Loading…');
 		this.loadSeries();
 	},
 
@@ -1481,14 +1911,20 @@ return view.extend({
 			return Promise.resolve();
 		}
 		this.seriesStale = false;
-		return callSeries(range).then(function(s) {
+		return timed(function() { return callSeries(range); }).then(function(s) {
 			if (generation !== self.seriesGeneration || range !== self.seriesRange) return;
-			self.series = s || null;
+			if (!s || s.range !== range || !counter(s.interval) || !s.interval ||
+				!Array.isArray(s.points) || !s.points.every(function(p) {
+					return Array.isArray(p) && (p.length === 3 || p.length === 6) && p.every(counter);
+				})) throw new Error('Invalid series');
+			self.series = s;
+			self.seriesAt = s.points.length ? Date.now() : null;
 			self.drawSeries();
 		}).catch(function() {
 			if (generation !== self.seriesGeneration || range !== self.seriesRange) return;
-			self.series = null;
-			self.drawSeries();
+			self.seriesStale = true;
+			self.chartNote.textContent = lastSeen(self.seriesAt);
+			if (!self.seriesAt) dom.content(self.chartEl, []);
 		});
 	},
 
@@ -1499,88 +1935,110 @@ return view.extend({
 
 		while (this.chartEl.firstChild) this.chartEl.removeChild(this.chartEl.firstChild);
 
-		/* An empty chart still gets its frame: a card with nothing in it reads
-		 * as broken, a flat line at the floor reads as "no traffic yet". */
 		var series = pts.map(function(p) {
 			return { t: Number(p[0]) || 0, down: (Number(p[1]) || 0) / iv, up: (Number(p[2]) || 0) / iv,
 				pk: Number(p[3]) || 0, pu: Number(p[4]) || 0, pn: Number(p[5]) || 0 };
 		});
-		var now = Math.floor(Date.now() / 1000);
-		if (!series.length) {
-			var spans = { '1h': 3600, '12h': 43200, '24h': 86400, '7d': 604800 };
-			var span = spans[(s && s.range) || this.seriesRange] || 3600;
-			series = [ { t: now - span, down: 0, up: 0 }, { t: now, down: 0, up: 0 } ];
-		}
-		this.chartEl.appendChild(makeChart(series, iv));
-
+		var stats = chartStats(series);
+		this.chartEl.appendChild(makeChart(series, iv, stats));
 		if (!pts.length) {
 			var empty = el('div', { 'class': 'tf-chart-empty' }, [ _('No samples yet') ]);
 			this.chartEl.appendChild(empty);
-			this.chartNote.textContent = meta.label + ' · ' + iv + 's';
+			this.chartNote.textContent = _(meta.label) + ' · ' + iv + 's';
 			return;
 		}
 
-		/* The peak is quoted from the one second samples whenever a point has any,
-		 * and the label says which of the two it is showing.  The highest round
-		 * average is not a peak: a gigabit burst inside one round reads a tenth
-		 * of what it was, which is how a 991 Mbps speed test was published as
-		 * 12.9 MiB/s while the live rate beside it read higher than its own
-		 * "peak".  Where no one second sample exists - nobody had the page open,
-		 * or the router rebooted and the session tier went with it - the round
-		 * average is the only honest number and it is labelled as such. */
-		var peak = 0, peakN = 0, sumD = 0, sumU = 0;
-		series.forEach(function(p) {
-			if (p.down > peak) peak = p.down;
-			if (p.up > peak) peak = p.up;
-			if (p.pk > peak) peak = p.pk;
-			if (p.pu > peak) peak = p.pu;
-			peakN += p.pn;
-			sumD += p.down; sumU += p.up;
-		});
 		var first = series[0].t, last = series[series.length - 1].t;
-		this.chartNote.textContent = (peakN > 0 ? _('Peak (1 s)') : _('Peak (interval avg)')) + ' ' + fmtRate(peak) +
-			' · ' + _('avg down') + ' ' + fmtRate(sumD / series.length) +
-			' / ' + _('up') + ' ' + fmtRate(sumU / series.length) +
+		var notes = [];
+		if (stats.pk) notes.push(_('Peak (1 s)') + ' ' + fmtRate(stats.sampleMax));
+		if (!stats.pk || stats.avgMax > stats.sampleMax)
+			notes.push(_('Peak (interval avg)') + ' ' + fmtRate(stats.avgMax));
+		notes.push(_('%s s interval averages').replace('%s', String(iv)));
+		if (stats.knee) notes.push(_('Logarithmic scale including zero'));
+		if (stats.split) notes.push(_('Split vertical scale'));
+		this.chartNote.textContent = notes.join(' · ') +
+			' · ' + _('avg down') + ' ' + fmtRate(stats.down / series.length) +
+			' / ' + _('up') + ' ' + fmtRate(stats.up / series.length) +
 			' · ' + hhmm(first) + '–' + hhmm(last);
+	},
+
+	// Only the current range may replace the table. The collector, WAN
+	// meter, chart and hardware panels have independent freshness clocks.
+	updateWindow: function() {
+		var s = this.summary, ranged = this.range !== 'session', notes = [];
+		var session = !ranged || !this.historyAt;
+		if (ranged && this.historyState) notes.push(this.historyState);
+		if (session && !s) {
+			this.listCardEl.hidden = this.donutCardEl.hidden = true;
+			this.sumBits = [];
+			this.drawDiag([]);
+			setText(this.totalEl, '—');
+		}
+		if (session && s) {
+			if (ranged) notes.push(_('Since start of period'));
+			this.donutCardEl.hidden = false;
+			this.renderLive(s);
+			if (s.client_coverage === 'limited') notes.push(_('Client coverage limited'));
+			else if (s.client_coverage === 'unavailable') notes.push(_('Client data unavailable'));
+		}
+		else if (s) this.drawStatus(s);
+		else this.renderStrip();
+		if (this.summaryState && notes.indexOf(this.summaryState) < 0)
+			notes.push(this.historyAt ? _('State') + ' · ' + this.summaryState : this.summaryState);
+		setText(this.windowNote, notes.join(' · '));
 	},
 
 	refresh: function() {
 		var self = this, range = this.range;
-		var generation = this.refreshGeneration = (this.refreshGeneration || 0) + 1;
-		/* The collector state is fetched in every mode, not only in the session
-		 * view: the strip describes the running collector rather than a window,
-		 * so it is drawn whichever window the data cards are showing.  This is
-		 * also what makes choosing a range a whole-page refresh, instead of a
-		 * curve that moves while the readings around it stay as they were. */
-		return callSummary().then(function(s) {
-			if (generation !== self.refreshGeneration || range !== self.range) return;
-			self.summary = s || {};
-			rememberNames(self.summary);
-			if (range === 'session') { self.renderLive(self.summary); return; }
-			return callHourly(Number(range)).then(function(h) {
-				if (generation !== self.refreshGeneration || range !== self.range) return;
-				/* remembered so the strip can still answer "how many hours does
-				 * the archive hold" after the reader switches to the session
-				 * view, which does not fetch the history at all */
-				self.archHours = ((h && h.hours) || []).length;
-				/* Nothing archived yet for this range.  That is the normal state
-				 * for the first hour after an install or a reflash, because the
-				 * history only gets its first row when the clock crosses the
-				 * hour - and waiting for it left the default view blank while the
-				 * collector was measuring perfectly well.  There is data to show,
-				 * so show it: the session counters are what "since start" draws.
-				 * The bucket reading stays 0, which is what says the archive is
-				 * still empty rather than pretending a day of history exists. */
-				if (!h || !h.hours || !h.hours.length) {
-					self.archiveEmpty = true;
-					self.renderLive(self.summary);
-					return;
-				}
-				self.archiveEmpty = false;
-				self.renderHourly(h);
-				self.drawStatus(self.summary, self.lastItems || []);
+		if (!this.summaryRequest) {
+			this.summaryRequest = timed(callSummary).then(function(s) {
+				if (!s || !counter(s.collected_at) || !s.collected_at ||
+				    (!bytePair(s.iface) && (!bytePair(s.totals) ||
+				      (s.rounds === 0 && !s.totals.down && !s.totals.up))) ||
+				    (s.apps != null && (!Array.isArray(s.apps) || !s.apps.every(appCounter))) ||
+				    (s.clients != null && !Array.isArray(s.clients))) throw new Error('No snapshot');
+				self.summary = s;
+				rememberNames(s);
+				self.summaryState = s.interval && Date.now()/1000 - s.collected_at > 3*s.interval + 15
+					? lastSeen(s.collected_at * 1000) : '';
+			}).catch(function() {
+				self.summaryState = self.summary ? lastSeen(self.summary.collected_at * 1000) : _('Status unavailable');
+			}).then(function() {
+				self.summaryRequest = null;
+				self.updateWindow();
 			});
-		});
+		}
+		if (range === 'session') return this.summaryRequest;
+		if (!this.historyRequest) {
+			var current = function() { return self.historyRequest === request && self.range === range; };
+			// Recheck the archive periodically even if the collector is stopped.
+			var age = Date.now() - this.historyAt;
+			var known = age >= 0 && age < 30000 ? this.historyRevision : '';
+			var request = this.historyRequest = callHourly(Number(range), current, known).then(function(h) {
+				if (!current() || h === null) return;
+				if (h.hours.length) {
+					self.renderHourly(h);
+					self.donutCardEl.hidden = false;
+					self.lastSig = null;
+				}
+				self.archHours = h.hours.length;
+				self.archiveEmpty = !self.archHours;
+				self.historyState = self.archiveEmpty ? _('No samples yet') : '';
+				self.historyAt = self.archiveEmpty ? null : Date.now();
+				self.historyRevision = h.revision || '';
+			}).catch(function() {
+				if (current()) {
+					self.historyRevision = '';
+					self.historyState = _('History unavailable') +
+						(self.historyAt ? ' · ' + lastSeen(self.historyAt) : '');
+				}
+			}).then(function() {
+				if (!current()) return;
+				self.historyRequest = null;
+				self.updateWindow();
+			});
+		}
+		return Promise.all([this.summaryRequest, this.historyRequest]);
 	},
 
 	/* The strip: one row of identical boxes holding the collector's own state and
@@ -1616,7 +2074,7 @@ return view.extend({
 				self.statRows[i] = r;
 			}
 			setText(r.k, x.k);
-			var coreNumber = [ _('Flows'), _('DNS mappings'), _('Devices'), _('Apps and sites') ].indexOf(x.k) !== -1;
+			var coreNumber = [ _('Flows'), _('Name hints'), _('Devices'), _('Apps and sites') ].indexOf(x.k) !== -1;
 			setText(r.v, coreNumber && /^\d+$/.test(String(x.v))
 				? Number(x.v).toLocaleString('en-US') : x.v);
 			var rowClass = 'tf-stat' + (x.k === _('Collector version') ? ' tf-stat-version' :
@@ -1722,23 +2180,24 @@ return view.extend({
 	 * collector.  Without it an empty page is a dead end: the reader cannot tell
 	 * "no traffic yet" from "the service is not running" or "the query log path
 	 * is wrong". */
-	drawStatus: function(s, items, sessionScope) {
+	drawStatus: function(s) {
 		var now = Math.floor(Date.now() / 1000);
 		var at = Number(s.collected_at) || 0;
 		var age = at ? (now - at) : -1;
 		var iv = Number(s.interval) || 0;
 
 		var state, warn = false;
-		if (!at) {
+		if (this.summaryState) {
+			state = this.summaryState;
+			warn = true;
+		}
+		else if (!at) {
 			state = _('Collector has not produced a snapshot yet');
 			warn = true;
 		}
 		else if (iv && age > iv * 3 + 15) {
 			state = _('Snapshot is stale') + ' (' + age + 's)';
 			warn = true;
-		}
-		else if (!items.length) {
-			state = _('Running, no traffic measured yet');
 		}
 		else {
 			state = _('Running');
@@ -1748,14 +2207,14 @@ return view.extend({
 		 * reshuffle itself as the collector's state changes. */
 		var bits = [
 			{ k: _('State'), v: state, warn: warn },
-			{ k: _('Flows'), v: String(Number(s.flows) || 0) },
-			{ k: _('DNS mappings'), v: String(Number(s.dnsmap_lines) || 0) },
+			{ k: _('Flows'), v: counter(s.flows) ? String(s.flows) : '—' },
+			{ k: _('Name hints'), v: counter(s.dnsmap_lines) ? String(s.dnsmap_lines) : '—' },
 			/* which layer is producing the client totals: the nft counters see
 			   every packet, the conntrack fallback only what the connection table
 			   knows.  A fallback is not an error, but it must not look like one
 			   and the same page, or a silent degradation reads as "the network
 			   got quiet". */
-			{ k: _('Counting method'), v: s.acct ? _('nft counters') : _('conntrack'),
+			{ k: _('Counting method'), v: s.acct === 1 ? _('nft counters') : s.acct === 0 ? _('conntrack') : '—',
 			  warn: !s.acct && !!s.acct_error },
 			/* which collector build is running: the first thing to check when a
 			   fix does not seem to be in effect after installing the package */
@@ -1779,10 +2238,28 @@ return view.extend({
 				diag.push({ cap: rule[1], val: port + reading.rate.toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + rule[2], warn: true });
 			});
 		}
-		if (Number(s.pending) > 0)
-			diag.push({ cap: _('Waiting to resolve'), val: String(Number(s.pending)), warn: true });
 		if (!s.acct && s.acct_error)
 			diag.push({ cap: _('Counter error'), val: s.acct_error, warn: true });
+		// The collector receipt belongs to one CT window. Do not infer it
+		// from DPDK frame counts, firmware readiness or a five-core average.
+		var cx = s.evidence && s.evidence.classifier;
+		if (!warn && age >= 0 && cx && typeof cx.state === 'string' &&
+		    cx.state !== 'boot_approval_required' &&
+		    (cx.state === 'verified' || (this.lastTops && this.lastTops.present))) {
+			var reason = {
+				root_unconfirmed: _('Persistent root unconfirmed'),
+				no_sample: _('No eligible connections'),
+				incomplete: _('Incomplete connection snapshot'),
+				load_or_mcu_unavailable: _('Load or MCU check blocked submission'),
+				busy: _('Classifier busy'),
+				quarantined: _('Classifier suspended after a fault')
+			};
+			var receipt = cx.state === 'verified' && counter(cx.accepted) && cx.accepted > 0 &&
+				cx.accepted <= 32 && (cx.abi === 'ACC6' || (cx.abi === 'FLOW' && cx.accepted <= 8));
+			var info = receipt ? cx.abi + ' · ' + _('%s verified entries').replace('%s', String(cx.accepted)) :
+				Object.prototype.hasOwnProperty.call(reason, cx.state) ? reason[cx.state] : _('No verified result');
+			diag.push({ cap: _('Traffic classification') + ' · CX0', val: info, warn: cx.state === 'quarantined' });
+		}
 		/* The counters hang on the netfilter hooks and the firewall offloads: the
 		 * forwarded traffic bypasses them, so the attribution is a fraction of
 		 * what the box actually carried.  Said out loud, because nothing else on
@@ -1819,20 +2296,45 @@ return view.extend({
 	renderRealtime: function(r) {
 		var m = realtimeModel(r), usable = m && m.fresh && r.ready === 1;
 		var pps = function(v) { return Number.isSafeInteger(v) && v >= 0 ? v.toLocaleString() + ' PPS' : '—'; };
-		dom.content(this.rateDown, usable ? fmtMbps(r.bps_down) : '—');
-		dom.content(this.rateUp, usable ? fmtMbps(r.bps_up) : '—');
-		dom.content(this.packetsDown, usable ? pps(r.pps_down) : '—');
-		dom.content(this.packetsUp, usable ? pps(r.pps_up) : '—');
+		setText(this.rateDown, usable ? fmtMbps(r.bps_down) : '—');
+		setText(this.rateUp, usable ? fmtMbps(r.bps_up) : '—');
+		setText(this.packetsDown, usable ? pps(r.pps_down) : '—');
+		setText(this.packetsUp, usable ? pps(r.pps_up) : '—');
 	},
 
 	pollLive: function() {
-		if (document.hidden) {
-			this.renderRealtime(null);
-			return Promise.resolve();
+		var self = this, started = performance.now();
+		var seq = this.liveSeq = (this.liveSeq || 0) + 1;
+		function clear() {
+			clearTimeout(self.liveExpiry);
+			self.liveAt = self.liveUntil = null;
+			self.renderRealtime(null);
+			setText(self.liveNote, 'WAN · ' + _('Status unavailable'));
 		}
-		return callLive().then(L.bind(this.renderRealtime, this)).catch(L.bind(function() {
-			this.renderRealtime(null);
-		}, this));
+		if (document.hidden) { clear(); return Promise.resolve(); }
+		return timed(function() { return callLive(1); }, 1500).then(function(r) {
+			if (seq !== self.liveSeq) return;
+			var m = realtimeModel(r);
+			if ((r && r.ready === 0) || (m && !m.fresh)) return clear();
+			if (!m) throw new Error('Invalid WAN sample');
+			// Charge the entire round trip against the router's remaining TTL.
+			// A duplicate reply cannot extend this observation's lifetime.
+			var until = (r.age_ms === undefined ? performance.now() : started) + 5000 - m.age;
+			if (self.liveMono === r.monotonic_ms && self.liveUntil != null)
+				until = Math.min(until, self.liveUntil);
+			if (performance.now() >= until) return clear();
+			self.liveUntil = until;
+			self.liveMono = r.monotonic_ms;
+			self.liveAt = r.at * 1000;
+			self.renderRealtime(r);
+			setText(self.liveNote, '');
+			clearTimeout(self.liveExpiry);
+			self.liveExpiry = setTimeout(clear, Math.max(0, until - performance.now()));
+		}).catch(function() {
+			if (seq !== self.liveSeq) return;
+			if (!self.liveAt || performance.now() >= self.liveUntil) return clear();
+			setText(self.liveNote, 'WAN · ' + lastSeen(self.liveAt));
+		});
 	},
 
 	renderLive: function(s) {
@@ -1851,29 +2353,36 @@ return view.extend({
 		var accDown = Number(t.down) || 0, accUp = Number(t.up) || 0;
 		var accTotal = accDown + accUp;
 
+		var coverage = s.client_coverage;
+		// Older collectors omit coverage on normal rounds. Keep recorded
+		// positives, but a zero needs evidence of a working counter source.
+		function clientValue(v) {
+			if (!counter(v) || coverage === 'unavailable') return undefined;
+			if (v || coverage === 'observed' || (coverage == null && s.acct === 1)) return v;
+		}
+		var clientCount = clientValue(t.client_count), clientTotal = clientValue(t.client_bytes);
 		var items = (s.apps || []).map(function(a) {
 			var d = Number(a.down) || 0, u = Number(a.up) || 0;
 			return {
 				name: a.name, down: d, up: u, bytes: d + u,
-				clients: (a.clients === undefined) ? undefined : Number(a.clients),
-				top: a.top || '',
-				top_bytes: Number(a.top_bytes) || 0
+				clients: clientValue(a.clients),
+				top: clientValue(a.top_bytes) !== undefined ? a.top || '' : '',
+				top_bytes: clientValue(a.top_bytes), limited: coverage === 'limited'
 			};
 		}).filter(hasTraffic);
-
-		this.lastItems = items;
 
 		/* The status strip is drawn before the early return below, on purpose.
 		 * Its whole job is to say when the snapshot stopped arriving, and the
 		 * signature does not change while the collector is stuck - so skipping
 		 * it would mean the page never gets to say "stale", and a dead collector
 		 * would look exactly like a quiet network. */
-		this.drawStatus(s, items, true);
+		this.drawStatus(s);
 
 		/* The collector writes a snapshot every interval while the page polls
 		 * twice as often, so half the refreshes have nothing new in them: skip
 		 * the table and the chart without touching the DOM. */
-		var sig = [ Number(s.collected_at) || 0, down, up, items.length ].join('|');
+		var sig = [ Number(s.collected_at) || 0, head.source, down, up, accDown, accUp, items.length,
+			coverage, clientTotal, clientCount, s.acct, this.archiveEmpty, this.archHours ].join('|');
 		if (sig === this.lastSig) return;
 		this.lastSig = sig;
 
@@ -1882,13 +2391,12 @@ return view.extend({
 		 * describe.  A figure above 100% is not a share at all: the client bytes
 		 * and the application bytes come from different counters, so the ratio is
 		 * left off rather than printed (it was the source of the 114.7%). */
-		var clientTotal = Number(t.client_bytes) || 0;
 		var topClient = (s.clients && s.clients.length) ? s.clients[0] : null;
 		var topText = '—';
-		if (topClient) {
-			var tb = Number(topClient.bytes) || 0;
+		if (topClient && (topClient.name || topClient.ip) && clientValue(topClient.bytes) !== undefined) {
+			var tb = topClient.bytes;
 			topText = (topClient.name || topClient.ip) + ' ' + fmtBytes(tb) +
-				(clientTotal > 0 && tb <= clientTotal
+				(coverage !== 'limited' && clientTotal > 0 && tb <= clientTotal
 					? ' (' + (100 * tb / clientTotal).toFixed(1) + '%)' : '');
 		}
 
@@ -1904,7 +2412,7 @@ return view.extend({
 			topText: topText,
 			/* the grand row's client is the current run's, like the app cells */
 			topScope: 'session',
-			clientCount: (t.client_count === undefined) ? undefined : Number(t.client_count)
+			clientCount: clientCount
 		});
 
 		/* The three kinds partition the client traffic, so the shares add up to
@@ -1926,7 +2434,7 @@ return view.extend({
 		 * the conntrack accounting can miss.  The application breakdown is then
 		 * a share *of that total*, and the gap between the two is what the page
 		 * should be honest about rather than hide. */
-		var acct = s.accounted || null;
+		var acct = coverage === 'unavailable' || coverage === 'limited' ? null : s.accounted;
 		var acctAll = acct ? (Number(acct.down) || 0) + (Number(acct.up) || 0) : 0;
 		/* The window's boxed readings.  They are the same five in both views so
 		 * the strip keeps its shape when the range changes; in the session view
@@ -1938,9 +2446,9 @@ return view.extend({
 		this.drawSummary([
 			{ cap: _('Bucket'), val: this.archiveEmpty ? '0'
 				: (this.archHours === undefined ? '—' : String(this.archHours)) },
-			{ cap: _('Browser clients'), val: fmtBytes(clientTotal) },
-			{ cap: _('Router and tunnel'), val: fmtBytes(t.router) },
-			{ cap: _('Devices'), val: String(Number(t.client_count) || 0) },
+			{ cap: _('Browser clients'), val: clientTotal === undefined ? '—' : fmtBytes(clientTotal) },
+			{ cap: _('Router and tunnel'), val: counter(t.router) ? fmtBytes(t.router) : '—' },
+			{ cap: _('Devices'), val: clientCount === undefined ? '—' : String(clientCount) },
 			/* Count product and site rows; protocol buckets are visible in the
 			 * ranked table but are not applications or sites. */
 			{ cap: _('Apps and sites'), val: String(groupServices(items).filter(function(a) { return !isBucket(a.name); }).length) }
@@ -1966,7 +2474,7 @@ return view.extend({
 		 * reading that says whether the DNS lookup is working at all. */
 		diag.push(
 			{ cap: _('Domain identified'), val: pct(named),
-			  title: _('by client DNS') + ': ' + pct(namedE) + ', ' + _('by any client DNS') + ': ' + pct(namedA) },
+			  title: _('Same client or connection') + ': ' + pct(namedE) + ', ' + _('Legacy matches') + ': ' + pct(namedA) },
 			{ cap: _('Categorised'), val: pct(bucket) },
 			{ cap: _('Other'), val: pct(residual), warn: true }
 		);
@@ -1993,7 +2501,7 @@ return view.extend({
 
 	renderHourly: function(h) {
 		var hours = (h && h.hours) || [];
-		var agg = {}, clAgg = {};
+		var agg = Object.create(null), clAgg = Object.create(null);
 		hours.forEach(function(b) {
 			(b.apps || []).forEach(function(a) {
 				var k = a.name;
@@ -2005,19 +2513,19 @@ return view.extend({
 				 * bytes wins.  The client count is the largest single hour rather
 				 * than a sum: the archive has no way to tell whether the same device
 				 * was counted in two hours, and a sum would overstate it. */
-				var tb = Number(a.top_bytes) || 0;
-				if (a.top && tb >= (agg[k].top_bytes || 0)) {
+				var tb = a.top_bytes;
+				if (a.top && counter(tb) && tb >= (agg[k].top_bytes || 0)) {
 					agg[k].top = a.top;
 					agg[k].top_bytes = tb;
 				}
-				if (a.clients !== undefined) {
-					var n = Number(a.clients) || 0;
+				if (counter(a.clients)) {
+					var n = a.clients;
 					if (agg[k].clients === undefined || n > agg[k].clients) agg[k].clients = n;
 				}
 			});
 			(b.clients || []).forEach(function(c) {
-				var ip = c.ip || '?';
-				clAgg[ip] = (clAgg[ip] || 0) + (Number(c.bytes) || 0);
+				if (!c || typeof c.ip !== 'string' || !c.ip || !counter(c.bytes)) return;
+				clAgg[c.ip] = (clAgg[c.ip] || 0) + c.bytes;
 			});
 		});
 		var items = Object.keys(agg).map(function(k) {
@@ -2025,8 +2533,6 @@ return view.extend({
 			return agg[k];
 		}).filter(hasTraffic)
 		  .sort(function(a, b) { return b.bytes - a.bytes; });
-		/* the status strip is drawn by refresh() from these, in either mode */
-		this.lastItems = items;
 
 		var total = items.reduce(function(s, a) { return s + a.bytes; }, 0);
 		var gd = items.reduce(function(s, a) { return s + a.down; }, 0);
@@ -2075,7 +2581,7 @@ return view.extend({
 		var clTotal = cl.reduce(function(s, c) { return s + c.bytes; }, 0);
 		var topText = '—';
 		if (cl.length && clTotal > 0) {
-			topText = cl[0].ip + ' ' + fmtBytes(cl[0].bytes) +
+			topText = clientName(cl[0].ip) + ' ' + fmtBytes(cl[0].bytes) +
 				' (' + (100 * cl[0].bytes / clTotal).toFixed(1) + '%)';
 		}
 		this.draw(items, {
@@ -2095,7 +2601,7 @@ return view.extend({
 			 * archive carries no device counters the two are the same number, the
 			 * difference is zero, and the ring is exactly what it was before. */
 			shareTotal: total, shareDown: gd, shareUp: gu,
-			topText: topText, clientCount: cl.length,
+			topText: topText, clientCount: cl.length || undefined,
 			/* this row's client comes from the range's own client rows, so the
 			 * cell must not claim to be the current run's */
 			topScope: 'range'
@@ -2113,12 +2619,16 @@ return view.extend({
 		 * session, and inventing a range figure out of a session one is exactly
 		 * the kind of number this page should not show. */
 		var rt = 0;
-		hours.forEach(function(b) { rt += Number(b.router) || 0; });
+		var routerValid = hours.length && hours.every(function(b) {
+			if (!counter(b.router)) return false;
+			rt += b.router;
+			return true;
+		});
 		this.drawSummary([
 			{ cap: _('Bucket'), val: String(hours.length) },
-			{ cap: _('Browser clients'), val: fmtBytes(clTotal) },
-			{ cap: _('Router and tunnel'), val: fmtBytes(rt) },
-			{ cap: _('Devices'), val: String(cl.length) },
+			{ cap: _('Browser clients'), val: cl.length ? fmtBytes(clTotal) : '—' },
+			{ cap: _('Router and tunnel'), val: routerValid ? fmtBytes(rt) : '—' },
+			{ cap: _('Devices'), val: cl.length ? String(cl.length) : '—' },
 			{ cap: _('Apps and sites'), val: String(groupServices(items).filter(function(a) { return !isBucket(a.name); }).length) }
 		]);
 		/* nothing to add here: every note this view has is already in the strip */
@@ -2128,6 +2638,12 @@ return view.extend({
 	draw: function(items, stats) {
 		this.lastDrawItems = items;
 		this.lastDrawStats = stats;
+		if (this.topHead) {
+			setText(this.topHead, stats.topScope === 'range' ? _('Top client') : _('Top client (this session)'));
+			this.topHead.setAttribute('title', stats.topScope === 'range'
+				? _('The total uses the selected range. Each application shows its highest archived client reading.')
+				: _('Top client (this session)'));
+		}
 		if (this.clientsHead) {
 			setText(this.clientsHead, stats.topScope === 'range' ? _('Peak clients/hour') : _('Client count'));
 			this.clientsHead.setAttribute('title', stats.topScope === 'range'
@@ -2291,11 +2807,6 @@ return view.extend({
 		setText(this.grandRow.cells.down, fmtBytes(stats.down));
 		setText(this.grandRow.cells.up, fmtBytes(stats.up));
 		setText(this.grandRow.cells.top, stats.topText || '—');
-		/* The grand row's client belongs to the window the row itself describes -
-		 * the current run in the session view, the selected range in a ranged one
-		 * (the archived client rows) - while the per-application cells above it
-		 * are always the current run.  The column says which one, and so does the
-		 * cell, so neither window is read as the other. */
 		this.grandRow.cells.top.setAttribute('title', stats.topScope === 'range'
 			? _('the busiest client of the selected range, from the archived client rows')
 			: _('the busiest client overall, for the current run'));
@@ -2364,11 +2875,16 @@ return view.extend({
 			order.forEach(function(n) { self.rowsEl.appendChild(self.rowCache[n].tr); });
 		}
 
-		if (!apps.length && !this.emptyRow) {
-			this.emptyRow = el('tr', {}, [ el('td', { 'colspan': 6, 'class': 'tf-empty' }, [ _('No traffic recorded yet.') ]) ]);
-			this.rowsEl.appendChild(this.emptyRow);
+		if (this.listCardEl) this.listCardEl.hidden = false;
+		// An empty application list can still have a nonzero WAN total.
+		if (!apps.length && total === 0) {
+			if (!this.emptyRow) {
+				this.emptyRow = el('tr', {}, [ el('td', { 'colspan': 6, 'class': 'tf-empty' }) ]);
+				this.rowsEl.appendChild(this.emptyRow);
+			}
+			setText(this.emptyRow.firstChild, exact ? _('No traffic recorded yet.') : _('No samples yet'));
 		}
-		else if (apps.length && this.emptyRow) {
+		else if (this.emptyRow) {
 			if (this.emptyRow.parentNode) this.emptyRow.parentNode.removeChild(this.emptyRow);
 			this.emptyRow = null;
 		}
@@ -2384,10 +2900,7 @@ return view.extend({
 		 * application, so it carries no icon: it lines up with 所有流量 instead,
 		 * the other row that is about the total rather than about one app.
 		 *
-		 * Its 下载/上传 split is derived from the total's so that all three byte
-		 * columns reconcile exactly.  The split itself is not something the
-		 * accounting knows - these are the bytes that were never attributed - and
-		 * a dash in the two columns would have been honest but left them short. */
+		 * Only split it by direction when both differences reconcile. */
 		if (unattrBytes > 0) {
 			if (!this.unattrRow) {
 				var uc = {
@@ -2407,17 +2920,14 @@ return view.extend({
 					cells: uc
 				};
 			}
-			var uDown = Math.max(stats.down - shareDown, 0);
-			var uUp = Math.max(stats.up - shareUp, 0);
-			/* the two remainders are the total's remainder whenever the attributed
-			 * sum sits inside the total, which is what it does by construction;
-			 * the clamp above is what could stop them adding up, and the row must
-			 * not contradict its own total cell, so 上传 carries that difference */
-			if (uDown + uUp !== unattrBytes) uUp = Math.max(unattrBytes - uDown, 0);
+			var uDown = stats.down - shareDown, uUp = stats.up - shareUp;
+			// WAN and attributed samples can straddle a window boundary.
+			// Never move a discrepancy from one direction to the other.
+			var balanced = counter(uDown) && counter(uUp) && uDown + uUp === unattrBytes;
 			setText(this.unattrRow.cells.total, fmtBytes(unattrBytes) + ' (' +
 				shareLabel(unattrBytes, total) + ')');
-			setText(this.unattrRow.cells.down, fmtBytes(uDown));
-			setText(this.unattrRow.cells.up, fmtBytes(uUp));
+			setText(this.unattrRow.cells.down, balanced ? fmtBytes(uDown) : '—');
+			setText(this.unattrRow.cells.up, balanced ? fmtBytes(uUp) : '—');
 			setText(this.unattrRow.cells.top, '—');
 			setText(this.unattrRow.cells.clients, '—');
 			var firstApp = order.length ? self.rowCache[order[0]].tr : null;
@@ -2437,12 +2947,16 @@ return view.extend({
 	handleReset: null
 });
 
-/* Chevron for the pill select, as an inline SVG so no extra request is needed.
- * Quotes are percent-encoded, which keeps the whole thing free of characters
- * that would have to be escaped inside the CSS and JS strings. */
-function CHEVRON(color) {
+function rateArrow(up) {
+	return S('svg', { 'class': 'tf-rate-arrow', viewBox: '0 0 16 16', 'aria-hidden': 'true',
+		fill: 'none', stroke: 'currentColor', 'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+		[ S('path', { d: up ? 'M8 14V2M3.5 6.5L8 2l4.5 4.5' : 'M8 2v12M3.5 9.5L8 14l4.5-4.5' }) ]);
+}
+
+// The same centered, symmetric stroke for disclosures and the range picker.
+function chevronMask() {
 	return 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27' +
-		' viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27' + encodeURIComponent(color) + '%27' +
+		' viewBox=%270 0 24 24%27 fill=%27none%27 stroke=%27black%27' +
 		' stroke-width=%272.5%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27%3E' +
 		'%3Cpolyline points=%276 9 12 15 18 9%27/%3E%3C/svg%3E';
 }
@@ -2528,13 +3042,6 @@ function injectCss() {
 	if (document.getElementById('tf-css')) return;
 
 	var DARK = '.dark .tf-page, [data-darkmode="true"] .tf-page, [data-theme="dark"] .tf-page, .tf-page.tf-dark';
-	/* A comma-separated selector list cannot be extended by appending a
-	 * descendant: only the last one would get it.  Anything that needs to be
-	 * scoped to dark mode expands the list one selector at a time. */
-	var DARK_ONE = [ '.dark .tf-page', '[data-darkmode="true"] .tf-page', '[data-theme="dark"] .tf-page', '.tf-page.tf-dark' ];
-	var darkOf = function(sel) {
-		return DARK_ONE.map(function(d) { return d + ' ' + sel; }).join(',');
-	};
 	var css = [
 		'.tf-page{--tf-accent:var(--primary,#00b4ff);--tf-accent2:#7c5cff;',
 		/* The card surface, the two traffic colours and the secondary text are the
@@ -2542,6 +3049,7 @@ function injectCss() {
 		 * 8-digit hex the design shows (#FFFFFFCC, #2C2C2ECC): the colours are
 		 * identical and rgba() is what every browser this page targets
 		 * understands, including the older Safari the layout works around. */
+		'--tf-chevron:center/contain no-repeat url("' + chevronMask() + '");',
 		'--tf-card:rgba(255,255,255,.8);--tf-card-brd:rgba(255,255,255,.75);',
 		'--tf-chip:rgba(140,160,180,.16);--tf-menu:rgba(255,255,255,.99);',
 		/* Every line, tint and shadow on this page comes from a variable, so a
@@ -2553,7 +3061,8 @@ function injectCss() {
 		'--tf-fg:var(--font-color,#20303d);--tf-dim:#68727c;',
 		'--tf-shadow:0 6px 22px rgba(31,66,102,.10);',
 		'--tf-down:#0a84ff;--tf-up:#30d158;--tf-tops-ok:#16734a;',
-		'--tf-area-down:rgba(10,132,255,.13);--tf-area-up:rgba(48,209,88,.11);',
+		'--tf-plot:#f8fafc;--tf-mesh:#dbe3ea;',
+		'--tf-area-down:rgba(10,132,255,.04);--tf-area-up:rgba(48,209,88,.03);',
 		/* width, not just flex:1: the page is a flex item in the wrapper LuCI
 		 * puts a view in, and as one it was sized by its own content.  With the
 		 * cards laid out inside it that came out circular - the halves took
@@ -2589,6 +3098,9 @@ function injectCss() {
 		 * is 100%, so it takes a line of its own and the two halves share the next.
 		 * They are a row rather than three blocks because the two halves have to
 		 * sit side by side and be the same height. */
+		/* Argon gives the first div under #view a column flex layout.
+		 * Keep the app table at its natural height, outside the chart row. */
+		'#view > div.tf-page:first-child{display:block;}',
 		'.tf-page .tf-mid{display:flex;flex-wrap:wrap;align-items:stretch;}',
 		/* Keep card widths independent of the theme's box-sizing defaults. */
 		'.tf-page,.tf-page *,.tf-page *:before,.tf-page *:after{box-sizing:border-box;}',
@@ -2604,9 +3116,58 @@ function injectCss() {
 		/* TOPS belongs to the same card surface; avoid theme h3/table headers
 		 * which otherwise turn the compact status pane into a second banner. */
 		'.tf-page .tf-tops-card{order:4;flex:0 0 100%;max-width:100%;}',
-		'.tf-page .tf-tops-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:.9rem;}',
+		'.tf-page .tf-tops-head{position:relative;display:flex;gap:.4rem;align-items:center;min-height:2.75rem;list-style:none;}',
+		'.tf-page summary.tf-tops-head{cursor:pointer;}',
+		'.tf-page summary.tf-tops-head::-webkit-details-marker{display:none;}',
+		'.tf-page .tf-tops-head:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
+		'.tf-page .tf-tops-card[open]>.tf-tops-head,.tf-page section.tf-tops-card>.tf-tops-head:not(:last-child){margin-bottom:.9rem;}',
+		'.tf-page .tf-tops-head>.tf-tops-state{max-width:45vw;overflow-wrap:anywhere;}',
+		'.tf-page section.tf-tops-card>.tf-tops-head{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 .4rem;}',
+		'.tf-page section.tf-tops-card .tf-tops-subtitle{grid-column:1;overflow-wrap:anywhere;}',
+		'.tf-page section.tf-tops-card .tf-tops-badge{grid-column:2;grid-row:1/3;justify-self:end;max-width:12rem;overflow-wrap:anywhere;}',
+		'.tf-page button.tf-tops-toggle{display:none;}',
+		'.tf-page .tf-tops-head .tf-tops-title{display:flex;align-items:center;min-width:0;overflow-wrap:anywhere;}',
+		'.tf-page .tf-tops-title::before,',
+		'.tf-page .tf-disclose::before,.tf-page .tf-range::after{content:"";display:block;flex:none;',
+		'width:1rem;height:1rem;background:currentColor;mask:var(--tf-chevron);-webkit-mask:var(--tf-chevron);transform:rotate(-90deg);}',
+		'.tf-page .tf-tops-title::before{margin-right:.4rem;}',
+		'.tf-page details[open]>.tf-tops-head .tf-tops-title::before,.tf-page .tf-tops-open .tf-tops-title::before,',
+		'.tf-page .tf-disclose[aria-expanded="true"]::before,.tf-page .tf-range::after{transform:none;}',
+		'.tf-page .tf-range::after{color:var(--tf-dim);}',
+		'.tf-page .tf-range[aria-expanded="true"]::after{transform:rotate(180deg);}',
+		'@media(max-width:52rem){',
+		'.tf-page details.tf-tops-card:not([open]),.tf-page section.tf-tops-card:not(.tf-tops-open){padding-block:.35rem;}',
+		'.tf-page section.tf-tops-card .tf-tops-subtitle{padding-left:1.4rem;}',
+		'.tf-page section.tf-tops-card .tf-tops-badge{max-width:34vw;}',
+		'.tf-page section.tf-tops-card:not(.tf-tops-open)>.tf-tops-head{margin-bottom:0;}',
+		'.tf-page section.tf-tops-card:not(.tf-tops-open)>.tf-tops-head~*,',
+		'.tf-page section.tf-tops-card:not(.tf-tops-open) .tf-tops-subtitle{display:none;}',
+		'.tf-page button.tf-tops-toggle{position:absolute;inset:0;display:block;width:100%;height:100%;',
+		'margin:0;padding:0;border:0;background:none;box-shadow:none;cursor:pointer;}',
+		'.tf-page .tf-tops-toggle:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
+		'}',
+		'@media not all and (max-width:52rem){.tf-page section.tf-tops-card .tf-tops-title::before{content:none;}}',
+		'.tf-page .tf-mirror-head{flex-wrap:wrap;}',
+		'.tf-page .tf-mirror-head .tf-tops-subtitle{margin-left:auto;overflow-wrap:anywhere;}',
+		'.tf-page .tf-mirror-anchor{display:inline-flex;}',
+		'.tf-page button.tf-mirror-help{display:inline-flex;align-items:center;justify-content:center;cursor:help;color:var(--tf-fg);font:500 1rem/1 sans-serif;',
+		'background:transparent;border:0;box-shadow:none;padding:0;width:1.7rem;height:1.7rem;min-height:0;margin:0;border-radius:50%;}',
+		'.tf-page button.tf-mirror-help:hover,.tf-page button.tf-mirror-help[aria-expanded="true"]{color:var(--tf-down);background:var(--tf-chip);}',
+		'.tf-page button.tf-mirror-help:focus-visible{outline:2px solid var(--tf-down);outline-offset:2px;}',
+		'.tf-page .tf-mirror-tip[hidden]{display:none!important;}',
+		'.tf-page .tf-mirror-tip.tf-above{top:auto;bottom:calc(100% + 6px);}',
+		'.tf-page .tf-mirror-tip {',
+		'position:absolute;top:calc(100% + 6px);z-index:30;width:23rem;max-width:100%;',
+		'color:var(--text-strong,CanvasText); background:transparent;',
+		'box-sizing:border-box; padding:10px 13px; border:1px solid color-mix(in srgb,currentColor 18%,transparent); border-radius:13px;',
+		'box-shadow:0 8px 24px rgba(0,0,0,.14),inset 0 1px 0 rgba(255,255,255,.22);',
+		'-webkit-backdrop-filter:blur(22px) saturate(135%); backdrop-filter:blur(22px) saturate(135%);',
+		'font:400 13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;',
+		'text-align:start; overflow-wrap:anywhere; white-space:normal;',
+		'}',
+		'@media (forced-colors:active){.tf-page .tf-mirror-tip{border-color:CanvasText;box-shadow:none;}}',
 		'.tf-page .tf-tops-title{font-size:1.05rem;font-weight:650;line-height:1.5;}',
-		'.tf-page .tf-tops-subtitle,.tf-page .tf-tops-note{font-size:.78rem;color:var(--tf-dim);}',
+		'.tf-page .tf-tops-state,.tf-page .tf-tops-subtitle,.tf-page .tf-tops-note{font-size:.78rem;color:var(--tf-dim);}',
 		'.tf-page .tf-tops-badge{display:inline-block;border-radius:999px;background:var(--tf-chip);',
 		'color:var(--tf-dim);font-size:.73rem;font-weight:500;padding:.25rem .65rem;line-height:1.45;}',
 		'.tf-page .tf-tops-ready{color:var(--tf-tops-ok);background:var(--tf-area-up);}',
@@ -2614,6 +3175,8 @@ function injectCss() {
 		'.tf-page .tf-tops-metrics{display:flex;flex-wrap:wrap;margin:0 -.35rem .8rem;}',
 		'.tf-page .tf-tops-metric{flex:1 1 9rem;min-width:0;margin:.25rem .35rem;',
 		'padding:.8rem .9rem;border:1px solid var(--tf-line);border-radius:11px;}',
+		'.tf-page .tf-tops-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));overflow-wrap:anywhere;}',
+		'@media(max-width:72rem){.tf-page .tf-tops-summary{grid-template-columns:repeat(2,minmax(0,1fr));}}',
 		'.tf-page .tf-tops-label{display:block;font-size:.76rem;color:var(--tf-dim);}',
 		'.tf-page .tf-tops-value{display:block;font-size:1.2rem;font-weight:600;line-height:1.6;}',
 		'.tf-page .tf-tops-note{display:block;line-height:1.5;}',
@@ -2638,6 +3201,7 @@ function injectCss() {
 		'.tf-page .tf-tops-details summary{cursor:pointer;font-weight:500;color:var(--tf-fg);}',
 		'.tf-page .tf-tops-details p{margin:.6rem 0 0;font-size:inherit;line-height:1.6;}',
 		'@media(max-width:39rem){.tf-page .tf-tops-metrics{margin-left:0;margin-right:0;}',
+		'.tf-page .tf-tops-summary{grid-template-columns:minmax(0,1fr);}',
 		'.tf-page .tf-tops-metric{flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;margin:.2rem 0;',
 		'padding:.65rem .75rem;}.tf-page .tf-tops-label{flex:1 1 55%;}.tf-page .tf-tops-value{font-size:1rem;}',
 		'.tf-page .tf-tops-note{flex-basis:100%;margin-top:.15rem;}',
@@ -2683,10 +3247,11 @@ function injectCss() {
 		'.tf-page .tf-rate{display:flex;align-items:baseline;gap:.35rem;font-size:1.05rem;',
 		'font-weight:600;line-height:1.1;font-variant-numeric:tabular-nums;}',
 		'.tf-page .tf-rate b{font-size:1.05rem;font-weight:600;}',
-		'.tf-page .tf-rate-arrow{font-size:1rem;}',
+		'.tf-page .tf-rate-arrow{display:block;flex:none;align-self:center;width:.9em;height:.9em;}',
 		'.tf-page .tf-rate-down .tf-rate-arrow,.tf-page .tf-rate-down b{color:var(--tf-down);}',
 		'.tf-page .tf-rate-up .tf-rate-arrow,.tf-page .tf-rate-up b{color:var(--tf-up);}',
-		'.tf-page .tf-hero-ctl{margin-left:auto;display:flex;flex-direction:column;gap:.4rem;align-items:flex-end;}',
+		'.tf-page .tf-hero-ctl small:empty{display:none;}',
+		'.tf-page .tf-hero-ctl{flex-wrap:wrap;margin-left:auto;display:flex;flex-direction:column;gap:.4rem;align-items:flex-end;}',
 		'.tf-page .tf-packets b{font-size:.95rem;}',
 
 		/* throughput chart.  Title and range on one line, the reading and the
@@ -2700,18 +3265,19 @@ function injectCss() {
 		 * magnitudes, so without a key a small upload reads as a stray line */
 		'.tf-page .tf-chart-legend{display:flex;gap:.9rem;margin-left:auto;font-size:.76rem;color:var(--tf-dim);}',
 		'.tf-page .tf-chart-legend span{display:inline-flex;align-items:center;gap:.34rem;}',
-		'.tf-page .tf-chart-legend i{width:.62rem;height:.62rem;border-radius:2px;display:inline-block;}',
+		'.tf-page .tf-chart-legend i{width:1rem;height:2px;border-radius:2px;display:inline-block;}',
 		'.tf-page .tf-chart-legend .tf-lg-down i{background:var(--tf-down);}',
 		'.tf-page .tf-chart-legend .tf-lg-up i{background:var(--tf-up);}',
-		'.tf-page .tf-chart-svg{display:block;width:100%;height:auto;max-height:190px;}',
-		'.tf-page .tf-chart-tick{font-size:9px;fill:var(--tf-dim);}',
-		'.tf-page .tf-chart{position:relative;}',
+		'.tf-page .tf-chart-svg{display:block;width:100%;height:auto;}',
+		'.tf-page .tf-chart-mesh{stroke:var(--tf-mesh);stroke-width:1;opacity:.78;}',
+		'.tf-page .tf-peak-label,.tf-page .tf-chart-break,.tf-page .tf-chart-tick{font-size:9px;fill:var(--tf-dim);}',
+		'.tf-page .tf-chart{position:relative;background:var(--tf-plot);border-radius:6px;padding:.35rem;}',
 		'.tf-page .tf-chart-empty{position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);',
 		'text-align:center;color:var(--tf-dim);font-size:.85rem;pointer-events:none;}',
 
 		/* Status, four core readings, and two rows of auxiliary information. */
 		'.tf-page .tf-stat-card{padding:.95rem 1.2rem;}',
-		'.tf-page .tf-stat-strip{display:flex;flex-wrap:wrap;align-items:center;gap:32px;}',
+		'.tf-page .tf-stat-strip{display:flex;flex-wrap:wrap;align-items:center;gap:16px;}',
 		'.tf-page .tf-stat-state{position:relative;flex:0 0 144px;padding-right:1.2rem;}',
 		'.tf-page .tf-stat-state:after,.tf-page .tf-stat-meta:before{content:"";position:absolute;top:0;bottom:0;width:1px;',
 		'background:var(--tf-line);opacity:.45;pointer-events:none;}',
@@ -2721,7 +3287,6 @@ function injectCss() {
 		'.tf-page .tf-stat-cap{font-size:.75rem;color:var(--tf-dim);}',
 		'.tf-page .tf-stat-val{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;}',
 		'.tf-page .tf-stat-state .tf-stat-cap{display:none;}',
-		'.tf-page .tf-stat-state .tf-stat,.tf-page .tf-stat-refresh{position:relative;top:-.5rem;}',
 		'.tf-page .tf-stat-state .tf-stat-val{display:inline-flex;align-items:center;align-self:flex-start;gap:.45rem;',
 		'background:rgba(38,194,129,.11);border-radius:999px;padding:.3rem .7rem;font-size:1rem;white-space:normal;}',
 		'.tf-page .tf-stat-state .tf-stat-val:before{content:"";display:inline-block;width:.5rem;height:.5rem;flex:none;',
@@ -2732,8 +3297,8 @@ function injectCss() {
 		'.tf-page .tf-stat-metrics{display:grid;grid-template-columns:repeat(4,120px);gap:28px;text-align:center;flex:1 0 564px;}',
 		'.tf-page .tf-stat-metrics .tf-stat{align-items:center;}',
 		'.tf-page .tf-stat-metrics .tf-stat-val{font-size:1.55rem;font-weight:700;line-height:1.2;}',
-		'.tf-page .tf-stat-meta{position:relative;display:grid;grid-template-columns:32px 70px 78px 92px minmax(max-content,1fr);gap:.35rem 10px;',
-		'padding-left:1.15rem;align-items:baseline;flex:0 0 456px;margin-left:auto;}',
+		'.tf-page .tf-stat-meta{position:relative;display:grid;grid-template-columns:32px 62px 74px 84px minmax(max-content,1fr);gap:.35rem 10px;',
+		'padding-left:1.15rem;align-items:baseline;flex:0 0 408px;margin-left:auto;}',
 		'.tf-page .tf-stat-meta .tf-stat{display:contents;}',
 		'.tf-page .tf-stat-meta .tf-stat-cap{font-size:.75rem;white-space:nowrap;}',
 		'.tf-page .tf-stat-meta .tf-stat-val{font-size:.7rem;}',
@@ -2768,6 +3333,7 @@ function injectCss() {
 
 		/* layout: the donut card is a full-width block above the table, so these
 		 * are ordinary cards rather than the two flexible columns they used to be */
+		'.tf-page .tf-donut-card[hidden],.tf-page .tf-list-card[hidden]{display:none!important;}',
 		'.tf-page .tf-list-card{min-width:0;padding-bottom:.4rem;overflow-x:auto;}',
 		'.tf-page .tf-donut-wrap{display:flex;align-items:center;gap:1.1rem 1.6rem;flex-wrap:wrap;}',
 		/* the ring is a fixed 168px figure, so it is the positioned box and the
@@ -2790,15 +3356,16 @@ function injectCss() {
 		 * CSS rule outranks the attribute, so the literal stays as the fallback
 		 * while the variable does the work - which is what keeps the empty ring
 		 * and the grid from staying light on a dark page. */
-		'.tf-page .tf-ring,.tf-page .tf-grid{stroke:var(--tf-line);}',
+		'.tf-page .tf-ring{stroke:var(--tf-line);}',
+		'.tf-page .tf-grid{stroke:var(--tf-mesh);}',
 		/* The curves and the two fills need the same treatment.  These were the
 		 * last hardcoded colours on the page, and they showed: on a dark page the
 		 * table numbers and the legend dots came out one shade of blue while the
 		 * curve above them stayed the light-mode one. */
-		'.tf-page .tf-curve-down{stroke:var(--tf-down);}',
-		'.tf-page .tf-curve-up{stroke:var(--tf-up);}',
-		'.tf-page .tf-peak-mark-down{fill:var(--tf-down);}',
-		'.tf-page .tf-peak-mark-up{fill:var(--tf-up);}',
+		'.tf-page .tf-guide-down,.tf-page .tf-curve-down{stroke:var(--tf-down);}',
+		'.tf-page .tf-guide-up,.tf-page .tf-curve-up{stroke:var(--tf-up);}',
+		'.tf-page .tf-peak-mark-down,.tf-page .tf-sample-down{fill:var(--tf-down);}',
+		'.tf-page .tf-peak-mark-up,.tf-page .tf-sample-up{fill:var(--tf-up);}',
 		'.tf-page .tf-area-down{fill:var(--tf-area-down);}',
 		'.tf-page .tf-area-up{fill:var(--tf-area-up);}',
 
@@ -2902,9 +3469,9 @@ function injectCss() {
 		 * what "NetEase…" next to a wide 总量 column was. */
 		'.tf-page .tf-app-name{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
 		'.tf-page .tf-service-group .tf-app-name{flex:0 1 auto;}',
-		'.tf-page .tf-disclose{width:16px;height:22px;flex:0 0 16px;padding:0;border:0;',
-		'background:transparent;color:var(--tf-dim);cursor:pointer;font-size:1rem;line-height:1;}',
-		'.tf-page .tf-disclose[aria-expanded="true"]{transform:rotate(90deg);}',
+		'.tf-page button.tf-disclose{display:inline-flex;align-items:center;justify-content:center;flex:0 0 1.25rem;',
+		'width:1.25rem;height:1.5rem;min-height:0;padding:0;margin:0;border:0;box-shadow:none;',
+		'background:none;color:var(--tf-dim);cursor:pointer;}',
 		'.tf-page .tf-disclose:focus-visible{outline:2px solid var(--tf-down);border-radius:3px;}',
 		'.tf-page .tf-domain-child>.tf-app{padding-left:2rem;}',
 		'.tf-page .tf-domain-child .tf-app-name{color:var(--tf-dim);font-size:.82rem;}',
@@ -2947,10 +3514,8 @@ function injectCss() {
 		'.tf-page .tf-range{display:inline-flex;align-items:center;font-family:inherit;',
 		'text-align:left;',
 		'-webkit-appearance:none;appearance:none;min-width:9.5rem;',
-		'height:2.05rem;padding:0 2.05rem 0 .9rem;font-size:.82rem;line-height:2.05rem;',
-		'color:var(--tf-fg);background-color:var(--tf-chip);',
-		'background-image:url("' + CHEVRON('#6b7c8c') + '");',
-		'background-repeat:no-repeat;background-position:right .72rem center;background-size:.95rem;',
+		'height:2.05rem;padding:0 .7rem 0 .9rem;gap:.35rem;font-size:.82rem;line-height:2.05rem;',
+		'color:var(--tf-fg);background:var(--tf-chip);',
 		'border:1px solid var(--tf-line);border-radius:999px!important;box-shadow:none;cursor:pointer;',
 		'transition:background-color .15s,border-color .15s,box-shadow .15s;}',
 		'.tf-page .tf-dd{position:relative;display:inline-flex;}',
@@ -3002,8 +3567,8 @@ function injectCss() {
 		'--tf-fg:#e6edf3;--tf-dim:#aeb5bc;',
 		'--tf-shadow:0 6px 22px rgba(0,0,0,.35);',
 		'--tf-down:#55c7ff;--tf-up:#42d993;--tf-tops-ok:#66deb0;',
-		'--tf-area-down:rgba(85,199,255,.18);--tf-area-up:rgba(66,217,147,.15);}',
-		darkOf('.tf-range') + '{background-image:url("' + CHEVRON('#a9b6c2') + '");}',
+		'--tf-plot:#121416;--tf-mesh:#353a3f;',
+		'--tf-area-down:rgba(85,199,255,.035);--tf-area-up:rgba(66,217,147,.025);}',
 		/* Layout by width rather than by device: the cards stack as soon as they
 		 * cannot both fit, and the two columns a phone cannot spare (the busiest
 		 * client and the device count) drop out there instead of squeezing the
@@ -3016,7 +3581,6 @@ function injectCss() {
 		/* the list scrolls sideways here instead of squeezing the name column:
 		 * every column stays readable and nothing wraps into a second line */
 		'.tf-page .tf-table{min-width:34rem;}}',
-		'@media (max-width:39rem){.tf-page .tf-chart-svg{max-height:none;}}',
 		/* Stack totals, byte rates and packet rates as pairs on narrow screens. */
 		'@media (max-width:54rem){.tf-page .tf-hero-stats{grid-template-columns:repeat(2,minmax(0,1fr));width:100%;column-gap:1rem;row-gap:.25rem;}',
 		'.tf-page .tf-hero-stats>*:nth-child(1){grid-area:1/1/2/3;}',

@@ -4,13 +4,14 @@
 		"read": {
 			"uci": [ "traffic" ],
 			"ubus": {
-				"luci.traffic": [ "getSummary", "getHourly", "getHourlyChunk", "getConfig", "getSeries", "resolveNow", "getLive", "getNpuStatus" ]
+				"luci.dpdk": [ "snapshot" ],
+				"luci.traffic": [ "getSummary", "getWindow", "getPathTotals", "getHourly", "getHourlyChunk", "getSeries", "resolveNow", "getLive", "getNpuStatus" ]
 			}
 		},
 		"write": {
 			"uci": [ "traffic" ],
 			"ubus": {
-				"luci.traffic": [ "resetStats" ]
+				"luci.traffic": [ "setIdentification" ]
 			}
 		}
 	}

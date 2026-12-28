@@ -16,10 +16,10 @@ CT=${CT:-/proc/net/nf_conntrack}
 # no root - the same reason CT is a variable.  The environment wins over the
 # config, which is the convention the collector's own detection is written to.
 NETDEV=${TRAFFIC_PROC_NET_DEV:-/proc/net/dev}
-WATCH="$STATE_DIR/live.watch"
+SELF_DIR=${SELF_DIR:-/usr/share/traffic}
 ENVF="$STATE_DIR/live.env"
 STATE="$STATE_DIR/live.flows"
-AT="$STATE_DIR/live.at"
+AT="$STATE_DIR/live.at.ms"
 CUR="$STATE_DIR/live.cur"
 # The previous absolute reading of the WAN device, one line per direction.  It
 # is not the collector's wan.abs: this runs ten times as often as the collector,
@@ -27,9 +27,7 @@ CUR="$STATE_DIR/live.cur"
 # wrong interval.
 WANABS="$STATE_DIR/live.wan"
 OUT="$STATE_DIR/live.json"
-WATCH_AGE=${LIVE_WATCH_AGE:-60}
-UPTIME=${TRAFFIC_PROC_UPTIME:-/proc/uptime}
-SYSNET=${TRAFFIC_SYS_CLASS_NET:-/sys/class/net}
+SYSNET=${TRAFFIC_SYS_CLASS_NET:-${TRAFFIC_SYS_NET:-/sys/class/net}}
 
 force=0
 [ "${1:-}" = "--force" ] && force=1
@@ -37,22 +35,14 @@ force=0
 now=$(date +%s 2>/dev/null || echo 0)
 case "$now" in ''|*[!0-9]*) now=0 ;; esac
 
-if [ "$force" != "1" ]; then
-	seen=
-	# Tested before the read, not left to the redirect: a failed redirection is
-	# reported by the shell itself, so the 2>/dev/null beside the read does not
-	# silence it, and this runs once a second.  The file only exists after rpcd
-	# has been polled once, so a router with the page closed would log a line a
-	# second about nothing.
-	[ -r "$WATCH" ] && read -r seen < "$WATCH"
-	case "$seen" in ''|*[!0-9]*) seen=0 ;; esac
-	# nobody is looking, so there is nothing to publish
-	[ "$now" -gt 0 ] && [ "$now" -ge "$seen" ] &&
-		[ $((now - seen)) -le "$WATCH_AGE" ] || exit 0
+[ -r "$SELF_DIR/live-watch.sh" ] || exit 0
+. "$SELF_DIR/live-watch.sh"
+if [ "$force" = 1 ]; then
+	live_clock || exit 0
+else
+	live_watched || exit 0
 fi
-
-mono=$(awk '{ printf "%.0f", $1 * 1000; exit }' "$UPTIME" 2>/dev/null)
-case "$mono" in ''|*[!0-9]*) exit 0 ;; esac
+mono=$live_ms
 
 # What the collector detected on its last round: the LAN prefixes, the router
 # addresses, which counter layer is authoritative and which device the WAN
@@ -65,11 +55,13 @@ case "$mono" in ''|*[!0-9]*) exit 0 ;; esac
 # that the meter is timed against.  publish_live_env writes each key exactly
 # once.  SELF holds a space-separated address list, and it survives because the
 # separator below is `=` alone.
-LAN4=; LAN6=; SELF=; SOURCE=; TABLE=; WAN_IF=
+LAN4=; VETO4=; LAN6=; VETO6=; SELF=; SOURCE=; TABLE=; WAN_IF=
 while IFS='=' read -r key value; do
 	case "$key" in
 	LAN4)   LAN4=$value ;;
+	VETO4)  VETO4=$value ;;
 	LAN6)   LAN6=$value ;;
+	VETO6)  VETO6=$value ;;
 	SELF)   SELF=$value ;;
 	SOURCE) SOURCE=$value ;;
 	TABLE)  TABLE=$value ;;
@@ -90,19 +82,21 @@ case "$WAN_IF" in *[!a-zA-Z0-9_.:@-]*) WAN_IF= ;; esac
 sample_iface() {
 	[ -n "$WAN_IF" ] && [ -r "$NETDEV" ] || return 1
 	case "$WAN_IF" in *[!a-zA-Z0-9_.:@-]*) return 1 ;; esac
-	local cur rx tx rp tp prx ptx prp ptp dev_before mono_before dt_ms identity ifindex
-	cur=$(awk -v dev="$WAN_IF" '
+	local counters rx tx rp tp prx ptx prp ptp dev_before mono_before dt_ms identity ifindex before= value
+	[ ! -r "$SYSNET/$WAN_IF/ifindex" ] || read -r before < "$SYSNET/$WAN_IF/ifindex"
+	counters=$(awk -v dev="$WAN_IF" '
 		$1 == dev ":" { print $2, $10, $3, $11; found = 1; exit }
 		END { if (!found) exit 1 }' "$NETDEV" 2>/dev/null) || return 1
 	read -r rx tx rp tp <<EOF
-$cur
+$counters
 EOF
 	for value in "$rx" "$tx" "$rp" "$tp"; do
 		case "$value" in ''|*[!0-9]*) return 1 ;; esac
 	done
 	ifindex=
 	[ -r "$SYSNET/$WAN_IF/ifindex" ] && read -r ifindex < "$SYSNET/$WAN_IF/ifindex"
-	case "$ifindex" in *[!0-9]*) ifindex= ;; esac
+	case "$ifindex" in *[!0-9]*) return 1 ;; esac
+	[ "$before" = "$ifindex" ] || return 1
 	identity="$WAN_IF:$ifindex"
 	prx=; ptx=; prp=; ptp=; dev_before=; mono_before=
 	if [ -r "$WANABS" ]; then
@@ -112,7 +106,7 @@ EOF
 	printf '%s\n' "$rx" "$tx" "$rp" "$tp" "$identity" "$mono" > "$WANABS.new" &&
 		mv -f "$WANABS.new" "$WANABS"
 	for value in "$prx" "$ptx" "$prp" "$ptp" "$mono_before"; do
-		case "$value" in ''|*[!0-9]*) printf '0 0 0 0 0 0\n'; return 0 ;; esac
+		case "$value" in ''|*[!0-9]*) cur='0 0 0 0 0 0'; return 0 ;; esac
 	done
 	dt_ms=$((mono - mono_before))
 	# A source change, reset or delayed sampler establishes a new baseline.
@@ -120,10 +114,9 @@ EOF
 	if [ "$identity" != "$dev_before" ] || [ "$dt_ms" -le 0 ] || [ "$dt_ms" -gt 2500 ] ||
 	   [ "$rx" -lt "$prx" ] || [ "$tx" -lt "$ptx" ] ||
 	   [ "$rp" -lt "$prp" ] || [ "$tp" -lt "$ptp" ]; then
-		printf '0 0 0 0 0 0\n'
+		cur='0 0 0 0 0 0'
 	else
-		printf '1 %s %s %s %s %s\n' "$((rx-prx))" "$((tx-ptx))" \
-			"$((rp-prp))" "$((tp-ptp))" "$dt_ms"
+		cur="1 $((rx-prx)) $((tx-ptx)) $((rp-prp)) $((tp-ptp)) $dt_ms"
 	fi
 }
 
@@ -138,9 +131,17 @@ nft_sum() { # nft_sum <chain>
 	# A failed/partial read is unavailable, not a new counter value of zero.
 	# Keep the old baseline so recovery spans the whole missed interval.
 	snapshot=$(timeout 2 nft list chain $TABLE "$1" 2>/dev/null) || return 1
-	printf '%s\n' "$snapshot" | awk '
-		{ for (i = 1; i <= NF; i++) if ($i == "bytes") s += $(i + 1) }
-		END { print s + 0 }'
+	printf '%s\n' "$snapshot" | awk -v lan4="$LAN4" -v veto4="$VETO4" -v lan6="$LAN6" -v veto6="$VETO6" -v own=" $SELF " "$(cat "$SELF_DIR/lan6.awk")"'
+		{
+			for (i = 1; i <= NF; i++) {
+				if ($i=="saddr" || $i=="daddr") {
+					a=index($(i+1),":") ? full6($(i+1)) : $(i+1)
+					if (!lan(a) || index(own," " a " ")) next
+				}
+				if ($i=="bytes") s += $(i+1)
+			}
+		}
+		END { printf "%.0f\n", s + 0 }'
 }
 
 sample_nft() {
@@ -149,8 +150,8 @@ sample_nft() {
 	post=$(nft_sum post) || return 1
 	[ -n "$pre" ] && [ -n "$post" ] || return 1
 	prev=$(cat "$CUR" 2>/dev/null)
-	pd=$(printf '%s\n' "$prev" | awk -F'\t' '{ print $1 + 0 }')
-	pu=$(printf '%s\n' "$prev" | awk -F'\t' '{ print $2 + 0 }')
+	pd=$(printf '%s\n' "$prev" | awk -F'\t' '{ printf "%.0f", $1 + 0 }')
+	pu=$(printf '%s\n' "$prev" | awk -F'\t' '{ printf "%.0f", $2 + 0 }')
 	printf '%s\t%s\n' "$post" "$pre" > "$CUR.new" && mv -f "$CUR.new" "$CUR"
 	# No previous value means this sample only establishes the baseline.
 	[ -n "$prev" ] || { printf '0\t0\t0\n'; return 0; }
@@ -171,18 +172,7 @@ sample_ct() {
 	# pure fiction on a busy router.  The first sample only writes the baseline.
 	[ -s "$STATE" ] || first=1
 	cur=$(awk -v state="$STATE" -v newst="$STATE_DIR/live.flows.new" \
-	    -v lan4="$LAN4" -v lan6="$LAN6" -v selfip="$SELF" '
-	# CFG_LAN4/CFG_LAN6 are address PREFIXES ("192.168.1." with the trailing
-	# dot), not interface names, and the collector tests them with
-	# index(a, lan4) == 1.  Comparing them for equality - which the first
-	# version of this script did - matches nothing and reports a permanent
-	# 0 B/s.
-	# NOTE: no apostrophes in any comment inside this program.  The awk body is
-	# a single-quoted shell string, so one apostrophe ends it and the whole
-	# script fails to parse - which is exactly what happened first.
-	function is_lan(a) {
-		return (lan4 != "" && index(a, lan4) == 1) || (lan6 != "" && index(a, lan6) == 1)
-	}
+	    -v lan4="$LAN4" -v veto4="$VETO4" -v lan6="$LAN6" -v veto6="$VETO6" -v selfip="$SELF" "$(cat "$SELF_DIR/lan6.awk")"'
 	BEGIN {
 		n = split(selfip, sp, " ")
 		for (i = 1; i <= n; i++) if (sp[i] != "") isself[sp[i]] = 1
@@ -210,19 +200,20 @@ sample_ct() {
 				else if (nt == 2) tb2 = substr(t, 13) + 0
 			}
 		}
+		if (index(src,":")) { src=full6(src); dst=full6(dst) }
 		if (src == "" || dst == "") next
 		# The optional lifetime pair is not cleared by nlbwmon. Kernels
 		# without it continue to supply the original resettable counters.
 		if (nt == 2 && !badtotal) { b1 = tb1; b2 = tb2 }
 		# a flow between two LAN hosts is not internet traffic
-		if (is_lan(src) && is_lan(dst)) next
+		if (conflict(src) || conflict(dst) || (lan(src) && lan(dst))) next
 		# direction: the bytes a client sent are up, what it received is down.
 		# The second bytes= is the reply direction, so it belongs to the other
 		# side.  A flow whose client end is the router address itself is not
 		# client traffic - the same rule the collector applies.
 		up = 0; down = 0
-		if (is_lan(src) && !(src in isself)) { up = b1; down = b2 }
-		else if (is_lan(dst) && !(dst in isself)) { down = b1; up = b2 }
+		if (lan(src) && !(src in isself)) { up = b1; down = b2 }
+		else if (lan(dst) && !(dst in isself)) { down = b1; up = b2 }
 		else next
 		key = $1 "|" $3 "|" src "|" sport "|" dst "|" dport
 		if (!(key in seen)) { seen[key] = 1; keys[++nk] = key }
@@ -269,66 +260,103 @@ EOF
 
 # The realtime service measures WAN counters. Legacy CLI fallback remains
 # available for compatibility, but the service never scans conntrack each second.
-if cur=$(sample_iface); then
+if sample_iface; then
 	SRC=iface
 	[ ! -e "$STATE" ] || rm -f "$STATE"
 	[ ! -e "$CUR" ] || rm -f "$CUR"
 elif [ "${TRAFFIC_LIVE_WAN_ONLY:-1}" = 1 ]; then
+	[ ! -e "$WANABS" ] || rm -f "$WANABS"
 	SRC=unavailable
 	cur='0 0 0'
-elif [ "$SOURCE" = nft ]; then
-	SRC=nft
-	cur=$(sample_nft) || cur='0 0 0'
 else
-	SRC=conntrack
-	cur=$(sample_ct) || cur='0 0 0'
+	# An address-set change can bring back old rule totals. Rebase the
+	# optional CLI fallback only, never reset the WAN counter history.
+	scope="$SOURCE|$LAN4|$VETO4|$LAN6|$SELF|$VETO6"
+	if [ "$scope" != "$(cat "$STATE_DIR/live.scope" 2>/dev/null)" ]; then
+		rm -f "$STATE" "$CUR"
+		printf '%s\n' "$scope" > "$STATE_DIR/live.scope"
+	fi
+	if [ "$VETO4" = all ] || [ "$VETO6" = all ]; then
+		# The CLI aggregate has no partial-coverage flag. Do not
+		# publish a missing family as a measured zero.
+		SRC=unavailable
+		cur='0 0 0'
+	elif [ "$SOURCE" = nft ]; then
+		SRC=nft
+		cur=$(sample_nft) || cur='0 0 0'
+	else
+		SRC=conntrack
+		cur=$(sample_ct) || cur='0 0 0'
+	fi
 fi
 ready=0; down=0; up=0; pd=; pu=; dt_ms=
 read -r ready down up pd pu dt_ms <<EOF
 $cur
 EOF
-prev_at=
-[ -r "$AT" ] && read -r prev_at < "$AT"
-case "$prev_at" in ''|*[!0-9]*) prev_at=$now ;; esac
-printf '%s\n' "$now" > "$AT.new" && mv -f "$AT.new" "$AT"
+# The WAN baseline already includes the clock. Only the optional CLI
+# fallback needs its own timestamp across successive invocations.
+if [ "${TRAFFIC_LIVE_WAN_ONLY:-1}" != 1 ]; then
+	prev_at=
+	[ -r "$AT" ] && read -r prev_at < "$AT"
+	case "$prev_at" in ''|*[!0-9]*) prev_at=$mono ;; esac
+	printf '%s\n' "$mono" > "$AT.new" && mv -f "$AT.new" "$AT"
+else
+	prev_at=$mono
+fi
 if [ -z "$dt_ms" ]; then
-	dt_ms=$(((now - prev_at) * 1000))
-	[ "$dt_ms" -gt 0 ] || dt_ms=1000
+	dt_ms=$((mono - prev_at))
+	[ "$dt_ms" -gt 0 ] && [ "$dt_ms" -le 2500 ] || { ready=0; dt_ms=1000; }
 fi
 # One bounded RAM history, shared by every browser. nulls are real gaps.
 awk -v state="$STATE_DIR/live.series" -v next_state="$STATE_DIR/live.series.new" \
     -v out="$OUT.new" -v at="$now" -v mono="$mono" -v ready="$ready" \
     -v down="$down" -v up="$up" -v pd="$pd" -v pu="$pu" -v dt="$dt_ms" \
     -v source="$SRC" -v dev="$WAN_IF" '
-function nonnegative(x) { return x ~ /^[0-9]+$/ }
+function nonnegative(x) { return length(x)<=20 && x ~ /^(0|[1-9][0-9]*)$/ }
+function valid_row(f) {
+    if (!nonnegative(f[1]) || f[1]+0<=mono-300000 || f[1]+0>=mono) return 0
+    if (f[6]=="0") return f[2]=="-" && f[3]=="-" && f[4]=="-" && f[5]=="-"
+    return nonnegative(f[6]) && f[6]+0>0 && f[6]+0<=2500 &&
+           nonnegative(f[2]) && nonnegative(f[3]) &&
+           (f[4]=="-" || nonnegative(f[4])) && (f[5]=="-" || nonnegative(f[5]))
+}
+function point(t,d,u,pd,pu) {
+    return "[" t "," (d=="-"?"null":d) "," (u=="-"?"null":u) "," (pd=="-"?"null":pd) "," (pu=="-"?"null":pu) "]"
+}
 BEGIN {
+    # Only complete samples and explicit gaps may evict an older point.
     while ((getline line < state) > 0) {
-        n=split(line,f,"\t")
-        if (n==6 && nonnegative(f[1]) && f[1]+0>mono-300000 && f[1]+0<mono) {
-            for (j=1;j<=6;j++) old[++nf]=f[j]
-            count++
-        }
+        if (split(line,f,"\t")!=6 || !valid_row(f)) continue
+        k=count++ % 300
+        old[k]=line
+        points[k]=point(f[1],f[2],f[3],f[4],f[5])
+        rx[k]=f[2]+0; tx[k]=f[3]+0; ms[k]=f[6]+0
     }
     close(state)
-    if (count>300) { drop=count-300; count=300 } else drop=0
     valid=ready==1 && nonnegative(down) && nonnegative(up) && dt>0
     d=valid ? int(down*1000/dt) : "-"; u=valid ? int(up*1000/dt) : "-"
     pdown=valid && nonnegative(pd) ? int(pd*1000/dt) : "-"
     pup=valid && nonnegative(pu) ? int(pu*1000/dt) : "-"
-    series=""; sep=""; peakd=0; peaku=0; sumd=0; sumu=0; duration=0
-    for (i=drop+1;i<=count+drop+1;i++) {
-        if (i<=count+drop) {
-            k=(i-1)*6; t=old[k+1]; vd=old[k+2]; vu=old[k+3]
-            vpd=old[k+4]; vpu=old[k+5]; span=old[k+6]
-        } else { t=mono; vd=d; vu=u; vpd=pdown; vpu=pup; span=valid ? dt : 0 }
-        printf "%s\t%s\t%s\t%s\t%s\t%s\n",t,vd,vu,vpd,vpu,span > next_state
-        series=series sep "[" t "," (vd=="-"?"null":vd) "," (vu=="-"?"null":vu) "," (vpd=="-"?"null":vpd) "," (vpu=="-"?"null":vpu) "]"; sep=","
-        if (vd!="-" && vu!="-" && span>0) {
+    peakd=0; peaku=0; sumd=0; sumu=0; duration=0
+    first=count>300?count-300:0
+    for (i=first;i<=count;i++) {
+        if (i<count) {
+            k=i % 300
+            vd=rx[k]; vu=tx[k]; span=ms[k]
+            print old[k] > next_state
+        } else {
+            vd=d; vu=u; span=valid ? dt : 0
+            printf "%s\t%s\t%s\t%s\t%s\t%s\n",mono,d,u,pdown,pup,span > next_state
+        }
+        if (span>0) {
             if (vd>peakd) peakd=vd; if(vu>peaku) peaku=vu
             sumd+=vd*span; sumu+=vu*span; duration+=span
         }
     }
     close(next_state)
-    printf "{\"at\":%.0f,\"monotonic_ms\":%.0f,\"ready\":%d,\"bps_down\":%.0f,\"bps_up\":%.0f,\"pps_down\":%s,\"pps_up\":%s,\"dt\":%.3f,\"source\":\"%s\",\"device\":\"%s\",\"peak_bps_down\":%.0f,\"peak_bps_up\":%.0f,\"average_bps_down\":%s,\"average_bps_up\":%s,\"series\":[%s]}\n",at,mono,valid,valid?d:0,valid?u:0,pdown=="-"?"null":pdown,pup=="-"?"null":pup,dt/1000,source,dev,peakd,peaku,(duration>0?int(sumd/duration):"null"),(duration>0?int(sumu/duration):"null"),series > out
+    printf "{\"at\":%.0f,\"monotonic_ms\":%.0f,\"ready\":%d,\"bps_down\":%.0f,\"bps_up\":%.0f,\"pps_down\":%s,\"pps_up\":%s,\"dt\":%.3f,\"source\":\"%s\",\"device\":\"%s\",\"peak_bps_down\":%.0f,\"peak_bps_up\":%.0f,\"average_bps_down\":%s,\"average_bps_up\":%s,\"series\":[",at,mono,valid,valid?d:0,valid?u:0,pdown=="-"?"null":pdown,pup=="-"?"null":pup,dt/1000,source,dev,peakd,peaku,(duration>0?int(sumd/duration):"null"),(duration>0?int(sumu/duration):"null") > out
+    # Stream the points without repeatedly copying the growing JSON string.
+    for (i=first;i<count;i++) printf "%s,",points[i % 300] > out
+    printf "%s]}\n",point(mono,d,u,pdown,pup) > out
 }' && mv -f "$STATE_DIR/live.series.new" "$STATE_DIR/live.series" && mv -f "$OUT.new" "$OUT"
 exit 0

@@ -53,10 +53,10 @@ async function run() {
   check(!contains(v.topsCardEl,'198.51.100.1:0'), 'GRE does not display a fabricated port zero');
   check(contains(v.topsCardEl,'GRETAP') && contains(v.topsCardEl,'VXLAN') && contains(v.topsCardEl,'L2TPv2'), 'three protocol names are readable');
   reject = true; await v.pollTops(); reject = false;
-  check(contains(v.topsCardEl,'Snapshot out of date') && contains(v.topsCardEl,'Unable to refresh; showing the last snapshot.'), 'RPC failure visibly marks retained data stale');
+  check(contains(v.topsCardEl,'Last sample') && contains(v.topsCardEl,'Unable to refresh; showing the last snapshot.'), 'RPC failure visibly labels the retained sample');
   check(contains(v.topsCardEl,'GRETAP'), 'transient RPC failure retains the last snapshot');
   response = {schema:4,npu:{}}; await v.pollTops();
-  check(contains(v.topsCardEl,'Snapshot out of date'), 'unknown schemas never silently replace a valid snapshot');
+  check(contains(v.topsCardEl,'Last sample'), 'unknown schemas never silently replace a valid snapshot');
   response = base(); response.tunnels.coverage = 'truncated'; await v.pollTops();
   check(contains(v.topsCardEl,'Tunnel state is incomplete or unavailable.'), 'truncated table is explicitly unavailable');
   check(!contains(v.topsCardEl,'No tunnel entries'), 'truncation is not a genuine empty table');
@@ -68,7 +68,7 @@ async function run() {
   response=base(); response.tunnels.entries=[entry(0),entry(0)]; response.tunnels.count=2;
   await v.pollTops(); check(v.lastTops.entries.length===1&&!v.lastTops.complete,'duplicate index is incomplete');
   response=base(); response.npu.firmware_ready='true'; await v.pollTops();
-  check(contains(v.topsCardEl,'Snapshot out of date'),'string true is invalid rather than a fresh readiness observation');
+  check(contains(v.topsCardEl,'Last sample'),'string true is invalid rather than a fresh readiness observation');
   response=base(); response.npu.status_node_present=false; response.npu.coverage='missing'; await v.pollTops();
   check(contains(v.topsCardEl,'Not loaded'), 'installed helper with absent driver remains visible');
   response=base(); response.npu.mcu_alive=false; await v.pollTops();
@@ -79,6 +79,7 @@ async function run() {
   check(!contains(v.topsCardEl,'Conntrack accounting status is unavailable.'), 'missing accounting metadata does not add an explanatory panel');
   response=base(); response.schema=2; await v.pollTops(); check(v.lastTops.ready,'schema 2 remains supported');
   check(!/innerHTML\s*=/.test(source.slice(source.indexOf('renderTops:'),source.indexOf('setRange:'))),'TOPS labels use escaped DOM text');
+  clearTimeout(v.topsExpiry);
   console.log(JSON.stringify({checks,failures:0,scope:'Actual view model, rendering and asynchronous poll handlers; DOM/RPC services modeled. No hardware test.'}));
 }
 run().catch(e=>{console.error(e);process.exitCode=1;});

@@ -7,9 +7,8 @@
 #      carries packets=/bytes= per direction (nf_conntrack_acct is on by
 #      default in this target tree), so the difference between two samples is
 #      the traffic of that flow in that interval.
-#   2. AdGuard Home's querylog is read incrementally.  Its base64 Answer field
-#      is decoded by ans.lua, which yields (client, domain, resolved IP).
-#      That is what turns a bare destination IP into a name.
+#   2. Optional observations and service logs provide short-lived names.
+#      Only client-scoped hints or exact outbound tuples can name a flow.
 #   3. The two catalogues (apps.tsv, categories.tsv) are large - a couple of
 #      thousand applications over ~80k keys.  Reading them on every poll would
 #      cost more than the accounting itself, so they are read ONLY when a host
@@ -28,11 +27,11 @@
 #           meaningless host name;
 #        d. the registrable domain itself - a website is identified by its
 #           domain, which is what the reader actually recognises;
-#        e. failing all of that (no DNS answer at all), a protocol bucket
+#        e. no DNS answer or conflicting labels for one address, a protocol bucket
 #           derived from protocol and port: SSL/TLS, QUIC, HTTP, DNS, STUN,
 #           RTSP, Email, Other.  This is why an unnamed encrypted flow shows
 #           up as "SSL/TLS" instead of disappearing into an "unknown" heap.
-#      A flow whose source is the router itself is the proxy tunnel and is
+#      A local source (possibly a proxy tunnel) without a LAN peer is
 #      accounted separately, so it never doubles the client traffic it carries.
 #
 # State lives in /tmp/traffic (RAM).  Once an hour the session totals are
@@ -50,7 +49,8 @@ set -u
 STATE_DIR=${STATE_DIR:-/tmp/traffic}
 SELF_DIR=${SELF_DIR:-/usr/share/traffic}
 CT=${CT:-/proc/net/nf_conntrack}
-LUA=${LUA:-/usr/bin/lua}
+CFG_MODE=auto
+IDENTITY='{"sources":[],"cx0":0}'
 # uci is not in the same place on every build.  It is /sbin/uci on OpenWrt and
 # ImmortalWrt, and the hard-coded /usr/bin/uci this used to carry does not fail
 # loudly when it is wrong: uci_get() simply returns nothing, so every setting
@@ -72,8 +72,12 @@ CFG_INTERVAL=10
 CFG_DATADIR=/etc/traffic
 CFG_QUERYLOG=
 CFG_LAN4=
+CFG_VETO4=
+ARP4_HOSTS=
 CFG_LAN6=
-# the router's own LAN addresses, space separated; a source matching one of
+CFG_VETO6=
+NEIGH6_SNAPSHOT=
+# the router's own addresses, space separated; a source matching one of
 # these is the router, not a client
 CFG_SELF=
 # per-host byte counters in nftables, on top of the conntrack accounting: they
@@ -106,11 +110,8 @@ CFG_TOP_APPS=300
 CFG_TOP_CLIENTS=20
 CFG_ICONS_FETCH=0
 CFG_ICONS_URL=https://cdn.simpleicons.org
-# Minimum seconds between catalogue reads.  Fresh host names keep arriving while
-# someone browses, and re-reading an 80k-key catalogue for every one of them
-# would cost more than the accounting itself; inside this window they simply
-# wait, and until then they show as their registrable domain.  A large batch
-# (first run, or a burst) is resolved immediately.
+# Batch names without a matching connection. Active names and large
+# batches are resolved immediately, including when the page is closed.
 CFG_RESOLVE=30
 # Upper bound on the (client, host, ip) map; older entries are dropped once an
 # hour.  Names already resolved are kept separately, so this only bounds memory.
@@ -124,12 +125,7 @@ SERIES10_MAX=360
 SERIES60_MAX=1440
 # one point per hour, a week of them: the third tier the week view reads
 SERIES1H_MAX=168
-# Automatic maintenance, which is why the page has no "clear" button: clearing is
-# housekeeping, and a button on a dashboard is an invitation to throw the history
-# away by accident.  The collector bounds its own store instead - the history is
-# dropped once a calendar month, and again whenever <datadir> passes this many
-# megabytes.  Only history is dropped; the live counters are the session in
-# progress and are kept, so a purge never blanks what the page is showing.
+# Startup size guard for history. The calendar reset also rolls live totals.
 CFG_PURGE_MB=100
 
 # Bumped whenever a change alters what the live counters mean.  They are running
@@ -166,6 +162,7 @@ uci_get() {
         enabled)        v=${TRAFFIC_ENABLED:-} ;;
         interval)       v=${TRAFFIC_INTERVAL:-} ;;
         datadir)        v=${TRAFFIC_DATADIR:-} ;;
+        identification) v=${TRAFFIC_IDENTIFICATION:-} ;;
         querylog)       v=${TRAFFIC_QUERYLOG:-} ;;
         lan4)           v=${TRAFFIC_LAN4:-} ;;
         lan6)           v=${TRAFFIC_LAN6:-} ;;
@@ -189,74 +186,178 @@ uci_get() {
     [ -x "$UCI" ] && "$UCI" -q get "traffic.settings.$key" 2>/dev/null
 }
 
-detect_lan() {
-    # Prefer the LAN address the box actually has, so a user who renumbered
-    # their network does not have to configure anything.
-    local ip br
-    br=$(uci -q get network.lan.device 2>/dev/null)
-    [ -n "$br" ] || br=br-lan
-    ip=$(ip -4 addr show dev "$br" 2>/dev/null | awk '/inet /{print $2; exit}')
-    if [ -n "$ip" ]; then
-        ip=${ip%/*}
-        printf '%s.\n' "${ip%.*}"
-        return
-    fi
-    printf '192.168.1.\n'
+# Take one fresh snapshot for the five settings that may change mid-run.
+# Accept only plain scalar UCI output. Never evaluate configuration as shell.
+# A different format, quoted apostrophe or multiline option uses uci_get.
+round_options() {
+    local data line key value header=
+    ROUND_OPTIONS=
+    ROUND_MODE=; ROUND_QUERYLOG=; ROUND_DNSLOG=; ROUND_ACCT=; ROUND_WAN=
+    data=$("$UCI" -q show traffic.settings 2>/dev/null) || return 0
+    [ "${#data}" -le 4096 ] || return 0
+    while IFS= read -r line; do
+        case "$line" in
+            traffic.settings=traffic) header=1; continue ;;
+            traffic.settings.*=\'*\') ;;
+            *) return 0 ;;
+        esac
+        key=${line%%=*}
+        value=${line#*=}; value=${value#\'}; value=${value%\'}
+        case "$value" in *\'*|*\\*) return 0 ;; esac
+        case "$key" in
+            traffic.settings.identification) ROUND_MODE=$value ;;
+            traffic.settings.querylog) ROUND_QUERYLOG=$value ;;
+            traffic.settings.dnsmasq_log) ROUND_DNSLOG=$value ;;
+            traffic.settings.accounting) ROUND_ACCT=$value ;;
+            traffic.settings.wan_if) ROUND_WAN=$value ;;
+        esac
+    done <<EOF
+$data
+EOF
+    ROUND_OPTIONS=$header
 }
 
-detect_lan6() {
-    local ip br
-    br=$(uci -q get network.lan.device 2>/dev/null)
-    [ -n "$br" ] || br=br-lan
-    ip=$(ip -6 addr show dev "$br" scope global 2>/dev/null | awk '/inet6 /{print $2; exit}')
-    [ -n "$ip" ] || ip=$(ip -6 addr show dev "$br" 2>/dev/null | awk '/inet6 /{print $2; exit}')
-    if [ -n "$ip" ]; then
-        # first 3 hextets are enough to recognise the prefix
-        echo "$ip" | awk -F: '{printf "%s:%s:%s:\n", $1, $2, $3}'
-        return
-    fi
-    printf 'fd00::\n'
-}
-
-# Expand an IPv6 address to the eight-group form the kernel writes into
-# /proc/net/nf_conntrack.  "ip -6 addr" prints the compressed form, so a plain
-# string comparison against a conntrack address would never match.
-expand6() {
-    awk -v a="$1" '
-    function pad(s) { while (length(s) < 4) s = "0" s; return s }
-    BEGIN {
-        if (a == "") { print ""; exit }
-        if (a !~ /:/) { print a; exit }              # not IPv6
-        n = split(a, half, "::")
-        if (n == 1) {
-            m = split(a, g, ":")
-            out = ""
-            for (i = 1; i <= m; i++) out = out (i > 1 ? ":" : "") pad(g[i])
-            print out
-            exit
+# Refresh both the network and its owners. Using the first address as a
+# permanent /24 misses secondary subnets and charges siblings on smaller LANs.
+refresh_lan4() {
+    local br="$1" snapshot parsed error=
+    snapshot=$(ip -4 addr show dev "$br" 2>/dev/null) || { snapshot=; error=all; }
+    parsed=$(printf '%s\n' "$snapshot" | awk "$LAN6_AWK"'
+        function flush4() {
+            if (!valid) return
+            own=own addr " "
+            if (usable) add4(spec)
+            valid=0
         }
-        nl = (half[1] == "") ? 0 : split(half[1], L, ":")
-        nr = (half[2] == "") ? 0 : split(half[2], R, ":")
-        out = ""
-        for (i = 1; i <= nl; i++) out = out (out == "" ? "" : ":") pad(L[i])
-        for (i = nl + 1; i <= 8 - nr; i++) out = out (out == "" ? "" : ":") "0000"
-        for (i = 1; i <= nr; i++) out = out ":" pad(R[i])
-        print out
-    }'
+        $1=="inet" {
+            flush4()
+            spec=$2
+            split(spec,parts,"/")
+            addr=parts[1]
+            valid=(number4(addr)>=0 && !/tentative|dadfailed/)
+            usable=(spec ~ /\/[0-9]+$/ && /scope global/)
+        }
+        /valid_lft[ \t]+0(sec)?([ \t]|$)/ { valid=0 }
+        END { flush4(); print v4list "|" own }
+    ') || parsed="|"
+    CFG_LAN4=${LAN4_OVERRIDE:-${parsed%%|*}}
+    SELF4=${parsed#*|}
+    # One ARP read for both the veto list and optional nft candidates.
+    # A missing neighbour on a routed LAN is not proof of a conflict.
+    ARP4_HOSTS=
+    CFG_VETO4=$error
+    [ -n "$CFG_LAN4" ] || return 0
+    CFG_VETO4=all
+    parsed=$(awk -v dev="$br" -v lan4="$CFG_LAN4" -v own=" ${SELF_OVERRIDE:-$SELF4} " "$LAN6_AWK"'
+        $3 ~ /^0x[0-9a-fA-F]*[2367abABefEF]$/ && $6!="" {
+            ip=$1; hw=tolower($4)
+            if (number4(ip)<0 || !lan(ip) || index(own," " ip " ") ||
+                length(hw)!=17 || hw!~/^[0-9a-f][02468ace]:/ || hw=="00:00:00:00:00:00" ||
+                split(hw,oct,":")!=6) next
+            for (j=1;j<=6;j++) if (oct[j]!~/^[0-9a-f][0-9a-f]$/) next
+            if ($6!=dev || ((ip in seen) && seen[ip]!=hw)) bad[ip]=1
+            seen[ip]=hw
+        }
+        END {
+            for (ip in seen) {
+                if (ip in bad) {
+                    if (++count>256) { print "all|"; exit }
+                    vetoes=vetoes ip " "
+                } else hosts=hosts ip " "
+            }
+            print vetoes "|" hosts
+        }' "$CFG_ARPFILE" 2>/dev/null) || return 0
+    CFG_VETO4=${parsed%%|*}
+    ARP4_HOSTS=${parsed#*|}
 }
 
-# The addresses of the router itself on the LAN.  Traffic whose source is one of
-# these is the router talking, not a client: on a box that runs its own proxy it
-# is the outbound connections of that proxy, and counting them as a client put
-# "192.168.2.1" at the top of the client list with 40 MB against it.
-detect_self() {
-    local br a
-    br=$($UCI -q get network.lan.device 2>/dev/null)
-    [ -n "$br" ] || br=br-lan
-    ip -4 addr show dev "$br" 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2 }'
-    ip -6 addr show dev "$br" 2>/dev/null | awk '/inet6 /{ sub(/\/.*/, "", $2); print $2 }' \
-        | while read -r a; do expand6 "$a"; done
+# One snapshot per scan. A failed command may have emitted partial output.
+refresh_lan6() {
+    local br snapshot parsed local_addrs
+    br=$(detect_lan_dev)
+    ROUND_LAN_DEV=$br
+    refresh_lan4 "$br"
+    snapshot=$(ip -6 addr show dev "$br" 2>/dev/null) || snapshot=
+    parsed=$(printf '%s\n' "$snapshot" | awk -v lan6="$LAN6_OVERRIDE" "$LAN6_AWK"'
+        function flush6() {
+            if (valid) own=own addr " "
+            if (usable && valid && lan6=="") add6(spec)
+            valid=0
+            usable=0
+        }
+        $1=="inet6" {
+            flush6()
+            spec=$2
+            split(spec,parts,"/")
+            addr=full6(parts[1])
+            if (!length(addr)) next
+            valid=!/tentative|dadfailed/
+            usable=(addr ~ /^([23]|f[cd])/ && spec ~ /\/[0-9]+$/ && /scope global/)
+        }
+        /valid_lft[ \t]+0(sec)?([ \t]|$)/ { valid=0 }
+        END { flush6(); print v6list "|" own }
+    ')
+    CFG_LAN6=${parsed%%|*}
+    CFG_SELF=$SELF_OVERRIDE
+    if [ -z "$CFG_SELF" ]; then
+        # Include local WAN sources. Never infer ownership from a prefix miss.
+        local_addrs=$(ip addr show scope global 2>/dev/null) || local_addrs=
+        CFG_SELF=$(printf '%s\n' "$local_addrs" | awk -v br="$br" -v base="$SELF4${parsed#*|}" "$LAN6_AWK"'
+            function emit() { if (addr!="") printf "%s ",addr; addr="" }
+            BEGIN { printf "%s",base }
+            /^[0-9]+:/ { emit(); dev=$2; sub(/[:@].*/, "", dev) }
+            $1=="inet" || $1=="inet6" {
+                emit()
+                if (dev=="" || dev==br || /tentative|dadfailed/) next
+                split($2,f,"/"); addr=($1=="inet6" ? full6(f[1]) : f[1])
+            }
+            /valid_lft[ \t]+0(sec)?([ \t]|$)/ { addr="" }
+            END { emit() }')
+    fi
+    # Conflicting live neighbours veto a prefix match. Absence alone
+    # cannot rule out a routed client. Bound the list passed to exec.
+    # Only a successful dump can clear a conflict. Discard even nonempty
+    # output on failure and suppress IPv6 attribution until a good scan.
+    if ! NEIGH6_SNAPSHOT=$(ip -6 neigh show 2>/dev/null); then
+        NEIGH6_SNAPSHOT=
+        CFG_VETO6=all
+        return 0
+    fi
+    CFG_VETO6=$(printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="$br" -v lan6="$CFG_LAN6" "$LAN6_AWK"'
+        $2=="dev" && $4=="lladdr" && !/FAILED|INCOMPLETE/ {
+            a=full6($1)
+            if (!lan(a)) next
+            if ($3!=dev || ((a in seen) && seen[a]!=$5)) bad[a]=1
+            seen[a]=$5
+        }
+        END {
+            for (a in bad) {
+                if (++count>256) { print "all"; exit }
+                list=list a " "
+            }
+            print list
+        }') || CFG_VETO6=all
 }
+
+# Store new DNS answers in the same form as conntrack. The classifier
+# also accepts compact records left by earlier releases.
+DNSKEY_AWK='
+    # DNS logs may use compact or unpadded IPv6, unlike the kernel.
+    function dnskey(a,   h,L,R,n,nl,nr,i,s,v) {
+        if (length(a)==39 || a ~ /^[0-9.]+$/) return a
+        if (a !~ /^[0-9a-f:]+$/) return ""
+        n=split(a,h,"::")
+        nl=h[1]==""?0:split(h[1],L,":")
+        nr=n==1||h[2]==""?0:split(h[2],R,":")
+        if (n>2 || (n==1 && nl!=8) || (n==2 && nl+nr>=8)) return ""
+        for (i=1; i<=8; i++) {
+            v=i<=nl?L[i]:(i>8-nr?R[i-8+nr]:"0")
+            if (!length(v) || length(v)>4) return ""
+            s=s (i>1?":":"") substr("0000" v,length(v)+1)
+        }
+        return s
+    }
+'
 
 detect_querylog() {
     local wl
@@ -276,6 +377,8 @@ detect_querylog() {
 # "not there" and that is not an error.
 detect_dnslog() {
     local f
+    f=$($UCI -q get 'dhcp.@dnsmasq[0].logfacility' 2>/dev/null)
+    case "$f" in /*) [ -f "$f" ] && { printf '%s\n' "$f"; return; } ;; esac
     for f in /tmp/dnsmasq.log /var/log/dnsmasq.log /tmp/dnsmasq/dnsmasq.log; do
         [ -r "$f" ] && { printf '%s\n' "$f"; return; }
     done
@@ -286,23 +389,23 @@ load_config() {
     v=$(uci_get enabled);      [ -n "$v" ] && CFG_ENABLED=$v
     v=$(uci_get interval);     [ -n "$v" ] && CFG_INTERVAL=$v
     v=$(uci_get datadir);      [ -n "$v" ] && CFG_DATADIR=$v
-    v=$(uci_get querylog);     [ -n "$v" ] && CFG_QUERYLOG=$v
-    [ -n "$CFG_QUERYLOG" ] || CFG_QUERYLOG=$(detect_querylog)
-    v=$(uci_get dnsmasq_log);  [ -n "$v" ] && CFG_DNSLOG=$v
-    [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
-    v=$(uci_get lan4);         [ -n "$v" ] && CFG_LAN4=$v
-    [ -n "$CFG_LAN4" ] || CFG_LAN4=$(detect_lan)
-    v=$(uci_get lan6);         [ -n "$v" ] && CFG_LAN6=$v
-    [ -n "$CFG_LAN6" ] || CFG_LAN6=$(detect_lan6)
-    v=$(uci_get self);         [ -n "$v" ] && CFG_SELF=$v
+    LAN4_OVERRIDE=$(uci_get lan4)
+    LAN4_OVERRIDE=${LAN4_OVERRIDE:-$CFG_LAN4}
+    LAN6_AWK=$(cat "$SELF_DIR/lan6.awk") || exit 1
+    LAN6_OVERRIDE=$(uci_get lan6)
+    SELF_OVERRIDE=$(uci_get self)
+    refresh_lan6
     v=$(uci_get accounting);   [ -n "$v" ] && CFG_ACCT=$v
-    [ -n "$CFG_SELF" ] || CFG_SELF=$(detect_self | tr '\n' ' ')
     v=$(uci_get appmap);       [ -n "$v" ] && CFG_APPMAP=$v
     [ -n "$CFG_APPMAP" ] || CFG_APPMAP=$CFG_DATADIR/apps.tsv
     # the category table sits next to the application table, so relocating one
     # relocates the other
-    v=$(uci_get categories);   [ -n "$v" ] && CFG_CATEGORIES=$v
-    [ -n "$CFG_CATEGORIES" ] || CFG_CATEGORIES="${CFG_APPMAP%/*}/categories.tsv"
+    v=$(uci_get categories)
+    if [ -n "$v" ]; then
+        CFG_CATEGORIES=$v
+    elif [ -f "${CFG_APPMAP%/*}/categories.tsv" ]; then
+        CFG_CATEGORIES="${CFG_APPMAP%/*}/categories.tsv"
+    fi
     v=$(uci_get retention_days); [ -n "$v" ] && CFG_RETENTION=$v
     v=$(uci_get top_apps);       [ -n "$v" ] && CFG_TOP_APPS=$v
     v=$(uci_get top_clients);    [ -n "$v" ] && CFG_TOP_CLIENTS=$v
@@ -337,53 +440,90 @@ load_config() {
 }
 
 # ------------------------------------------------------------- maintenance
-# Drop the history once a month, and again when <datadir> grows past the limit.
-#
-# hourly.tsv is the file that actually grows without bound: an app row and a
-# client row per application and client, per hour, kept forever.  The two series
-# files are already bounded by their point counts, and the name maps live in
-# tmpfs and are bounded by dnsmap_max; they are cleared here too because they are
-# what the purge is meant to reclaim.
-#
-# Nothing in the live counters is touched.  They are the session in progress, and
-# dropping them would make the page fall back to zero for traffic that is still
-# on the wire - the opposite of what the page is for.
+# A size-triggered cleanup is independent of the monthly accounting reset.
 auto_purge() {
-    local month kb limit why=
-
-    month=$(date +%Y-%m 2>/dev/null)
-    case "$month" in ''|*[!0-9-]*) month= ;; esac
-
+    local kb limit why=
     kb=$(du -sk "$CFG_DATADIR" 2>/dev/null | awk '{ print $1 }')
     case "$kb" in ''|*[!0-9]*) kb=0 ;; esac
 
-    # A missing marker is a fresh install, not a month boundary: writing it and
-    # doing nothing keeps the first run from wiping a store it never filled.
-    if [ -n "$month" ] && [ -s "$STATE_DIR/purge.month" ] &&
-       [ "$(cat "$STATE_DIR/purge.month" 2>/dev/null)" != "$month" ]; then
-        why="month"
-    fi
     limit=$((CFG_PURGE_MB * 1024))
     if [ "$limit" -gt 0 ] && [ "$kb" -ge "$limit" ]; then
-        # the size reason outranks the month one when both are true, because it is
-        # the one that needs the space back
         why="size ${kb}KB"
     fi
 
     if [ -n "$why" ]; then
-        : > "$CFG_DATADIR/hourly.tsv"
-        : > "$CFG_DATADIR/series60.tsv"
-        : > "$CFG_DATADIR/series1h.tsv"
-        : > "$STATE_DIR/namemap.tsv"
-        : > "$STATE_DIR/dnsmap.tsv"
-        # The roll snapshot goes with the history it measured: it exists to say
-        # "everything up to here is already archived", and after this the whole
-        # session is unarchived again, so the next roll has to archive all of it.
-        rm -rf "$STATE_DIR/arch"
+        # Invalidate the mobile/RPC snapshot while removing archived rows.
+        history_write clear_stored_history || { log "history purge deferred"; return 1; }
+        # The session survives a reload. Keep its subtraction baselines too,
+        # or the entire session will appear as new bytes in the open hour.
+        # Expiring DNS history must not break a still-live connection pin.
         log "purged traffic history ($why)"
     fi
-    [ -n "$month" ] && printf '%s\n' "$month" > "$STATE_DIR/purge.month"
     return 0
+}
+
+clear_stored_history() {
+    printf '' > "$CFG_DATADIR/hourly.tsv" &&
+        printf '' > "$CFG_DATADIR/series60.tsv" &&
+        printf '' > "$CFG_DATADIR/series1h.tsv"
+}
+
+# Roll the billing period without resetting absolute counters, CT lifetimes,
+# active name pins or the independent realtime worker. The durable month is
+# advanced last so interruption before publication is safe to retry.
+reset_month() {
+    local file
+    [ ! -d "$STATE_DIR/arch/pending" ] || finish_hour recover || return 1
+    clear_stored_history || return 1
+    for file in totals.tsv clients.tsv ac.tsv acct.tsv series10.tsv peaks.tsv \
+                arch/totals.tsv arch/clients.tsv arch/ac.tsv; do
+        printf '' > "$STATE_DIR/$file" || return 1
+    done
+    printf '0\n' > "$STATE_DIR/router.tsv" || return 1
+    printf '0\t0\t0\t0\n' > "$STATE_DIR/stat.tsv" || return 1
+    printf '0\n0\n' > "$STATE_DIR/wan.tsv" || return 1
+    printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv" || return 1
+    rm -f "$STATE_DIR/arch/router" "$STATE_DIR/arch/wan.snap" "$STATE_DIR/peaks.base" \
+        "$STATE_DIR/cur.apps" "$STATE_DIR/cur.clients" "$STATE_DIR/cur.router" \
+        "$STATE_DIR/cur.iface" "$STATE_DIR/cur.hour" "$STATE_DIR/summary.json" \
+        "$STATE_DIR/window.json" "$STATE_DIR/sample.tsv" "$STATE_DIR/wan.delta" || return 1
+    printf '%s\n' "$SAMPLE_HOUR" > "$STATE_DIR/hour" || return 1
+    mv -f "$CFG_DATADIR/.traffic-month.new" "$CFG_DATADIR/.traffic-month" || return 1
+    PEAK_FILE=
+    SAMPLE_N=0
+    MONTH_RESET=1
+}
+
+check_month() {
+    local month="${SAMPLE_HOUR%??????}" marker="$CFG_DATADIR/.traffic-month" prior=
+    MONTH_RESET=0
+    case "$month" in 20[2-9][0-9]-0[1-9]|20[2-9][0-9]-1[012]) ;; *) return 0 ;; esac
+    [ "$month" != "${ACCOUNT_MONTH:-}" ] || return 0
+    if [ -s "$marker" ]; then
+        IFS= read -r prior < "$marker" || prior=
+    fi
+    if [ -z "$prior" ] && [ -s "$STATE_DIR/purge.month" ]; then
+        IFS= read -r prior < "$STATE_DIR/purge.month" || prior=
+    fi
+    case "$prior" in
+        20[2-9][0-9]-0[1-9]|20[2-9][0-9]-1[012])
+            # Backward clock adjustments must never replay a reset.
+            if [ "${month%-*}${month#*-}" -lt "${prior%-*}${prior#*-}" ]; then return 0; fi ;;
+        *) prior= ;;
+    esac
+    if [ "$prior" != "$month" ] || [ ! -f "$marker" ]; then
+        if [ -n "$prior" ] && [ "$month" != "$prior" ]; then
+            printf '%s\n' "$month" > "$marker.new" || return 1
+            history_write reset_month || return 1
+            log "monthly totals reset for $month"
+        else
+            # Keep accounting available on first start with read-only storage.
+            { printf '%s\n' "$month" > "$marker.new" && mv -f "$marker.new" "$marker"; } ||
+                log "using volatile month marker"
+        fi
+    fi
+    ACCOUNT_MONTH=$month
+    printf '%s\n' "$month" > "$STATE_DIR/purge.month"
 }
 
 # ---------------------------------------------------------------- state
@@ -399,7 +539,7 @@ init_state() {
         # flow from zero once.
         rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" \
               "$STATE_DIR/stat.tsv" "$STATE_DIR/ac.tsv" \
-              "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" \
+              "$STATE_DIR/acct.undo" "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts" "$STATE_DIR/acct.rebase" "$STATE_DIR/acct.ct-overlap" \
               "$STATE_DIR/wan.abs" "$STATE_DIR/wan.tsv" "$STATE_DIR/wan.delta"
         # the counters these snapshots were taken from are gone, so they would
         # only produce a clamped-to-zero delta for the hour they are lost in
@@ -408,114 +548,208 @@ init_state() {
         printf '%s\n' "$STATE_VERSION" > "$STATE_DIR/version"
         [ -n "$v" ] && log "state schema $v -> $STATE_VERSION: live counters reset"
     fi
+    if [ -d "$STATE_DIR/arch/pending" ]; then
+        finish_hour recover || log "history recovery deferred, live accounting remains active"
+    fi
+    recover_client_commit || exit 1
+    if [ ! -f "$STATE_DIR/identity.json" ]; then
+        rm -f "$STATE_DIR/pins.tsv" "$STATE_DIR/observer.json" "$STATE_DIR/observed.json"
+        : > "$STATE_DIR/dnsmap.tsv"
+    fi
     [ -f "$STATE_DIR/flow.state" ] || : > "$STATE_DIR/flow.state"
     [ -f "$STATE_DIR/dnsmap.tsv" ] || : > "$STATE_DIR/dnsmap.tsv"
     [ -f "$STATE_DIR/totals.tsv" ] || : > "$STATE_DIR/totals.tsv"
     [ -f "$STATE_DIR/clients.tsv" ] || : > "$STATE_DIR/clients.tsv"
-    [ -f "$STATE_DIR/router.tsv" ] || : > "$STATE_DIR/router.tsv"
-    [ -f "$STATE_DIR/stat.tsv" ] || printf '0\n0\n0\n0\n' > "$STATE_DIR/stat.tsv"
+    [ -s "$STATE_DIR/router.tsv" ] || printf '0\n' > "$STATE_DIR/router.tsv"
+    [ -s "$STATE_DIR/stat.tsv" ] || printf '0\t0\t0\t0\n' > "$STATE_DIR/stat.tsv"
     [ -f "$STATE_DIR/ac.tsv" ] || : > "$STATE_DIR/ac.tsv"
     [ -f "$STATE_DIR/namemap.tsv" ] || : > "$STATE_DIR/namemap.tsv"
     [ -f "$STATE_DIR/series10.tsv" ] || : > "$STATE_DIR/series10.tsv"
     [ -f "$STATE_DIR/minute.tsv" ] || printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv"
     [ -f "$CFG_DATADIR/series60.tsv" ] || : > "$CFG_DATADIR/series60.tsv"
     [ -f "$CFG_DATADIR/series1h.tsv" ] || : > "$CFG_DATADIR/series1h.tsv"
-    [ -f "$STATE_DIR/meta" ] || printf '0\n0\n' > "$STATE_DIR/meta"
-    [ -f "$STATE_DIR/nmoff" ] || printf '0\n' > "$STATE_DIR/nmoff"
     [ -f "$STATE_DIR/nmtime" ] || printf '0\n' > "$STATE_DIR/nmtime"
-    [ -f "$STATE_DIR/dnslog.off" ] || printf '0\n' > "$STATE_DIR/dnslog.off"
     # completed rounds: a snapshot written at startup means collected_at alone no
     # longer says whether a full round has run, and this is what both the page
     # and the offline suite use to tell "started" from "working"
     [ -f "$STATE_DIR/rounds" ] || printf '0\n' > "$STATE_DIR/rounds"
     [ -f "$STATE_DIR/pending" ] || printf '0\n' > "$STATE_DIR/pending"
-    # the current hour bucket, written here so the page can always say which one
-    # it is showing (roll_hour rewrites it when the hour turns over)
-    [ -f "$STATE_DIR/hour" ] || date +%Y-%m-%dT%H > "$STATE_DIR/hour" 2>/dev/null
+    # Baseline per-client app totals once when upgrading from a session-only aggregate.
+    if [ -s "$STATE_DIR/arch/totals.tsv" ] && [ ! -e "$STATE_DIR/arch/ac.tsv" ]; then
+        cp "$STATE_DIR/ac.tsv" "$STATE_DIR/arch/ac.tsv"
+    fi
     [ -f "$CFG_DATADIR/hourly.tsv" ] || : > "$CFG_DATADIR/hourly.tsv"
 }
 
-# ---------------------------------------------------------------- querylog
-poll_dns() {
-    local size off
-    [ -r "$CFG_QUERYLOG" ] || return 0
-    size=$(wc -c < "$CFG_QUERYLOG" 2>/dev/null || echo 0)
-    off=$(sed -n '1p' "$STATE_DIR/meta" 2>/dev/null)
-    case "$off" in ''|*[!0-9]*) off=0 ;; esac
-    # a rotated (smaller) file means we start over
-    [ "$size" -lt "$off" ] && off=0
-    if [ "$size" -gt "$off" ]; then
-        # Lower-cased on the way in: DNS names are case-insensitive, and a
-        # client that shouts must not miss the catalogue.  It also makes IPv6
-        # literals agree with the way conntrack writes them.  Doing it here
-        # keeps tolower() out of every awk program - busybox awk is not
-        # guaranteed to have it.
-        tail -c +$((off + 1)) "$CFG_QUERYLOG" 2>/dev/null \
-            | "$LUA" "$SELF_DIR/ans.lua" 2>/dev/null \
-            | tr 'A-Z' 'a-z' >> "$STATE_DIR/dnsmap.tsv"
-    fi
-    # Remember where we stopped.  A line still being written may be skipped;
-    # at one line per round that is not worth the complexity of buffering.
-    {
-        printf '%s\n' "$size"
-        sed -n '2p' "$STATE_DIR/meta" 2>/dev/null || echo 0
-    } > "$STATE_DIR/meta.new" && mv -f "$STATE_DIR/meta.new" "$STATE_DIR/meta"
+# Re-evaluate sources without restarting nft, WAN or conntrack baselines.
+identification_mode() {
+    local mode="${TRAFFIC_IDENTIFICATION:-${ROUND_MODE:-}}"
+    [ -n "${ROUND_OPTIONS:-}" ] || mode=$(uci_get identification)
+    case "$mode" in
+        auto|'') CFG_MODE=auto ;;
+        adguard) CFG_MODE=adguard ;;
+        *) CFG_MODE=independent ;;
+    esac
 }
 
-# Read the dnsmasq query log as a second name source.
-#
-# AdGuard Home is not necessarily the resolver a client query reaches.  When
-# passwall has taken the system dnsmasq over (its helper_dnsmasq.lua "stretches"
-# dhcp.@dnsmasq[0] and installs its own conf-dir), the client talks to dnsmasq,
-# dnsmasq steers the proxied domains to the passwall DNS front-end, and only
-# the rest is forwarded on - by default to AdGuard Home, whose redirect mode is
-# literally named dnsmasq-upstream.  Two consequences for naming:
-#
-#   * a proxied domain is answered by passwall, so AdGuard never sees the query
-#     and its log cannot name that flow at all;
-#   * for the queries AdGuard does see, the client field is dnsmasq (127.0.0.1),
-#     not the device, so an exact client-to-name match is impossible.
-#
-# The dnsmasq log has both the real client address and the domains that never
-# reach AdGuard, so it is worth reading when it exists.  A query and its answer
-# are separate lines and the answer carries no client, so the client of the most
-# recent query for that name is used; interleaved queries for the same name from
-# two devices can therefore be attributed to the wrong one.  That is a rare case
-# and it still beats having no name at all.
-poll_dnsmasq() {
-    local size off
-    [ -n "$CFG_DNSLOG" ] || return 0
-    [ -r "$CFG_DNSLOG" ] || return 0
-    size=$(wc -c < "$CFG_DNSLOG" 2>/dev/null || echo 0)
-    off=$(sed -n '1p' "$STATE_DIR/dnslog.off" 2>/dev/null)
-    case "$off" in ''|*[!0-9]*) off=0 ;; esac
-    # a rotated (smaller) file means we start over
-    [ "$size" -lt "$off" ] && off=0
-    if [ "$size" -gt "$off" ]; then
-        tail -c +$((off + 1)) "$CFG_DNSLOG" 2>/dev/null | awk '
-            function isip(s) {
-                if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) return 1
-                if (s ~ /:/ && s ~ /^[0-9a-fA-F:]+$/) return 1
-                return 0
-            }
-            {
-                for (i = 1; i <= NF; i++) {
-                    if ($i ~ /^query\[/) {
-                        d = $(i + 1)
-                        for (j = i; j <= NF; j++) if ($j == "from") c = $(j + 1)
-                        if (d != "" && c != "") who[d] = c
-                        next
-                    }
-                    if (($i == "reply" || $i == "cached") && $(i + 2) == "is") {
-                        d = $(i + 1); a = $(i + 3)
-                        if (d != "" && isip(a) && (d in who)) print who[d] "\t" d "\t" a
-                        next
-                    }
-                }
-            }' | tr 'A-Z' 'a-z' >> "$STATE_DIR/dnsmap.tsv"
+worker_stop() {
+    if [ -n "${WORKER_PID:-}" ]; then
+        printf 'stop\n' >&7 || :
+        if [ "${1:-}" = timeout ]; then kill "$WORKER_PID" 2>/dev/null || :; fi
+        wait "$WORKER_PID" 2>/dev/null || :
+        WORKER_PID=
+        exec 7>&- 8>&-
     fi
-    printf '%s\n' "$size" > "$STATE_DIR/dnslog.off.new" \
-        && mv -f "$STATE_DIR/dnslog.off.new" "$STATE_DIR/dnslog.off"
+    if [ -n "${WORKER_DIR:-}" ]; then
+        rm -f "$WORKER_DIR/in" "$WORKER_DIR/out" "$WORKER_DIR/request"
+        rmdir "$WORKER_DIR" 2>/dev/null || :
+        WORKER_DIR=
+    fi
+}
+
+worker_ready() {
+    local ready
+    [ "${TRAFFIC_RESIDENT:-1}" = 1 ] && [ -r "$SELF_DIR/worker.py" ] || return 1
+    if [ -n "${WORKER_PID:-}" ]; then
+        kill -0 "$WORKER_PID" 2>/dev/null && return 0
+        worker_stop
+    fi
+    WORKER_DIR=$(python3 -BS "$SELF_DIR/worker.py" --prepare "$STATE_DIR") &&
+        [ -p "$WORKER_DIR/in" ] && [ -p "$WORKER_DIR/out" ] || {
+            TRAFFIC_RESIDENT=0
+            return 1
+        }
+    exec 7<>"$WORKER_DIR/in" 8<>"$WORKER_DIR/out"
+    python3 -BS "$SELF_DIR/worker.py" "$STATE_DIR" "$WORKER_DIR" "$$" <&7 >&8 7>&- 8>&- &
+    WORKER_PID=$!
+    if IFS= read -r -t 3 ready <&8 && [ "$ready" = ready ]; then
+        if [ -z "${WORKER_LOGGED:-}" ]; then
+            log "resident identity and window worker ready"
+            WORKER_LOGGED=1
+        fi
+        return 0
+    fi
+    worker_stop timeout
+    TRAFFIC_RESIDENT=0
+    return 1
+}
+
+worker_call() {
+    local operation="$1" response= failures
+    shift
+    WORKER_RESULT=
+    # Only a short notification travels over the pipe. The NUL-delimited
+    # payload can include empty paths, whitespace and a multi-line NDP dump.
+    if printf '%s\000' "$@" > "$WORKER_DIR/request" &&
+       printf '%s\n' "$operation" >&7 && IFS= read -r -t 4 response <&8; then
+        case "$response" in
+            'ok '*|'last '*)
+                WORKER_RESULT=${response#* }
+                case "$operation" in
+                    identity) IDENTITY_FAILURES=0 ;;
+                    window) WINDOW_FAILURES=0 ;;
+                esac
+                case "$response" in 'last '*) worker_stop ;; esac
+                return 0 ;;
+        esac
+    fi
+    # Never replay a possibly completed CX0 submission or PPE window.
+    if [ "$response" = failed ]; then worker_stop; else worker_stop timeout; fi
+    # Successful identity calls must not hide repeated window failures.
+    case "$operation" in
+        identity) failures=$((${IDENTITY_FAILURES:-0} + 1)); IDENTITY_FAILURES=$failures ;;
+        window) failures=$((${WINDOW_FAILURES:-0} + 1)); WINDOW_FAILURES=$failures ;;
+    esac
+    if [ "$failures" -ge 2 ]; then
+        TRAFFIC_RESIDENT=0
+        log "resident $operation failed twice, using one-shot helpers"
+    fi
+    return 1
+}
+
+publish_window() {
+    if worker_ready; then
+        worker_call window "$CFG_MODE" "$CFG_INTERVAL"
+    else
+        timeout 2 python3 -BS "$SELF_DIR/window.py" "$STATE_DIR" "$CFG_MODE" "$CFG_INTERVAL"
+    fi
+}
+
+identify() {
+    local dev result neighbours= project=0 resident=
+    ROUND_NAMES=
+    ROUND_HINTS=
+    ROUND_LABELS=
+    WINDOW_DONE=0
+    identification_mode
+    CFG_QUERYLOG=
+    CFG_DNSLOG=
+    if [ "$CFG_MODE" != independent ]; then
+        CFG_QUERYLOG=${TRAFFIC_QUERYLOG:-${ROUND_QUERYLOG:-}}
+        [ -n "${ROUND_OPTIONS:-}" ] || CFG_QUERYLOG=$(uci_get querylog)
+        # Older defaults saved a guessed path at install time.
+        if [ -z "$CFG_QUERYLOG" ] || { [ "$CFG_QUERYLOG" = /etc/config/adGuardConfig/workspace/data/querylog.json ] && [ ! -f "$CFG_QUERYLOG" ]; }; then
+            CFG_QUERYLOG=$(detect_querylog)
+        fi
+    fi
+    if [ "$CFG_MODE" = auto ]; then
+        CFG_DNSLOG=${TRAFFIC_DNSLOG:-${ROUND_DNSLOG:-}}
+        [ -n "${ROUND_OPTIONS:-}" ] || CFG_DNSLOG=$(uci_get dnsmasq_log)
+        [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
+    fi
+    dev=${ROUND_LAN_DEV:-$(detect_lan_dev)}
+    # Reuse the dump that produced the veto list. Keep large dumps out
+    # of execve and let the helper request a device-only view instead.
+    if [ -n "${ROUND_LAN_DEV:-}" ] && [ "$CFG_VETO6" != all ] && [ "${#NEIGH6_SNAPSHOT}" -le 32768 ]; then
+        neighbours="dump:$NEIGH6_SNAPSHOT"
+    fi
+    [ ! -s "$STATE_DIR/flow.delta" ] || project=1
+    if worker_ready; then
+        resident=1
+        result=
+        worker_call identity "$CFG_MODE" "$dev" "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" \
+            "$neighbours" "$project" "${NAME_LIMIT:-50000}" "$CFG_VETO4" "$CFG_VETO6" "$CFG_SELF" &&
+            result=$WORKER_RESULT
+    else
+        result=$(TRAFFIC_SCAN_NAMES=1 TRAFFIC_ACTIVE_HINTS="$project" TRAFFIC_NAME_LIMIT="${NAME_LIMIT:-50000}" \
+        TRAFFIC_NEIGH6="$neighbours" TRAFFIC_VETO4="$CFG_VETO4" TRAFFIC_VETO6="$CFG_VETO6" TRAFFIC_LOCAL="$CFG_SELF" \
+        timeout 3 python3 -BS "$SELF_DIR/identity.py" "$STATE_DIR" "$CFG_MODE" "$dev" \
+        "$CFG_QUERYLOG" "$CFG_DNSLOG" "$CFG_DNSMAP_MAX" "$@") || result=
+    fi
+    if [ -n "$result" ]; then
+        case "$result" in
+            window:*) WINDOW_DONE=1; result=${result#window:} ;;
+            failed:*) WINDOW_DONE=failed; result=${result#failed:} ;;
+        esac
+        # Only trust files acknowledged by this invocation. An empty
+        # projection is valid, including after all matching hints expired.
+        case "$result" in
+            active:*) ROUND_HINTS="$STATE_DIR/active-dns.tsv"; result=${result#active:} ;;
+        esac
+        case "$result" in
+            labels:*) ROUND_LABELS="$STATE_DIR/active-names.tsv"; result=${result#labels:} ;;
+        esac
+        case "$result" in
+            names:*'|'*) ROUND_NAMES=${result%%|*}; ROUND_NAMES=${ROUND_NAMES#names:}; result=${result#*|} ;;
+        esac
+        [ -r "$ROUND_HINTS" ] || ROUND_HINTS=
+        [ -r "$ROUND_LABELS" ] || ROUND_LABELS=
+        IDENTITY=$result
+    else
+        WINDOW_DONE=failed
+        IDENTITY='{"sources":[],"cx0":0,"unavailable":true}'
+        : > "$STATE_DIR/dnsmap.tsv"
+        : > "$STATE_DIR/devices.tsv"
+        rm -f "$STATE_DIR/window-devices.tsv" "$STATE_DIR/affiliations.tsv"
+        : > "$STATE_DIR/cx0.tsv"
+        # Suppress all unacknowledged evidence this round. Preserve the DNS
+        # cursor and lifetime pins through a worker restart. Only a successful
+        # enrichment can republish the matching scope and owner epoch.
+        rm -f "$STATE_DIR/observer.json" "$STATE_DIR/epoch"
+        if [ -z "$resident" ]; then
+            rm -f "$STATE_DIR/pins.tsv" "$STATE_DIR/identity.json"
+        fi
+    fi
 }
 
 # ---------------------------------------------------------------- name resolution
@@ -529,27 +763,117 @@ poll_dnsmasq() {
 
 # Fingerprint used to notice that the catalogue was replaced under us.
 catalog_fingerprint() {
+    if command -v stat >/dev/null 2>&1 && [ -r "$CFG_APPMAP" ] && [ -r "$CFG_CATEGORIES" ]; then
+        stat -L -c '%d:%i:%y:%z:%s' "$CFG_APPMAP" "$CFG_CATEGORIES" 2>/dev/null && return
+    fi
     printf '%s:%s\n' \
-        "$(wc -c < "$CFG_APPMAP" 2>/dev/null || echo 0)" \
-        "$(wc -c < "$CFG_CATEGORIES" 2>/dev/null || echo 0)"
+        "$(wc -c 2>/dev/null < "$CFG_APPMAP" || echo 0)" \
+        "$(wc -c 2>/dev/null < "$CFG_CATEGORIES" || echo 0)"
+}
+
+# Do not leave the only delta of a short connection under a temporary
+# website label. Unused names still wait for the normal batch or resolveNow.
+active_name() {
+    [ -s "$STATE_DIR/flow.delta" ] || return 1
+    awk -F'\t' -v new="$STATE_DIR/newhosts.txt" -v hints="${ROUND_HINTS:-$STATE_DIR/dnsmap.tsv}" '
+        BEGIN {
+            while ((getline host < new)>0) fresh[host]=1
+            close(new)
+            while ((getline l < hints)>0) {
+                split(l,f,"\t")
+                if (f[2] in fresh) targets[f[1],f[3]]=1
+            }
+            close(hints)
+        }
+        {
+            split($1,f,"[|]")
+            if (f[7]=="z:0" && (f[3] SUBSEP f[5]) in targets) { found=1; exit }
+        }
+        END { exit !found }' "$STATE_DIR/flow.delta"
 }
 
 # Resolve a batch of host names against the catalogue.  Prints namemap rows.
-resolve_batch() {
-    awk -v appmap="$CFG_APPMAP" -v catmap="$CFG_CATEGORIES" -v hosts="$1" '
-    # The registrable domain: the fallback label when a host name is in neither
-    # table.  A small public-suffix list is enough for that.
+SITE_AWK='
     function app_of(d,   n, p, last2) {
         if (d == "") return ""
         n = split(d, p, ".")
         if (n < 2) return d
         last2 = p[n-1] "." p[n]
-        if (n >= 3 && (last2 == "com.cn" || last2 == "net.cn" || last2 == "org.cn" ||
-                       last2 == "edu.cn" || last2 == "gov.cn" || last2 == "co.jp" ||
-                       last2 == "co.uk" || last2 == "com.hk" || last2 == "com.tw" ||
-                       last2 == "co.kr"))
+        if (n >= 4 && p[n-2] "." last2 == "blogspot.co.uk") return p[n-3] "." p[n-2] "." last2
+        if (n >= 3 && index(" com.cn net.cn org.cn gov.cn edu.cn co.uk org.uk ac.uk gov.uk net.uk com.au net.au org.au edu.au gov.au co.jp ne.jp or.jp ac.jp go.jp co.nz net.nz org.nz co.kr com.tw com.hk com.sg com.br co.in co.za github.io gitlab.io codeberg.page pages.dev workers.dev vercel.app netlify.app appspot.com firebaseapp.com web.app blogspot.com wordpress.com notion.site cloudfront.net azurewebsites.net azurestaticapps.net herokuapp.com readthedocs.io readthedocs.org surge.sh duckdns.org ddns.net synology.me myqnapcloud.com r2.dev ", " " last2 " "))
             return p[n-2] "." last2
         return last2
+    }
+'
+
+# Bucket each rule key, including single-label suffixes. The reader
+# still compares full keys, so collisions only cost an extra comparison.
+BUCKET_AWK='
+    function bucket(s,    i,b) {
+        b=length(s)
+        for (i=1;i<=8 && i<=length(s);i++)
+            b=(b*33+index("abcdefghijklmnopqrstuvwxyz0123456789-.",substr(s,i,1)))%64
+        return b
+    }
+'
+
+# The collector lock serializes index writers. Publish the marker last and
+# require a trailer on each shard to detect truncation or partial cleanup.
+build_catalog_index() {
+    local dir="$1"
+    [ -r "$CFG_APPMAP" ] && [ -r "$CFG_CATEGORIES" ] || return 1
+    mkdir -p "$dir" && [ ! -L "$dir" ] || return 1
+    LC_ALL=C awk -F'\t' -v dir="$dir" "$BUCKET_AWK"'
+        BEGIN { for (i=0;i<64;i++) file[i]=dir "/" i ".tsv" }
+        !/^#/ && $1!="" && $2!="" {
+            b=bucket($2)
+            kind=(FILENAME==ARGV[1] ? ($3=="H"?"H":"S") : "C")
+            print kind "\t" $2 "\t" $1 > file[b]
+            count[b]++
+        }
+        END {
+            for (i=0;i<64;i++) {
+                print "#\t" (count[i]+0) > file[i]
+                if (close(file[i])!=0) exit 1
+            }
+        }' "$CFG_APPMAP" "$CFG_CATEGORIES" || return 1
+    printf 'v1\n' > "$dir/ready"
+}
+
+resolve_batch() {
+    local dir="$STATE_DIR/catalog-v1"
+    # Large batches already need most shards. Use the original direct scan
+    # for those, and whenever the disposable index cannot be used.
+    if [ "${2:-501}" -le 500 ] && [ -s "$STATE_DIR/catfp" ] &&
+       { [ -s "$dir/ready" ] || build_catalog_index "$dir"; }; then
+        resolve_rules "$1" "$dir" && return 0
+        rm -f "$dir/ready"
+    fi
+    resolve_rules "$1" ""
+}
+
+resolve_rules() {
+    LC_ALL=C awk -v appmap="$CFG_APPMAP" -v catmap="$CFG_CATEGORIES" -v hosts="$1" -v dir="$2" '
+    # The registrable domain: the fallback label when a host name is in neither
+    # table.  A small public-suffix list is enough for that.
+    '"$SITE_AWK$BUCKET_AWK"'
+    function load_shard(path,    line,row,n,done,fields) {
+        while ((getline line < path)>0) {
+            if (done) return 0
+            fields=split(line,row,"\t")
+            if (fields==2 && row[1]=="#" && row[2]==(n+0)) {
+                done=1
+                continue
+            }
+            if (fields!=3 || row[1]!~/^[HSC]$/ || row[2]=="" || row[3]=="") return 0
+            n++
+            if (!(row[2] in wanted)) continue
+            if (row[1]=="H") ahost[row[2]]=row[3]
+            else if (row[1]=="S") asuf[row[2]]=row[3]
+            else csuf[row[2]]=row[3]
+        }
+        close(path)
+        return done
     }
     # Longest suffix that the table knows, walking one label at a time.  This is
     # what keeps the lookup O(labels) instead of a scan over every key.
@@ -563,17 +887,37 @@ resolve_batch() {
         return ""
     }
     BEGIN {
-        while ((getline l < appmap) > 0) {
+        # Keep only the requested host suffixes for small lookups. This
+        # bounds the working set when a new connection needs its label now.
+        while (nreq<=500 && (getline h < hosts)>0) {
+            nreq++
+            sub(/\r$/, "", h)
+            while (h!="" && !(h in wanted)) {
+                wanted[h]=1
+                pos=index(h,".")
+                if (!pos) break
+                h=substr(h,pos+1)
+            }
+        }
+        close(hosts)
+        if (dir!="") {
+            for (key in wanted) need[bucket(key)]=1
+            # Never print a partial batch before a retry against the TSVs.
+            for (b in need) if (!load_shard(dir "/" b ".tsv")) exit 1
+        }
+        while (dir=="" && (getline l < appmap) > 0) {
             if (l ~ /^#/ || l == "") continue
             split(l, f, "\t")
+            if (nreq<=500 && !(f[2] in wanted)) continue
             if (f[1] == "" || f[2] == "") continue
             if (f[3] == "H") ahost[f[2]] = f[1]
             else             asuf[f[2]] = f[1]
         }
         close(appmap)
-        while ((getline l < catmap) > 0) {
+        while (dir=="" && (getline l < catmap) > 0) {
             if (l ~ /^#/ || l == "") continue
             split(l, f, "\t")
+            if (nreq<=500 && !(f[2] in wanted)) continue
             if (f[1] != "" && f[2] != "") csuf[f[2]] = f[1]
         }
         close(catmap)
@@ -591,81 +935,267 @@ resolve_batch() {
     }' /dev/null
 }
 
+# On overflow newhosts contains every current DNS name. Retain their known
+# labels and those of still-pinned connections whose DNS record has expired.
+# Compact only the lookup cache. The application ledger never gets pruned.
+compact_names() {
+    local map="$STATE_DIR/namemap.tsv" hosts="$STATE_DIR/newhosts.txt" pins= result kept
+    [ ! -e "$STATE_DIR/pins.tsv" ] || pins="$STATE_DIR/pins.tsv"
+    if [ "$1" = 0 ]; then : > "$hosts" || return 1; fi
+    : > "$hosts.next" || return 1
+    : > "$map.next" || return 1
+    result=$(awk -F'\t' -v pins="$pins" -v hosts="$hosts" -v missing="$hosts.next" -v out="$map.next" '
+        BEGIN {
+            while ((rc=getline h < hosts)>0) wanted[h]=1
+            close(hosts)
+            if (rc<0) exit 1
+            if (pins!="") {
+                while ((rc=getline l < pins)>0) {
+                    if (split(l,f,"\t")>=2 && f[2]!="" && f[2]!="-") wanted[f[2]]=1
+                }
+                close(pins)
+                if (rc<0) exit 1
+            }
+        }
+        ($1 in wanted) && $3!="" { print > out; known[$1]=1; kept++ }
+        END {
+            if (kept && close(out)!=0) exit 1
+            while ((rc=getline h < hosts)>0) if (!(h in known)) { print h > missing; n++ }
+            if (rc<0 || (n && close(missing)!=0)) exit 1
+            printf "%d:%d\n", kept, n
+        }' "$map") || return 1
+    summary_uint "${result%%:*}" && summary_uint "${result#*:}" || return 1
+    mv -f "$hosts.next" "$hosts" && mv -f "$map.next" "$map" || return 1
+    pending=${result#*:}
+    # Avoid rebuilding every tick when the working set itself exceeds 50k.
+    kept=${result%%:*}
+    NAME_LIMIT=$((kept + pending + 4096))
+    [ "$NAME_LIMIT" -ge 50000 ] || NAME_LIMIT=50000
+    [ "$NAME_LIMIT" -le 150000 ] || NAME_LIMIT=150000
+}
+
+# A catalogue replacement changes how a host is labelled, not the evidence
+# binding it to a connection. Include pins even after their DNS TTL expired.
+rebuild_names() {
+    local fp="$1" count hosts="$STATE_DIR/newhosts.txt" map="$STATE_DIR/namemap.tsv"
+    local pins="$STATE_DIR/pins.tsv" epoch="$STATE_DIR/epoch"
+    [ -s "$pins" ] && [ -s "$epoch" ] || pins=/dev/null
+    rm -f "$STATE_DIR/catalog-v1/ready" || return 1
+    count=$(awk -F'\t' -v pins="$pins" -v epoch="$epoch" -v out="$hosts" '
+        function include_host(h) {
+            if (h!="" && h!="-" && !(h in seen)) {
+                seen[h]=1; print h > out; count++
+            }
+        }
+        BEGIN {
+            if ((getline g < pins)>0 && g!="" && (getline current < epoch)>0 && g==current) {
+                while ((rc=getline l < pins)>0) {
+                    if (split(l,f,"\t")==3) include_host(f[2])
+                }
+                if (rc<0) exit 1
+            }
+            close(pins); close(epoch)
+        }
+        { include_host($2) }
+        END {
+            if (count && close(out)!=0) exit 1
+            printf "%d", count
+        }' "$STATE_DIR/dnsmap.tsv") || return 1
+    : > "$map.next" || return 1
+    if [ "$count" -gt 0 ]; then
+        resolve_batch "$hosts" "$count" > "$map.next" || return 1
+        [ "$(wc -l < "$map.next")" -eq "$count" ] || return 1
+    fi
+    [ "$(catalog_fingerprint)" = "$fp" ] || return 1
+    printf '%s\n' "$fp" > "$STATE_DIR/catfp.next" &&
+        mv -f "$map.next" "$map" && mv -f "$STATE_DIR/catfp.next" "$STATE_DIR/catfp" || return 1
+    printf '0\n' > "$STATE_DIR/pending"
+    printf '%s\n' "${SAMPLE_AT:-0}" > "$STATE_DIR/nmtime"
+    rm -f "$STATE_DIR/resolve.now"
+    log "catalogue updated, resolved $count current and pinned host names"
+}
+
 # Resolve the host names added since the last call.  Cheap when nothing is new,
 # which is the common case: the catalogue is loaded only for a fresh host name.
 resolve_names() {
-    local off size fp
-    [ -s "$STATE_DIR/dnsmap.tsv" ] || return 0
-
+    local fp previous= second= pending="${ROUND_NAMES:-}" count now last
+    ROUND_NAMES=
+    ROUND_DNS_LINES=
+    if [ ! -s "$STATE_DIR/dnsmap.tsv" ] &&
+       { [ ! -s "$STATE_DIR/pins.tsv" ] || [ ! -s "$STATE_DIR/epoch" ] ||
+         [ ! -s "$STATE_DIR/flow.delta" ]; }; then
+        ROUND_DNS_LINES=0
+        printf '0\n' > "$STATE_DIR/pending"
+        return 0
+    fi
     # A replaced catalogue invalidates every cached answer, so start over.  The
     # whole known set is then re-resolved in a single batch.
     fp=$(catalog_fingerprint)
-    if [ "$(cat "$STATE_DIR/catfp" 2>/dev/null)" != "$fp" ]; then
-        : > "$STATE_DIR/namemap.tsv"
-        printf '0\n' > "$STATE_DIR/nmoff"
-        printf '0\n' > "$STATE_DIR/nmtime"
-        printf '%s\n' "$fp" > "$STATE_DIR/catfp"
-        log "catalogue changed, re-resolving known host names"
+    if [ -r "$STATE_DIR/catfp" ]; then
+        { IFS= read -r previous; IFS= read -r second; } < "$STATE_DIR/catfp" || :
+        [ -z "$second" ] || previous="$previous
+$second"
     fi
-    size=$(wc -c < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
-    off=$(sed -n '1p' "$STATE_DIR/nmoff" 2>/dev/null)
-    case "$off" in ''|*[!0-9]*) off=0 ;; esac
-    [ "$size" -lt "$off" ] && off=0
-    # nothing new since the last pass: nothing can be pending either
-    [ "$size" -gt "$off" ] || { printf '0\n' > "$STATE_DIR/pending"; return 0; }
-
-    # Host names we have already answered are dropped here, not inside awk, so
-    # the batch stays proportional to what is genuinely new.
-    tail -c +$((off + 1)) "$STATE_DIR/dnsmap.tsv" 2>/dev/null \
-        | awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" '
+    if [ "$previous" != "$fp" ]; then
+        ROUND_LABELS=
+        NAME_LIMIT=50000
+        rebuild_names "$fp"
+        return $?
+    fi
+    if [ ! -s "$STATE_DIR/dnsmap.tsv" ]; then
+        ROUND_DNS_LINES=0
+        printf '0\n' > "$STATE_DIR/pending"
+        return 0
+    fi
+    # A reset hint carries all current hosts, not just unresolved ones.
+    # Re-scan only on invalidation or a missing/incomplete helper result.
+    count=${pending#*:}
+    count=${count#reset:}
+    if [ "${pending#*:}" = "$pending" ] || ! summary_uint "${pending%%:*}" ||
+       ! summary_uint "$count" ||
+       { [ "$count" != 0 ] && [ ! -s "$STATE_DIR/newhosts.txt" ]; }; then
+        ROUND_LABELS=
+        : > "$STATE_DIR/newhosts.txt" || return 1
+        pending=$(awk -F'\t' -v nm="$STATE_DIR/namemap.tsv" -v out="$STATE_DIR/newhosts.txt" -v limit="${NAME_LIMIT:-50000}" '
             BEGIN {
                 while ((getline l < nm) > 0) {
-                    split(l, f, "\t")
-                    if (f[1] != "") known[f[1]] = 1
+                    if (++rows > limit) { reset=1; break }
+                    sep=index(l,"\t")
+                    h=sep ? substr(l,1,sep-1) : l
+                    if (h != "") known[h] = 1
                 }
                 close(nm)
             }
             {
                 h = $2
                 sub(/\r$/, "", h)
-                if (h != "" && !(h in known) && !(h in got)) { got[h] = 1; print h }
-            }' > "$STATE_DIR/newhosts.txt" 2>/dev/null
-
-    if [ -s "$STATE_DIR/newhosts.txt" ]; then
-        local pending now last
-        pending=$(wc -l < "$STATE_DIR/newhosts.txt" 2>/dev/null || echo 0)
+                if (h != "" && h != "-" && (reset || !(h in known)) && !(h in got)) {
+                    got[h] = 1; print h > out; count++
+                }
+            }
+            END {
+                if (count && close(out)!=0) exit 1
+                printf "%d:%s%d",NR,(reset ? "reset:" : ""),count
+            }' "$STATE_DIR/dnsmap.tsv" 2>/dev/null) || return 1
+    fi
+    ROUND_DNS_LINES=${pending%%:*}
+    pending=${pending#*:}
+    case "$pending" in
+        reset:*)
+            ROUND_LABELS=
+            compact_names "${pending#*:}" || return 1
+            printf '0\n' > "$STATE_DIR/nmtime"
+            ;;
+    esac
+    if [ "$pending" -gt 0 ]; then
         now=$(date +%s 2>/dev/null || echo 0)
-        last=$(sed -n '1p' "$STATE_DIR/nmtime" 2>/dev/null)
+        last=
+        IFS= read -r last 2>/dev/null < "$STATE_DIR/nmtime" || :
         case "$last" in ''|*[!0-9]*) last=0 ;; esac
-        # Throttle: a handful of fresh names is not worth re-reading the whole
-        # catalogue.  The offset stays where it is so they are picked up on a
-        # later pass - until then they read as their registrable domain.  The
-        # page can cut that wait short: rpcd drops a flag when someone who is
-        # actually looking at the page asks for the names now.
+        # Batch idle names, but classify a short connection in its own scan.
         if [ ! -f "$STATE_DIR/resolve.now" ] &&
-           [ "$pending" -lt 500 ] && [ $((now - last)) -lt "$CFG_RESOLVE" ]; then
+           [ "$pending" -lt 500 ] && [ "$now" -ge "$last" ] &&
+           [ $((now - last)) -lt "$CFG_RESOLVE" ] && ! active_name; then
             printf '%s\n' "$pending" > "$STATE_DIR/pending"
             return 0
         fi
         rm -f "$STATE_DIR/resolve.now"
-        resolve_batch "$STATE_DIR/newhosts.txt" >> "$STATE_DIR/namemap.tsv" 2>/dev/null
+        resolve_batch "$STATE_DIR/newhosts.txt" "$pending" >> "$STATE_DIR/namemap.tsv" 2>/dev/null || return 1
         printf '%s\n' "$now" > "$STATE_DIR/nmtime.new" && mv -f "$STATE_DIR/nmtime.new" "$STATE_DIR/nmtime"
     fi
     printf '0\n' > "$STATE_DIR/pending"
 
-    printf '%s\n' "$size" > "$STATE_DIR/nmoff.new" && mv -f "$STATE_DIR/nmoff.new" "$STATE_DIR/nmoff"
     return 0
 }
 
 # ---------------------------------------------------------------- conntrack deltas
+# A comparison scan bills only the reference result. Both readers see the
+# exact same live table and closed prefix, including simultaneous closes.
+scan_connections() {
+    local mode= native_report=
+    if [ "${TRAFFIC_NATIVE:-1}" = 1 ] && [ -n "$recent" ] &&
+       [ -x "$SELF_DIR/connections" ] && [ -s "$STATE_DIR/flow.state" ] &&
+       [ "${NATIVE_MODE:-compare}" != disabled ]; then
+        if [ "${NATIVE_SKIP:-0}" -gt 0 ]; then
+            NATIVE_SKIP=$((NATIVE_SKIP - 1))
+        elif native_report=$("$SELF_DIR/connections" "$STATE_DIR" "$CT" "$recent" "$now" "$mono" \
+                "$CFG_INTERVAL" "$contiguous" "$CFG_LAN4" "$CFG_LAN6" "$CFG_VETO4" "$CFG_VETO6" \
+                "$CFG_SELF" "${NATIVE_MODE:-compare}"); then
+            if [ "${NATIVE_MODE:-compare}" = run ]; then
+                CT_NEW_CPS=$native_report
+                # Recheck on a fresh shared snapshot after long uptimes.
+                NATIVE_LEFT=$((NATIVE_LEFT - 1))
+                if [ "$NATIVE_LEFT" -le 0 ]; then NATIVE_MODE=compare; fi
+                return 0
+            fi
+            mode=compare
+            recent="$STATE_DIR/native.recent"
+            set -- "$STATE_DIR/native.live" "$recent"
+        else
+            # A legacy or unsupported snapshot should not cost two scans
+            # every round. The reference reader always owns recovery.
+            NATIVE_SKIP=6
+            clear_native
+            rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" \
+                "$STATE_DIR/conntrack.json.new" || return 1
+        fi
+    fi
+    CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
+        -v sources="$STATE_DIR/flow.sources" -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
+        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" \
+        -v recent="$recent" -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" -v report_rows=1 \
+        -v selfip="$CFG_SELF" -f "$SELF_DIR/lan6.awk" -f "$SELF_DIR/connections.awk" "$@") || {
+            [ -z "$mode" ] || clear_native
+            return 1
+        }
+    if [ "$mode" = compare ]; then
+        if [ ! -s "$STATE_DIR/flow.delta" ] && [ ! -s "$STATE_DIR/native.delta" ]; then
+            NATIVE_SKIP=3
+        elif [ "$native_report" = "$CT_NEW_CPS" ] &&
+             timeout 3 python3 -BS "$SELF_DIR/worker.py" --compare "$STATE_DIR"; then
+            NATIVE_MODE=run
+            NATIVE_LEFT=4096
+            log "native connection accounting matched the reference snapshot"
+        else
+            NATIVE_MODE=disabled
+            log "native comparison failed, retaining AWK until restart"
+        fi
+        clear_native
+    fi
+    return 0
+}
+
+clear_native() {
+    rm -f "$STATE_DIR/native.live" "$STATE_DIR/native.recent" "$STATE_DIR/native.state" \
+        "$STATE_DIR/native.delta" "$STATE_DIR/native.sources" "$STATE_DIR/native.json"
+}
+
 poll_ct() {
-    local now mono closed contiguous=${CT_CONTIGUOUS:-0}
+    local now mono closed recent= contiguous=${CT_CONTIGUOUS:-0}
     CT_CONTIGUOUS=0
+    WINDOW_OK=0
     CT_NEW_CPS=
-    now=$(date +%s)
-    mono=$(awk '{ printf "%.0f", $1*1000; exit }' "${TRAFFIC_PROC_UPTIME:-/proc/uptime}" 2>/dev/null)
+    ROUND_FLOW_LINES=
+    CT_SOURCE_TICK=
+    now=${1:-$(date +%s)}
+    mono=0
+    if peak_clock; then
+        mono=$live_ms
+    elif [ ! -r "$SELF_DIR/live-watch.sh" ]; then
+        mono=$(awk '{ printf "%.0f", $1*1000; exit }' "${TRAFFIC_PROC_UPTIME:-/proc/uptime}" 2>/dev/null)
+    fi
     closed=${TRAFFIC_CT_CLOSED:-/proc/net/nf_conntrack_closed}
-    rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
+    # The recent view is ordered newest first. Keep the legacy reader for
+    # older firmware and explicit input overrides.
+    if [ -z "${TRAFFIC_CT_CLOSED:-}" ] && [ "$CT" = /proc/net/nf_conntrack ] &&
+       [ -r /proc/net/nf_conntrack_closed_recent ]; then
+        recent=/proc/net/nf_conntrack_closed_recent
+        closed=$recent
+    fi
+    rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta" "$STATE_DIR/conntrack.json.new"
+    # An applied delta remains readable for diagnostics. Only the next
+    # poll can retire its claim, after unlinking the old input.
+    [ ! -e "$STATE_DIR/flow.delta" ] && rm -f "$STATE_DIR/flow.applied" || return 1
     if [ ! -r "$CT" ]; then
         printf '{"available":false,"coverage":"conntrack_unavailable","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new" &&
             mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
@@ -673,22 +1203,23 @@ poll_ct() {
     fi
     set -- "$CT"
     [ ! -r "$closed" ] || set -- "$@" "$closed"
-    if CT_NEW_CPS=$(awk -v state="$STATE_DIR/flow.state" -v delta="$STATE_DIR/flow.delta" \
-        -v newst="$STATE_DIR/flow.new" -v status="$STATE_DIR/conntrack.json.new" \
-        -v at="$now" -v mono="${mono:-0}" -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" \
-        -v contiguous="$contiguous" -v poll_interval="$CFG_INTERVAL" \
-        -v selfip="$CFG_SELF" -f "$SELF_DIR/connections.awk" "$@"); then
-        if mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
-            CT_CONTIGUOUS=1
-        else
-            CT_NEW_CPS=
-        fi
+    if scan_connections "$@" &&
+       mv -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.state"; then
+        case "$CT_NEW_CPS" in
+            *:*) ROUND_FLOW_LINES=${CT_NEW_CPS%%:*}; CT_NEW_CPS=${CT_NEW_CPS#*:} ;;
+        esac
+        CT_CONTIGUOUS=1
+        CT_SOURCE_TICK=$mono
+        WINDOW_OK=1
     else
-        # Keep the previous baseline, so the next valid round spans this gap.
-        rm -f "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
+        # Never classify a delta if the next scan will reuse its baseline.
+        CT_NEW_CPS=
+        rm -f "$STATE_DIR/flow.sources" "$STATE_DIR/flow.new" "$STATE_DIR/flow.delta"
         printf '{"available":false,"coverage":"incomplete_snapshot","sampled_at":%s}\n' "$now" > "$STATE_DIR/conntrack.json.new"
     fi
-    [ ! -f "$STATE_DIR/conntrack.json.new" ] || mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"
+    if [ ! -f "$STATE_DIR/conntrack.json.new" ] || ! mv -f "$STATE_DIR/conntrack.json.new" "$STATE_DIR/conntrack.json"; then
+        WINDOW_OK=0
+    fi
 }
 
 poll_alerts() {
@@ -707,22 +1238,11 @@ poll_alerts() {
 }
 
 collect_npu() {
-    local watch now payload rc
-    now=$(date +%s)
-    [ -r "$STATE_DIR/live.watch" ] || return 0
-    read -r watch < "$STATE_DIR/live.watch"
-    case "$watch" in ''|*[!0-9]*) return 0 ;; esac
-    [ "$now" -ge "$watch" ] && [ "$((now-watch))" -le 60 ] || return 0
-    [ -x /usr/bin/mtk-tops-status ] && command -v timeout >/dev/null 2>&1 || return 0
-    payload=$(timeout 12 /usr/bin/mtk-tops-status 2>/dev/null)
-    rc=$?
-    now=$(date +%s)
-    if [ "$rc" -eq 0 ] && [ "${#payload}" -le 131072 ]; then
-        case "$payload" in
-            \{*) printf '{"sampled_at":%s,%s\n' "$now" "${payload#\{}" > "$STATE_DIR/npu.json.new" &&
-                mv -f "$STATE_DIR/npu.json.new" "$STATE_DIR/npu.json" ;;
-        esac
-    fi
+    [ -r "$SELF_DIR/live-watch.sh" ] || return 0
+    . "$SELF_DIR/live-watch.sh"
+    live_watched || return 0
+    [ -x /usr/bin/mtk-tops-status ] || return 0
+    "$SELF_DIR/npu-cache" "$STATE_DIR" /usr/bin/mtk-tops-status collect 9>&- 2>/dev/null || :
 }
 
 # ---------------------------------------------------------------- per-host accounting
@@ -774,7 +1294,7 @@ acct_available() { command -v nft >/dev/null 2>&1; }
 # fallback already handles.
 nft_run() {
     if command -v timeout >/dev/null 2>&1; then
-        timeout "${NFT_TIMEOUT:-5}" nft "$@"
+        timeout "${NFT_TIMEOUT:-5}" nft "$@" 9>&-
     else
         nft "$@"
     fi
@@ -803,19 +1323,13 @@ acct_off() {
 CFG_ARPFILE=${TRAFFIC_ARPFILE:-/proc/net/arp}
 
 acct_hosts() {
-    if [ -r "$CFG_ARPFILE" ]; then
-        awk -v lan="$CFG_LAN4" '
-            NR > 1 && $3 != "0x0" && $4 ~ /^([0-9a-fA-F][0-9a-fA-F]:){5}[0-9a-fA-F][0-9a-fA-F]$/ {
-                if (lan == "" || index($1, lan) == 1) print $1
-            }' "$CFG_ARPFILE"
-    fi
-    if command -v ip >/dev/null 2>&1; then
-        ip -6 neigh show 2>/dev/null | awk -v lan="$CFG_LAN6" '
-            /^[0-9a-fA-F:]+[ \t]/ {
-                if ($0 ~ /(FAILED|INCOMPLETE)/) next
-                a = $1
-                sub(/%[^%]*$/, "", a)
-                if (lan == "" || index(a, lan) == 1) print a
+    local host
+    for host in $ARP4_HOSTS; do printf '%s\n' "$host"; done
+    if [ -n "$NEIGH6_SNAPSHOT" ] && [ "$CFG_VETO6" != all ]; then
+        printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="${ROUND_LAN_DEV:-$(detect_lan_dev)}" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
+            $2=="dev" && $3==dev && / lladdr / && !/FAILED|INCOMPLETE/ {
+                a=full6($1)
+                if (lan(a) && !index(own," " a " ")) print $1
             }'
     fi
 }
@@ -841,26 +1355,26 @@ acct_hosts() {
 ACCT_MAX_HOSTS=${ACCT_MAX_HOSTS:-300}
 
 acct_sync() {
-    local lan hosts known h n
-    lan=$(detect_lan_dev)
+    local lan hosts known h n family
+    lan=${ROUND_LAN_DEV:-$(detect_lan_dev)}
     [ -n "$lan" ] || return 1
     hosts=$(acct_hosts | sort -u | tr '\n' ' ')
     known=$(cat "$STATE_DIR/acct.hosts" 2>/dev/null)
 
-    # shellcheck disable=SC2086
-    n=$(printf '%s' $known | wc -w)
+    n=$(printf '%s\n' "$known" | wc -w)
     if [ "$lan" != "$(cat "$STATE_DIR/acct.dev" 2>/dev/null)" ] ||
        [ "$n" -gt "$ACCT_MAX_HOSTS" ] ||
        ! nft_run list chain $ACCT_TABLE pre >/dev/null 2>&1 ||
        ! nft_run list chain $ACCT_TABLE post >/dev/null 2>&1; then
         known=""
+        rm -f "$STATE_DIR/acct.dev"
         nft_run add table $ACCT_TABLE 2>/dev/null
         nft_run add chain $ACCT_TABLE pre '{ type filter hook prerouting priority raw; policy accept; }' 2>/dev/null
         nft_run add chain $ACCT_TABLE post '{ type filter hook postrouting priority 101; policy accept; }' 2>/dev/null
         nft_run list chain $ACCT_TABLE pre >/dev/null 2>&1 || return 1
         nft_run list chain $ACCT_TABLE post >/dev/null 2>&1 || return 1
-        nft_run flush chain $ACCT_TABLE pre 2>/dev/null
-        nft_run flush chain $ACCT_TABLE post 2>/dev/null
+        nft_run flush chain $ACCT_TABLE pre 2>/dev/null || return 1
+        nft_run flush chain $ACCT_TABLE post 2>/dev/null || return 1
         # the counters just went back to zero, so the baseline has to go too
         rm -f "$STATE_DIR/acct.abs"
         printf '%s\n' "$lan" > "$STATE_DIR/acct.dev"
@@ -868,12 +1382,13 @@ acct_sync() {
 
     for h in $hosts; do
         case " $known " in *" $h "*) continue ;; esac
-        case "$h" in
-            *:*) nft_run add rule $ACCT_TABLE pre  iifname "$lan" ip6 saddr "$h" counter 2>/dev/null
-                 nft_run add rule $ACCT_TABLE post oifname "$lan" ip6 daddr "$h" counter 2>/dev/null ;;
-            *)   nft_run add rule $ACCT_TABLE pre  iifname "$lan" ip saddr "$h" counter 2>/dev/null
-                 nft_run add rule $ACCT_TABLE post oifname "$lan" ip daddr "$h" counter 2>/dev/null ;;
-        esac
+        case "$h" in *:*) family=ip6 ;; *) family=ip ;; esac
+        # Force a clean rebuild after a partial pair, never duplicate a rule.
+        if ! nft_run add rule $ACCT_TABLE pre iifname "$lan" "$family" saddr "$h" counter 2>/dev/null ||
+           ! nft_run add rule $ACCT_TABLE post oifname "$lan" "$family" daddr "$h" counter 2>/dev/null; then
+            rm -f "$STATE_DIR/acct.dev"
+            return 1
+        fi
         known="$known $h"
     done
     printf '%s\n' "$known" > "$STATE_DIR/acct.hosts"
@@ -895,7 +1410,9 @@ acct_read() {
                 if ($i == "saddr" || $i == "daddr") a = $(i + 1)
                 else if ($i == "bytes") b = $(i + 1)
             }
-            if (a != "" && b != "") print a "\t" b
+            if (a == "") next
+            if (b !~ /^[0-9]+$/ || seen[a]++) exit 1
+            print a "\t" b
         }'
 }
 
@@ -913,7 +1430,9 @@ publish_live_env() {
     if [ "$ACCT_ON" = "1" ]; then src=nft; else src=conntrack; fi
     {
         printf 'LAN4=%s\n' "$CFG_LAN4"
+        printf 'VETO4=%s\n' "$CFG_VETO4"
         printf 'LAN6=%s\n' "$CFG_LAN6"
+        printf 'VETO6=%s\n' "$CFG_VETO6"
         printf 'SELF=%s\n' "$CFG_SELF"
         printf 'SOURCE=%s\n' "$src"
         printf 'TABLE=%s\n' "$ACCT_TABLE"
@@ -934,10 +1453,54 @@ publish_live_env() {
     return 0
 }
 
+# The MTK PPE can offload independently of the firewall flowtable. A loaded
+# module alone says nothing about whether it writes counters into conntrack.
+hnat_accounting() {
+    local file=${TRAFFIC_HNAT_ACCOUNTING:-/sys/kernel/debug/hnat/accounting}
+    [ -r "$file" ] && [ -r "$CT" ] || return 1
+    awk '
+        /^experimental_enabled=1$/ { enabled=1 }
+        /(^| )poll_enabled=/ { status=1; active=($0 ~ /(^| )poll_enabled=1( |$)/) }
+        /(^| )ct_written_bytes=[1-9]/ { written=1 }
+        END { exit !(enabled && (status ? active : written)) }
+    ' "$file" 2>/dev/null
+}
+
+# During a CT gap the old direction mask is also our undo record. The
+# same-directory rename of clients.new is the commit point. Resolve any
+# interrupted attempt before reusing clients.new or advancing CT again.
+recover_client_commit() {
+    local undo="$STATE_DIR/acct.undo"
+    [ -f "$undo" ] || return 0
+    if [ -f "$STATE_DIR/clients.new" ]; then
+        # acct.abs may already have advanced. Never replay it over CT.
+        : > "$STATE_DIR/acct.rebase" || return 1
+        if [ ! -s "$undo" ]; then
+            rm -f "$STATE_DIR/acct.ct-overlap" || return 1
+        elif [ ! -f "$STATE_DIR/acct.ct-overlap.new" ]; then
+            mv -f "$undo" "$STATE_DIR/acct.ct-overlap" || return 1
+            return 0
+        fi
+    fi
+    rm -f "$undo"
+}
+
 # Turn the absolute counters into this round deltas and accumulate them per
 # client.  A counter that went backwards means the rules were rebuilt (a
 # firewall reload wipes our table), so the new value is used as the delta.
 account_clients() {
+    local was_fallback=0
+    [ ! -e "$STATE_DIR/acct.rebase" ] || was_fallback=1
+    if ! read_client_counters; then
+        acct_off "could not commit client counters"
+        recover_client_commit || exit 1
+    fi
+    if [ "$ACCT_ON" = 0 ] && [ "$was_fallback" = 0 ]; then
+        : > "$STATE_DIR/acct.rebase" || exit 1
+    fi
+}
+
+read_client_counters() {
     local m off offh counters
     ACCT_ON=0
     # Which layer produces the client totals is decided here, not only by the
@@ -949,20 +1512,26 @@ account_clients() {
     # accounting still records it.  That is also why the totals looked wrong on a
     # router whose firewall has offloading on, which is the common default.
     #
-    # 'auto' (the shipped value) follows the firewall setting; an explicit 0 or 1
-    # in the config always wins.
-    off=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null)
-    offh=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
-    if [ "$off" = "1" ] || [ "$offh" = "1" ]; then ACCT_OFFLOAD=1; else ACCT_OFFLOAD=0; fi
-    case "$(uci_get accounting)" in
+    # Auto follows the firewall and active PPE accounting. An explicit
+    # accounting setting always wins.
+    off=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading' 2>/dev/null)
+    offh=
+    [ "$off" = "1" ] || offh=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading_hw' 2>/dev/null)
+    if [ "$off" = "1" ] || [ "$offh" = "1" ] || hnat_accounting; then ACCT_OFFLOAD=1; else ACCT_OFFLOAD=0; fi
+    local accounting="${TRAFFIC_ACCOUNTING:-${ROUND_ACCT:-}}"
+    [ -n "${ROUND_OPTIONS:-}" ] || accounting=$(uci_get accounting)
+    case "$accounting" in
         0) CFG_ACCT=0 ;;
         1) CFG_ACCT=1 ;;
         *) if [ "$ACCT_OFFLOAD" = "1" ]; then CFG_ACCT=0; else CFG_ACCT=1; fi ;;
     esac
-    [ "$CFG_ACCT" = "1" ] || return 0
+    if [ "$CFG_ACCT" != "1" ]; then
+        [ ! -e "$STATE_DIR/acct.off" ] || rm -f "$STATE_DIR/acct.off"
+        return 0
+    fi
     acct_available || { acct_off "nft is not installed"; return 0; }
     acct_sync || { acct_off "the counter table could not be set up"; return 0; }
-    : > "$STATE_DIR/acct.new"
+    printf '' > "$STATE_DIR/acct.new" || return 1
     for m in pre post; do
         if ! counters=$(acct_read "$m"); then
             # Both directions form one snapshot. Keep the previous absolute
@@ -971,14 +1540,22 @@ account_clients() {
             acct_off "the counter snapshot could not be read"
             return 0
         fi
-        printf '%s\n' "$counters" | awk -v m="$m" -F'\t' 'NF == 2 { print m "\t" $1 "\t" $2 }' >> "$STATE_DIR/acct.new"
+        printf '%s\n' "$counters" | awk -v m="$m" -F'\t' 'NF == 2 { print m "\t" $1 "\t" $2 }' >> "$STATE_DIR/acct.new" || return 1
     done
-    ACCT_ON=1
+    # Rebase on return to nft. Let classify() account the transition round
+    # from conntrack too, as nft spans the entire previous outage.
     rm -f "$STATE_DIR/acct.off"
-    : > "$STATE_DIR/acct_delta.tsv"
+    if [ -f "$STATE_DIR/acct.rebase" ]; then
+        mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 1
+        rm -f "$STATE_DIR/acct.rebase"
+        return 0
+    fi
+    printf '' > "$STATE_DIR/acct_delta.tsv" || return 1
+    printf '' > "$STATE_DIR/acct.total.new" || return 1
 
     awk -F'\t' -v abs="$STATE_DIR/acct.abs" -v cum="$STATE_DIR/acct.tsv" \
-        -v dl="$STATE_DIR/acct_delta.tsv" '
+        -v nextcum="$STATE_DIR/acct.total.new" -v dl="$STATE_DIR/acct_delta.tsv" \
+        -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v own=" $CFG_SELF " "$LAN6_AWK"'
         BEGIN {
             while ((getline l < abs) > 0) { split(l, f, "\t"); old[f[1] "|" f[2]] = f[3] + 0 }
             close(abs)
@@ -989,30 +1566,63 @@ account_clients() {
             close(cum)
         }
         {
+            # Advance absolute baselines even for retired nft rules.
+            client=index($2,":") ? full6($2) : $2
+            if (!lan(client) || index(own," " client " ")) next
             b = $3 + 0
             d = b - old[$1 "|" $2]
             if (d < 0) d = b
-            if ($1 == "pre") up[$2] += d; else down[$2] += d
-            seen[$2] = 1
+            # Use the CT spelling for the shared client and overlap ledgers.
+            if ($1 == "pre") up[client] += d; else down[client] += d
+            seen[client] = 1
         }
         END {
             for (ip in seen) {
                 td[ip] += down[ip]; tu[ip] += up[ip]
                 if (down[ip] + up[ip] > 0) printf "%s\t%.0f\t%.0f\n", ip, down[ip], up[ip] > dl
             }
-            for (ip in td) printf "%s\t%.0f\t%.0f\n", ip, td[ip], tu[ip] > cum
-        }' "$STATE_DIR/acct.new" 2>/dev/null
-    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs"
-
-    # clients.tsv is what the page lists: when the counters are running they are
-    # the client totals, and conntrack only supplies the application attribution.
-    if [ "$ACCT_ON" = "1" ] && [ -f "$STATE_DIR/acct.tsv" ]; then
-        # BusyBox awk's %d saturates at 2147483647. Byte counts must use
-        # %.0f so both the TSV state and the JSON snapshot keep full integers.
-        awk -F'\t' '{ if ($2 + $3 > 0) printf "%s\t%.0f\t%.0f\t%.0f\n", $1, $2 + $3, $2, $3 }' \
-            "$STATE_DIR/acct.tsv" > "$STATE_DIR/clients.new" 2>/dev/null \
-            && mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv"
+            for (ip in td) printf "%s\t%.0f\t%.0f\n", ip, td[ip], tu[ip] > nextcum
+        }' "$STATE_DIR/acct.new" 2>/dev/null || return 1
+    # One monotonically increasing client ledger across nft/conntrack
+    # changes. Merge only this round, never replace history with nft totals.
+    awk -F'\t' -v old="$STATE_DIR/clients.tsv" '
+        BEGIN {
+            while ((getline l < old) > 0) {
+                split(l, f, "\t"); total[f[1]]=f[2]+0
+                down[f[1]]=f[3]+0; up[f[1]]=f[4]+0
+            }
+            close(old)
+        }
+        { total[$1]+=$2+$3; down[$1]+=$2; up[$1]+=$3 }
+        END { for (ip in total) if (total[ip]>0)
+            printf "%s\t%.0f\t%.0f\t%.0f\n", ip, total[ip], down[ip], up[ip] }
+    ' "$STATE_DIR/acct_delta.tsv" > "$STATE_DIR/clients.new" || return 1
+    # A later CT snapshot can span several nft rounds. Remember the
+    # directions already billed, even if the collector restarts in the gap.
+    if [ "${CT_CONTIGUOUS:-0}" != 1 ] && [ -s "$STATE_DIR/acct_delta.tsv" ]; then
+        local guard="$STATE_DIR/acct.ct-overlap"
+        [ -e "$guard" ] || : > "$guard" || return 1
+        awk -F'\t' '
+            $2 > 0 { down[$1]=1 }
+            $3 > 0 { up[$1]=1 }
+            { seen[$1]=1 }
+            END { for (ip in seen) print ip "\t" down[ip]+0 "\t" up[ip]+0 }
+        ' "$guard" "$STATE_DIR/acct_delta.tsv" > "$guard.new" || return 1
+        # Keep earlier clients and directions if any later rename fails.
+        cp "$guard" "$STATE_DIR/acct.undo.new" &&
+            mv -f "$STATE_DIR/acct.undo.new" "$STATE_DIR/acct.undo" || return 1
+        mv -f "$guard.new" "$guard" || return 1
     fi
+    mv -f "$STATE_DIR/acct.new" "$STATE_DIR/acct.abs" || return 1
+    mv -f "$STATE_DIR/clients.new" "$STATE_DIR/clients.tsv" || return 1
+    # Once billed, never fall back to CT on a cleanup error.
+    if [ -f "$STATE_DIR/acct.undo" ]; then
+        rm -f "$STATE_DIR/acct.undo" || exit 1
+    fi
+    ACCT_ON=1
+    # A failed diagnostic update must never switch billing back to CT.
+    mv -f "$STATE_DIR/acct.total.new" "$STATE_DIR/acct.tsv" ||
+        log "could not publish nft summary"
     return 0
 }
 
@@ -1060,7 +1670,7 @@ iface_stat() {
 # during a download the LAN-side port mirrors the same traffic, and a per-round
 # comparison could pick it and then keep switching between the two.
 bridge_member() {
-    local base=${TRAFFIC_SYS_NET:-/sys/class/net} m st rd tu v best= bestv=0
+    local base=${TRAFFIC_SYS_NET:-${TRAFFIC_SYS_CLASS_NET:-/sys/class/net}} m st rd tu v best= bestv=0
 
     [ -d "$base/$1/brif" ] || return 1
     for m in "$base/$1/brif"/*; do
@@ -1082,33 +1692,44 @@ EOF
 
 wan_if() {
     local d m
-
-    d=$(uci_get wan_if)
+    WAN_IF=
+    d=${TRAFFIC_WAN_IF:-${ROUND_WAN:-}}
+    [ -n "${ROUND_OPTIONS:-}" ] || d=$(uci_get wan_if)
     if [ -n "$d" ]; then
         case "$d" in *@*) d=${d##*@} ;; esac
-        if [ -n "$(iface_stat "$d")" ]; then WAN_IF=$d; return 0; fi
+        case "$d" in ''|lo|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+        # iface_account reads the selected device between two ifindex checks.
+        WAN_IF=$d
+        return 0
     fi
 
-    d=
+    # Only usable default routes. RTF_UP is bit 0, RTF_REJECT bit 9.
     [ -r "$PROC_NET_ROUTE" ] &&
-        d=$(awk '$2 == "00000000" && $4 != "0000" { print $1; exit }' "$PROC_NET_ROUTE" 2>/dev/null)
+        d=$(awk '$1!="lo" && $2=="00000000" && $8=="00000000" &&
+                 $4~/[13579bBdDfF]$/ && $4!~/[2367abABefEF]..$/ &&
+                 (!dev || $7+0<metric) { dev=$1; metric=$7+0 }
+                 END { print dev }' "$PROC_NET_ROUTE" 2>/dev/null)
     if [ -z "$d" ] && [ -r "$PROC_NET_ROUTE6" ]; then
-        # the IPv6 default route: all-zero destination, zero prefix length
-        d=$(awk 'length($1) == 32 && $1 ~ /^0+$/ && $2 == "00" { print $10; exit }' "$PROC_NET_ROUTE6" 2>/dev/null)
+        # IPv6 metrics are fixed-width hex. Force lexical comparison.
+        d=$(awk 'length($1)==32 && $1~/^0+$/ && $2=="00" && $10!="lo" &&
+                 $9~/[13579bBdDfF]$/ && $9!~/[2367abABefEF]..$/ &&
+                 (!dev || "x" tolower($6)<metric) { dev=$10; metric="x" tolower($6) }
+                 END { print dev }' "$PROC_NET_ROUTE6" 2>/dev/null)
     fi
     if [ -z "$d" ]; then
-        d=$(uci -q get network.wan.device 2>/dev/null)
+        d=$("$UCI" -q get network.wan.device 2>/dev/null)
         case "$d" in *@*) d=${d##*@} ;; esac
     fi
     # Only a name that /proc/net/dev knows can be measured.  Anything else has to
     # leave WAN_IF empty, so that the page falls back to the attributed numbers
     # instead of being handed a total of zero.
-    [ -n "$d" ] || return 1
-    [ "$d" != "lo" ] || return 1
-    [ -n "$(iface_stat "$d")" ] || return 1
-    # A bridge is measured through the port that is really carrying the traffic.
-    m=$(bridge_member "$d")
-    [ -n "$m" ] && d=$m
+    case "$d" in ''|lo|*[!a-zA-Z0-9_.:-]*) return 1 ;; esac
+    # Only a bridge needs an extra check before selecting its busiest port.
+    if [ -d "${TRAFFIC_SYS_NET:-${TRAFFIC_SYS_CLASS_NET:-/sys/class/net}}/$d/brif" ]; then
+        [ -n "$(iface_stat "$d")" ] || return 1
+        m=$(bridge_member "$d")
+        [ -n "$m" ] && d=$m
+    fi
     WAN_IF=$d
 }
 
@@ -1117,7 +1738,8 @@ wan_if() {
 #   wan.tsv    this session's cumulative <down>/<up>
 #   wan.delta  this round's increment, which is what the series is built from
 iface_account() {
-    local raw nd nu pd pu td tu cd cu
+    local raw nd nu pd pu td tu cd cu prev= idx= after= path
+    local base=${TRAFFIC_SYS_CLASS_NET:-${TRAFFIC_SYS_NET:-/sys/class/net}}
 
     # Cleared first, so that wan.delta existing means one thing only: it is this
     # round's interface delta.  Every path below that cannot measure this round
@@ -1125,20 +1747,30 @@ iface_account() {
     # sample - without this, a device that disappeared mid-session would leave the
     # last delta on disk and the chart would keep drawing it every round.
     rm -f "$STATE_DIR/wan.delta"
-    [ -n "$WAN_IF" ] || wan_if || return 0
+    # Never span an attributed fallback interval with a later WAN delta.
+    if ! wan_if; then rm -f "$STATE_DIR/wan.abs"; return 0; fi
+    path="$base/$WAN_IF/ifindex"
+    [ ! -r "$path" ] || read -r idx < "$path"
     raw=$(iface_stat "$WAN_IF")
-    [ -n "$raw" ] || return 0
+    [ ! -r "$path" ] || read -r after < "$path"
+    if [ -z "$raw" ] || [ "$idx" != "$after" ]; then
+        WAN_IF=
+        rm -f "$STATE_DIR/wan.abs"
+        return 0
+    fi
     read -r nd nu <<EOF
 $raw
 EOF
-    # A counter that is not a number is not a zero: leave the state alone rather
-    # than replacing a real total with one.
-    case "$nd" in ''|*[!0-9]*) return 0 ;; esac
-    case "$nu" in ''|*[!0-9]*) return 0 ;; esac
+    # Invalid readings break continuity, never replace the cumulative total.
+    case "$nd $nu $idx" in " "*|*"  "*|*[!0-9" "]*)
+        WAN_IF=
+        rm -f "$STATE_DIR/wan.abs"
+        return 0 ;;
+    esac
 
     pd=; pu=
     if [ -s "$STATE_DIR/wan.abs" ]; then
-        { read -r pd; read -r pu; } < "$STATE_DIR/wan.abs"
+        { read -r pd; read -r pu; read -r prev || :; } < "$STATE_DIR/wan.abs"
     fi
     case "$pd" in ''|*[!0-9]*) pd= ;; esac
     case "$pu" in ''|*[!0-9]*) pu= ;; esac
@@ -1147,16 +1779,13 @@ EOF
     # counters are the device's since it came up, which on a router that has been
     # running for a week is a week of traffic; counting that as the session's
     # first round would publish a total that never happened.
-    if [ -z "$pd" ] || [ -z "$pu" ]; then
+    if [ -z "$pd" ] || [ -z "$pu" ] ||
+       { [ -n "$prev" ] && [ "$prev" != "$WAN_IF:$idx" ]; }; then
         cd=0; cu=0
-    elif [ "$nd" -lt "$pd" ] || [ "$nu" -lt "$pu" ]; then
-        # The device was taken down and re-created, so its counters started over.
-        # What it has counted since is traffic nothing has accounted for yet, and
-        # counting it is the only option that neither loses the round nor comes
-        # back as a negative delta added to an unsigned total.
-        cd=$nd; cu=$nu
     else
-        cd=$((nd - pd)); cu=$((nu - pu))
+        # A reset in one direction must not replay the other counter.
+        if [ "$nd" -lt "$pd" ]; then cd=$nd; else cd=$((nd - pd)); fi
+        if [ "$nu" -lt "$pu" ]; then cu=$nu; else cu=$((nu - pu)); fi
     fi
 
     td=0; tu=0
@@ -1170,39 +1799,70 @@ EOF
         mv -f "$STATE_DIR/wan.tsv.new" "$STATE_DIR/wan.tsv"
     printf '%s\n%s\n' "$cd" "$cu" > "$STATE_DIR/wan.delta.new" 2>/dev/null &&
         mv -f "$STATE_DIR/wan.delta.new" "$STATE_DIR/wan.delta"
-    printf '%s\n%s\n' "$nd" "$nu" > "$STATE_DIR/wan.abs.new" 2>/dev/null &&
+    printf '%s\n%s\n%s\n' "$nd" "$nu" "$WAN_IF:$idx" > "$STATE_DIR/wan.abs.new" 2>/dev/null &&
         mv -f "$STATE_DIR/wan.abs.new" "$STATE_DIR/wan.abs"
     return 0
 }
 
 # ---------------------------------------------------------------- attribution
 classify() {
+    local guard=
+    CLIENT_LIMITED=0
+    if [ "$CFG_VETO4" = all ] || [ "$CFG_VETO6" = all ] ||
+       grep -Eq '"(unknown_bytes|unknown_baselines|closed_lost|closed_gap_events|invalid_rows|counter_resets)":[1-9]' "$STATE_DIR/conntrack.json" 2>/dev/null; then
+        CLIENT_LIMITED=1
+    fi
+    if [ "${CT_CONTIGUOUS:-0}" != 1 ]; then
+        # A failed scan cannot establish an idle interval.
+        rm -f "$STATE_DIR/sample.tsv"
+        return 0
+    fi
+    if [ -s "$STATE_DIR/acct.ct-overlap" ]; then
+        guard="$STATE_DIR/acct.ct-overlap"
+        if [ "$ACCT_ON" = 1 ] || [ ! -s "$STATE_DIR/flow.delta" ]; then
+            rm -f "$guard"
+            guard=
+        fi
+    fi
     if [ ! -s "$STATE_DIR/flow.delta" ]; then
+        if [ -n "$WINDOW_FILE" ]; then
+            printf '#totals\t0\t0\n' > "$WINDOW_FILE" || return 1
+        fi
         # No traffic this round is a fact worth recording: the series keeps a
         # point for it, so a quiet spell reads as zero rather than as a gap.
         printf '0\n0\n' > "$STATE_DIR/sample.new" && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
         return 0
     fi
-    awk -v dns="$STATE_DIR/dnsmap.tsv" -v tot="$STATE_DIR/totals.tsv" \
+    # One claim for all views of the same committed scan. Do not compare
+    # byte counts or timestamps: identical successive deltas are valid.
+    ln "$STATE_DIR/flow.delta" "$STATE_DIR/flow.applied" 2>/dev/null || return 1
+    rm -f "$STATE_DIR/pins.new" "$STATE_DIR/ac.new"
+    awk -v rules="$STATE_DIR/cx0.tsv" -v dns="${ROUND_HINTS:-$STATE_DIR/dnsmap.tsv}" -v tot="$STATE_DIR/totals.tsv" \
+        -v pins="$STATE_DIR/pins.tsv" -v nextpins="$STATE_DIR/pins.new" -v epoch="$STATE_DIR/epoch" \
+        -v sourcefile="$STATE_DIR/flow.sources" -v tick="${CT_SOURCE_TICK:-}" \
+        -v active="$STATE_DIR/flow.state" -v detail="${WINDOW_FILE:-}" \
         -v cli="$STATE_DIR/clients.tsv" -v rt="$STATE_DIR/router.tsv" -v st="$STATE_DIR/stat.tsv" \
         -v acfile="$STATE_DIR/ac.tsv" -v acnew="$STATE_DIR/ac.new" \
-        -v nmap="$STATE_DIR/namemap.tsv" -v smp="$STATE_DIR/sample.new" \
-        -v lan4="$CFG_LAN4" -v lan6="$CFG_LAN6" -v self="$CFG_SELF" -v acct="$ACCT_ON" '
+        -v nmap="${ROUND_LABELS:-$STATE_DIR/namemap.tsv}" -v smp="$STATE_DIR/sample.new" \
+        -v lan4="$CFG_LAN4" -v veto4="$CFG_VETO4" -v lan6="$CFG_LAN6" -v veto6="$CFG_VETO6" -v self="$CFG_SELF" -v acct="$ACCT_ON" -v guard="$guard" "$LAN6_AWK"'
+    '"$DNSKEY_AWK"'
+    # A shared address is not evidence for whichever site resolved last.
+    # Retain aliases only when their displayed kind and label agree.
+    function labelof(host) {
+        return (host in nm) ? nm[host] : "site\t" app_of(host)
+    }
+    function remember(key,host,   old) {
+        if (key in hints && hints[key]!=host) ambiguous[key]=1
+        if (!(key in hints)) hints[key]=host
+        else {
+            old=hints[key]
+            if (old!="" && old!=host && labelof(old)!=labelof(host)) hints[key]=""
+        }
+    }
     # The registrable domain: what to show when a host name was in neither
     # catalogue, i.e. an unidentified website.  A small public-suffix list is
     # enough here.
-    function app_of(d,   n, p, last2) {
-        if (d == "") return ""
-        n = split(d, p, ".")
-        if (n < 2) return d
-        last2 = p[n-1] "." p[n]
-        if (n >= 3 && (last2 == "com.cn" || last2 == "net.cn" || last2 == "org.cn" ||
-                       last2 == "edu.cn" || last2 == "gov.cn" || last2 == "co.jp" ||
-                       last2 == "co.uk" || last2 == "com.hk" || last2 == "com.tw" ||
-                       last2 == "co.kr"))
-            return p[n-2] "." last2
-        return last2
-    }
+    '"$SITE_AWK"'
     # Last resort: what the protocol and port alone say.  This is the layer that
     # turns an unnamed encrypted flow into "SSL/TLS" (or QUIC / HTTP / ...)
     # rather than leaving it in an undifferentiated heap.
@@ -1220,7 +1880,7 @@ classify() {
         if (p == 53 || p == 853 || p == 5353 || p == 5355) return "DNS"
         if (proto == "udp" && (p == 3478 || p == 3479 || p == 3480 || p == 19302 || p == 5349)) return "STUN"
         if (proto == "tcp" && (p == 554 || p == 8554)) return "RTSP"
-        if (proto == "tcp" && p == 1935) return "FLV"
+        if (proto == "tcp" && p == 1935) return "RTMP"
         if (p == 25 || p == 110 || p == 143 || p == 465 || p == 587 || p == 993 || p == 995) return "Email"
         if (p == 22 || p == 2222) return "SSH"
         if (p == 23) return "Telnet"
@@ -1243,16 +1903,20 @@ classify() {
         return "Other"
     }
     BEGIN {
+        if (guard != "") {
+            while ((getline l < guard) > 0) {
+                split(l, f, "\t")
+                client=dnskey(tolower(f[1]))
+                if (f[2]+0) skipdown[client]=1
+                if (f[3]+0) skipup[client]=1
+            }
+            close(guard)
+        }
         # the router own LAN addresses: a flow sourced by one of them is the
         # box talking (mostly the outbound connections of a local proxy), not a
         # client, so it belongs with the tunnel rather than in the client list
         nself = split(self, slf, " ")
         for (i = 1; i <= nself; i++) if (slf[i] != "") isself[slf[i]] = 1
-        while ((getline l < dns) > 0) {
-            split(l, f, "\t")
-            if (f[1] != "" && f[3] != "") { byclient[f[1] "|" f[3]] = f[2]; byip[f[3]] = f[2] }
-        }
-        close(dns)
         # namemap.tsv, not the catalogues: resolve_names() has already turned
         # every host name we have seen into app|cat|site plus a display name,
         # so this file stays small and the poll stays cheap.
@@ -1261,10 +1925,45 @@ classify() {
             if (f[1] != "" && f[3] != "") nm[f[1]] = f[2] "\t" f[3]
         }
         close(nmap)
+        # Preserve a confirmed name on the same kernel connection lifetime.
+        # Import only pins from this mode, and discard inactive lifetimes.
+        if ((getline generation < epoch) > 0 && generation!="") {
+            if ((getline l < pins)>0 && l==generation) {
+                while ((getline l < pins)>0) {
+                    split(l,f,"\t"); pinned[f[1]]=f[2]; strong[f[1]]=f[3]; have_pins=1
+                }
+                close(pins)
+            }
+        }
+        close(epoch)
+        while ((getline l < dns) > 0) {
+            fields=split(l,f,"\t")
+            if ((fields!=5 && fields!=6) || f[2]=="") continue
+            client=f[1]; dest=f[3]
+            if (length(client)!=39 && index(client,":")) client=dnskey(client)
+            if (length(dest)!=39 && index(dest,":")) dest=dnskey(dest)
+            if (client=="" || dest=="") continue
+            pair=client "|" dest
+            if (f[4]+0) {
+                pair=pair "|tcp|" f[4] "|" f[5]
+                pair=pair "|" (fields==6 ? f[6] : "legacy")
+            } else if (fields==6 && f[6]=="dual") {
+                # Cross-family hints expire with their two-address proof.
+                indirect[pair]=1
+            }
+            remember(pair,f[2])
+        }
+        close(dns)
+        while ((getline l < rules) > 0) {
+            if (split(l,f,"\t")==2) assisted[f[1]]=f[2]
+        }
+        close(rules)
         while ((getline l < tot) > 0) { split(l, f, "\t"); up[f[1]] = f[2] + 0; dn[f[1]] = f[3] + 0 }
         close(tot)
-        while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0 }
-        close(cli)
+        if (!acct) {
+            while ((getline l < cli) > 0) { split(l, f, "\t"); cb[f[1]] = f[2] + 0; cdown[f[1]]=f[3]+0; cup[f[1]]=f[4]+0 }
+            close(cli)
+        }
         if ((getline l < rt) > 0) rb_total = l + 0        # router.tsv is a single running total
         close(rt)
         if ((getline l < st) > 0) { split(l, f, "\t"); m_c = f[1] + 0; m_g = f[2] + 0; k_b = f[3] + 0; k_o = f[4] + 0 }
@@ -1280,35 +1979,78 @@ classify() {
         close(acfile)
     }
     {
+        # Read in lockstep including non-client rows. A stale, absent or
+        # malformed companion can only reduce proof, never change CT bytes.
+        proven=0
+        if (tick>0 && !exhausted) {
+            if ((getline rec < sourcefile)<=0) exhausted=1
+            else if (split(rec,credit,"\t")==8 && credit[1]==tick && credit[2]==$1 &&
+                     credit[3]==$2 && credit[4]==$3 && credit[3]<9007199254740992 && credit[4]<9007199254740992 &&
+                     credit[5]~/^[0-9]+$/ && credit[6]~/^[0-9]+$/ && credit[7]~/^[0-9]+$/ && credit[8]~/^[0-9]+$/ &&
+                     credit[5]+credit[7]<=$2+0 && credit[6]+credit[8]<=$3+0) proven=1
+        }
         split($1, k, "|")                 # family|proto|src|sport|dst|dport
         proto = k[2]; src = k[3]; dst = k[5]; port = k[6]
         u = $2 + 0; d = $3 + 0; t = u + d
         if (t <= 0) next
-        # Not a client when the source is the router itself: either it is one of
-        # the box own addresses, or it is outside the LAN prefix (a WAN-sourced
-        # flow is the far end of the tunnel).
-        if (!((lan4 != "" && index(src, lan4) == 1) ||
-              (lan6 != "" && index(src, lan6) == 1)) || (src in isself)) {
-            if (!(dst in isself) && ((lan4 != "" && index(dst, lan4) == 1) ||
-                                    (lan6 != "" && index(dst, lan6) == 1))) {
-                peer=src; src=dst; dst=peer; port=k[4]
+        outbound=1
+        # Unknown ownership is already separated in the CT scan. A
+        # legacy delta without a verified local source must not bill router.
+        if (!lan(src) || (src in isself)) {
+            if (!(dst in isself) && lan(dst)) {
+                outbound=0; peer=src; src=dst; dst=peer; port=k[4]
                 v=u; u=d; d=v
             } else {
-                rb["proxy"] += t
+                if (src in isself) rb["local"] += t
                 next
             }
         }
-        cb[src] += t
+        # Never offset CT bytes with nft bytes measured at another layer.
+        # Only the client ledger can overlap. Applications remain CT-only.
+        if (!acct) {
+            cu=u; cd=d
+            if (guard != "") {
+                client=dnskey(tolower(src))
+                if (client in skipup) cu=0
+                if (client in skipdown) cd=0
+            }
+            cb[src] += cu+cd; cdown[src] += cd; cup[src] += cu
+        }
 
-        # Which client resolved this destination decides "exact" vs "any".
-        dom = byclient[src "|" dst]; via = "exact"
-        if (dom == "") { dom = byip[dst]; via = "any" }
+        dom=""; kind="transport"; site=""; evidence="transport"
+        if (outbound && k[7]=="z:0") {
+            pair=dnskey(src) "|" dnskey(dst)
+            flow=pair "|" proto "|" k[4] "|" port
+            flow=flow "|" (k[8]!="" ? k[8] : "legacy")
+            if (flow in hints) {
+                dom=ambiguous[flow] ? "-" : hints[flow]
+                if (strong[$1] && ($1 in pinned) && pinned[$1]!=dom) dom="-"
+                strong[$1]=1
+            } else if ($1 in pinned) dom=pinned[$1]
+            else if (pair in hints) dom=hints[pair]
+            if (!strong[$1] && (pair in hints) && hints[pair]!=dom) dom="-"
+            if (generation!="" && k[8] ~ /^id:[0-9]+$/ && dom!="" &&
+                (strong[$1] || !(pair in indirect) || dom=="-")) {
+                pinned[$1]=dom; have_pins=1
+            }
+            if (dom=="-") dom=""
+            if (dom!="") {
+                # A catalogue label can agree across aliases without proving
+                # which website the client visited. Never pick the first alias.
+                if (strong[$1]) {
+                    evidence="flow_hint"
+                    if (!ambiguous[flow]) site=dom
+                } else if (pair in hints && hints[pair]==dom && !ambiguous[pair]) {
+                    evidence="client_dns"; site=dom
+                } else evidence="label_only"
+            }
+        }
 
         # The three kinds below must partition the client traffic, so the
         # counters are bumped only once the kind is known.
         if (dom == "") {
-            # no DNS answer for this destination: the protocol is all we have
-            a = proto_bucket(proto, port)
+            # No reliable name. Use only the verified protocol bucket.
+            a = outbound && ($1 in assisted) ? assisted[$1] : proto_bucket(proto, port)
             k_o += t
         }
         else {
@@ -1318,32 +2060,66 @@ classify() {
             else           { kind = "site"; a = app_of(dom) }
 
             if (kind == "cat") k_b += t
-            else if (via == "exact") m_c += t
-            else m_g += t
+            else m_c += t
         }
         up[a] += u; dn[a] += d
         ac[a "|" src] += t
+        # The local window is another view of this delta, not a second ledger.
+        # Exclude router services and intra-LAN traffic from the gateway view.
+        if (detail!="" && !(dst in isself) && !lan(dst)) {
+            wk=src "\t" proto "\t" kind "\t" a "\t" site "\t" evidence
+            if (!(wk in wu) && ++groups>2048) wk="-\t-\toverflow\t-\t\toverflow"
+            window_up+=u; window_down+=d
+            wu[wk]+=u; wd[wk]+=d
+            if (proven) {
+                swu[wk]+=credit[outbound?5:6]; swd[wk]+=credit[outbound?6:5]
+                ppu[wk]+=credit[outbound?7:8]; ppd[wk]+=credit[outbound?8:7]
+            }
+        }
         # client-side throughput of this round, for the two-tier series; the
         # proxy tunnel is excluded because what it carries is already counted
         # on the client side of the flow
         sd += d; su += u
     }
     END {
+        if (generation!="") {
+            print generation > nextpins
+            while (have_pins && (getline l < active)>0) {
+                # @closed alone can contain 2048 retired identities.
+                if (substr(l,1,1)=="@") continue
+                sep=index(l,"\t")
+                if (!sep) continue
+                id=substr(l,1,sep-1)
+                if (id in pinned) print id "\t" pinned[id] "\t" (strong[id]+0) > nextpins
+            }
+            close(active)
+            close(nextpins)
+        }
         for (x in up) { if (up[x] + dn[x] > 0) printf "%s\t%.0f\t%.0f\n", x, up[x], dn[x] > tot }
-        # The client totals come from the nft counters when they are running:
-        # they see every packet, and the conntrack side of a proxied flow is not
-        # where its bytes end up.  Only when the counters are unavailable does
-        # the conntrack total stand in for them.
-        if (!acct) for (y in cb) { if (cb[y] > 0) printf "%s\t%.0f\n", y, cb[y] > cli }
-        printf "%.0f\n", rb_total + rb["proxy"] > rt
+        # Only one source contributes to clients.tsv in each round.
+        if (!acct) for (y in cb) {
+            if (cb[y] > 0) printf "%s\t%.0f\t%.0f\t%.0f\n", y, cb[y], cdown[y], cup[y] > cli
+        }
+        printf "%.0f\n", rb_total + rb["local"] > rt
         printf "%.0f\t%.0f\t%.0f\t%.0f\n", m_c, m_g, k_b, k_o > st
         printf "%.0f\n%.0f\n", sd, su > smp
+        for (wk in wu) {
+            extra=(wk in swu)?sprintf("\t%.0f\t%.0f\t%.0f\t%.0f",swu[wk],swd[wk],ppu[wk],ppd[wk]):""
+            printf "%s\t%.0f\t%.0f%s\n", wk,wu[wk],wd[wk],extra > detail
+        }
+        if (detail!="") printf "#totals\t%.0f\t%.0f\n", window_up,window_down > detail
         for (z in ac) {
             if (ac[z] <= 0) continue
             split(z, zp, "|")
             printf "%s\t%s\t%.0f\n", zp[1], zp[2], ac[z] > acnew
         }
-    }' "$STATE_DIR/flow.delta"
+    }' "$STATE_DIR/flow.applied" || return 1
+    if [ -n "$guard" ]; then
+        rm -f "$guard"
+        CLIENT_LIMITED=1
+        log "client accounting: excluded directions already billed during conntrack gap"
+    fi
+    [ -f "$STATE_DIR/pins.new" ] && mv -f "$STATE_DIR/pins.new" "$STATE_DIR/pins.tsv"
     [ -f "$STATE_DIR/ac.new" ] && mv -f "$STATE_DIR/ac.new" "$STATE_DIR/ac.tsv"
     [ -f "$STATE_DIR/sample.new" ] && mv -f "$STATE_DIR/sample.new" "$STATE_DIR/sample.tsv"
     return 0
@@ -1360,26 +2136,39 @@ classify() {
 # Parse the sample the tick loop just asked for.  This runs once a second, so it
 # is pure shell: a sed or an awk here would be another process charged to every
 # tick, which is the cost the meter was already fixed for once.
+# Use the same boot clock as live.sh and rpcd. During a partial package
+# replacement, fall back to one-second sleeps and skip unverifiable peaks.
+peak_clock() {
+    if ! command -v live_clock >/dev/null 2>&1; then
+        [ -r "$SELF_DIR/live-watch.sh" ] || return 1
+        . "$SELF_DIR/live-watch.sh"
+    fi
+    live_clock
+}
+
 peak_read() {
-    local lj d u at now token
+    local lj d u token
     # Tested before the read, not left to the redirect: a failed redirection is
     # reported by the shell itself, so the 2>/dev/null on the read does not
     # silence it, and this runs every second - a router that logged a missing
     # file once a tick would write 86400 lines a day about nothing.
     [ -r "$STATE_DIR/live.json" ] || return 0
-    IFS= read -r lj < "$STATE_DIR/live.json" 2>/dev/null || return 0
+    # The timestamp, ready flag and rates precede the five-minute chart.
+    # Stop after the header on BusyBox ash. Fall back on shells without -n.
+    IFS= read -r -n 192 lj 2>/dev/null < "$STATE_DIR/live.json" ||
+        IFS= read -r lj 2>/dev/null < "$STATE_DIR/live.json" || return 0
     case "$lj" in
         *'"ready":1'*) ;;
         *) return 0 ;;
     esac
-    at=${lj#*'"at":'}; at=${at%%[!0-9]*}
-    case "$at" in ''|*[!0-9]*|0[0-9]*) return 0 ;; esac
-    [ "${#at}" -le 12 ] || return 0
-    now=$(date +%s 2>/dev/null) || return 0
-    [ "$now" -ge "$at" ] && [ "$((now-at))" -le 5 ] || return 0
-    token=${lj#*'"monotonic_ms":'}; token=${token%%[!0-9]*}
-    case "$token" in ''|*[!0-9]*) token=$at ;; esac
-    [ "$token" != "${PEAK_LAST_SAMPLE:-}" ] || return 0
+    case "$lj" in
+        *'"monotonic_ms":'*) token=${lj#*'"monotonic_ms":'}; token=${token%%,*} ;;
+        *) return 0 ;;
+    esac
+    case "$token" in ''|*[!0-9]*|0[0-9]*) return 0 ;; esac
+    [ "${#token}" -le 15 ] && peak_clock &&
+        [ "$live_ms" -ge "$token" ] && [ $((live_ms - token)) -lt 5000 ] &&
+        [ "$token" -gt "${PEAK_LAST_SAMPLE:--1}" ] || return 0
     d=${lj#*'"bps_down":'}; d=${d%%[!0-9]*}
     u=${lj#*'"bps_up":'};   u=${u%%[!0-9]*}
     case "$d" in ''|*[!0-9]*) return 0 ;; esac
@@ -1397,31 +2186,56 @@ peak_read() {
 # series rather than inside its three files: summing tiers is where a silent
 # arithmetic bug would hide, taking a maximum cannot be got wrong.
 record_peak() {
-    local b
+    local b d u n file base last keep="${PEAK_MAX:-10080}"
     [ "${PEAK_N:-0}" -gt 0 ] || return 0
     b=$(( ${PEAK_AT:-$(date +%s 2>/dev/null || echo 0)} / 60 * 60 ))
     case "$b" in ''|*[!0-9]*) return 0 ;; esac
-    [ -f "$STATE_DIR/peaks.tsv" ] || : > "$STATE_DIR/peaks.tsv"
-    awk -F'\t' -v b="$b" -v d="$PEAK_D" -v u="$PEAK_U" -v n="$PEAK_N" -v keep="${PEAK_MAX:-10080}" '
-        { line[NR] = $0 }
-        END {
-            if (NR > 0) {
-                split(line[NR], f, "\t")
-                # the buckets only ever grow, so an equal bucket is the last row
-                if (f[1] + 0 == b) {
-                    if (f[2] + 0 > d) d = f[2] + 0
-                    if (f[3] + 0 > u) u = f[3] + 0
-                    n += f[4] + 0
-                    NR--
-                }
-            }
-            start = NR - keep + 1
-            if (start < 1) start = 1
-            for (i = start; i <= NR; i++) print line[i]
-            printf "%s\t%s\t%s\t%s\n", b, d, u, n
-        }' "$STATE_DIR/peaks.tsv" > "$STATE_DIR/peaks.new" 2>/dev/null &&
-        mv -f "$STATE_DIR/peaks.new" "$STATE_DIR/peaks.tsv"
+    file="$STATE_DIR/peaks.tsv"
+    base="$STATE_DIR/peaks.base"
+    d=$PEAK_D; u=$PEAK_U; n=$PEAK_N
     PEAK_D=0; PEAK_U=0; PEAK_N=0
+    # The collector lock guarantees a single writer. Only the open minute
+    # changes between ticks. Keep the sealed prefix in tmpfs and still
+    # publish one complete file for concurrent readers.
+    if [ "${PEAK_FILE:-}" != "$file" ] || [ ! -s "$file" ] || [ ! -f "$base" ] ||
+       [ "${PEAK_KEEP:-}" != "$keep" ]; then
+        PEAK_FILE=
+        [ -f "$file" ] || : > "$file"
+        # A reload may resume in the same minute. Recover its last row once.
+        last=$(awk -F'\t' -v b="$b" -v out="$base" -v keep="$keep" '
+            { row[NR % (keep+1)]=$0 }
+            END {
+                end=NR
+                if (NR && split(row[NR % (keep+1)],f,"\t") && f[1]+0==b) {
+                    end--
+                    # Older AWK versions can emit an existing peak in
+                    # scientific notation when merging a smaller sample.
+                    for(i=2;i<=4;i++)
+                        if(f[i]!~/^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ || f[i]+0>=1e15) f[i]=0
+                    printf "%.0f %.0f %.0f\n", f[2], f[3], f[4]
+                } else print "0 0 0"
+                printf "%s","" > out
+                for(i=(end>=keep ? end-keep+1 : 1);i<=end;i++) print row[i % (keep+1)] > out
+                if(close(out)!=0)exit 1
+            }' "$file") || return 0
+        read -r PEAK_DOWN PEAK_UP PEAK_COUNT <<EOF
+$last
+EOF
+        PEAK_BUCKET=$b
+    fi
+    if [ "${PEAK_BUCKET:-}" = "$b" ]; then
+        [ "$PEAK_DOWN" -le "$d" ] || d=$PEAK_DOWN
+        [ "$PEAK_UP" -le "$u" ] || u=$PEAK_UP
+        n=$((n + PEAK_COUNT))
+    else
+        PEAK_FILE=
+        tail -n "$keep" "$file" > "$base" || return 0
+    fi
+    if { cat "$base" && printf '%s\t%s\t%s\t%s\n' "$b" "$d" "$u" "$n"; } > "$STATE_DIR/peaks.new" &&
+       mv -f "$STATE_DIR/peaks.new" "$file"; then
+        PEAK_FILE=$file; PEAK_KEEP=$keep; PEAK_BUCKET=$b
+        PEAK_DOWN=$d; PEAK_UP=$u; PEAK_COUNT=$n
+    fi
     return 0
 }
 
@@ -1451,6 +2265,7 @@ record_sample() {
     case "$d" in ''|*[!0-9]*) d= ;; esac
     case "$u" in ''|*[!0-9]*) u= ;; esac
     if [ -z "$d" ] || [ -z "$u" ]; then
+        [ "${CT_CONTIGUOUS:-0}" = 1 ] || return 0
         d=0; u=0
         if [ -s "$STATE_DIR/sample.tsv" ]; then
             { read -r d; read -r u; } < "$STATE_DIR/sample.tsv"
@@ -1514,24 +2329,100 @@ record_sample() {
 # well.  This is the same difference roll_hour archives, so nothing is counted
 # twice: what is already in the archive is subtracted out.  It lives in /tmp and
 # never touches the overlay, because it is written every round.
+# Collapse dual-stack addresses only with an unambiguous current MAC.
+# Never merge by hostname, and do not alter the address-keyed byte ledger.
+DEVICE_AWK='
+    function valid_mac(hw) {
+        return length(hw)==17 && hw!="00:00:00:00:00:00" &&
+            hw ~ /^[0-9a-f][02468ace](:[0-9a-f][0-9a-f])+$/
+    }
+'
+app_clients() {
+    # The current-hour and session leaders share the same address/MAC lookup,
+    # but only the hourly ranking subtracts the archived baseline.
+    [ -z "${2:-}" ] || printf '' > "$2" || return 1
+    awk -F'\t' -v prev="$1" -v devices="$STATE_DIR/devices.tsv" -v session="${2:-}" "$DEVICE_AWK"'
+        BEGIN {
+            while ((getline l < prev)>0) { split(l,f,"\t"); base[f[1],f[2]]=f[3]; have_base=1 }
+            close(prev)
+            while ((getline l < devices)>0)
+                if (split(l,f,"\t")==4 && f[1]!="" && valid_mac(f[2])) mac[f[1]]=f[2]
+            close(devices)
+        }
+        {
+            d=have_base ? $3-base[$1,$2] : $3+0
+            if (d<=0 && (session=="" || $3+0<=0)) next
+            key=$1 SUBSEP (($2 in mac)?mac[$2]:$2)
+            if (session!="" && have_base && $3+0>0) {
+                if (!(key in all_bytes)) all_count[$1]++
+                all_bytes[key]+=$3
+                if ($3+0>all_peak[key]) { all_peak[key]=$3+0; all_ip[key]=$2 }
+                if (all_bytes[key]>all_best[$1]) { all_best[$1]=all_bytes[key]; all_who[$1]=key }
+            }
+            if (d<=0) next
+            if (!(key in bytes)) count[$1]++
+            bytes[key]+=d
+            if (d>peak[key]) { peak[key]=d; ip[key]=$2 }
+            if (bytes[key]>best[$1]) { best[$1]=bytes[key]; who[$1]=key }
+        }
+        END {
+            for (app in count) {
+                printf "%s\t%.0f\t%.0f\t%s\n",app,count[app],best[app],ip[who[app]]
+                if (session!="" && !have_base) {
+                    printf "%s\t%.0f\t%.0f\t%s\n",app,count[app],best[app],ip[who[app]] > session
+                    wrote=1
+                }
+            }
+            for (app in all_count) {
+                printf "%s\t%.0f\t%.0f\t%s\n",app,all_count[app],all_best[app],all_ip[all_who[app]] > session
+                wrote=1
+            }
+            if (wrote && close(session)!=0) exit 1
+        }' "$STATE_DIR/ac.tsv" 2>/dev/null
+}
+
+# An RPC may read several files across a rollover. Keep the same
+# revision only while the archive and the live rows form one snapshot.
+history_write() {
+    local seq=0
+    if [ -f "$STATE_DIR/cur.seq" ]; then
+        read -r seq < "$STATE_DIR/cur.seq" || return 1
+        case "$seq" in ''|*[!0-9]*) return 1 ;; esac
+    fi
+    printf '%s\n' "$((seq + 1))" > "$STATE_DIR/cur.seq.new" || return 1
+    "$@" || return 1
+    mv -f "$STATE_DIR/cur.seq.new" "$STATE_DIR/cur.seq"
+}
+
 publish_current() {
+    [ ! -d "$STATE_DIR/arch/pending" ] || return 1
+    history_write write_current "$@"
+}
+
+# Both callers declare hr, shr, swd and swu locally. Read the WAN pair
+# through one descriptor and keep missing baselines at zero.
+read_hour_counters() {
+    hr=; shr=; swd=; swu=
+    [ ! -r "$STATE_DIR/router.tsv" ] || IFS= read -r hr < "$STATE_DIR/router.tsv" || :
+    [ ! -r "$1/router" ] || IFS= read -r shr < "$1/router" || :
+    if [ -r "$1/wan.snap" ]; then
+        { IFS= read -r swd || :; IFS= read -r swu || :; } < "$1/wan.snap" || :
+    fi
+    summary_uint "$hr" || hr=0
+    summary_uint "$shr" || shr=0
+    summary_uint "$swd" || swd=0
+    summary_uint "$swu" || swu=0
+}
+
+write_current() {
     local arch="$STATE_DIR/arch" hour hr shr wd wu swd swu dwd dwu
-    hour=$(date +%Y-%m-%dT%H 2>/dev/null)
-    [ -n "$hour" ] || return 0
+    hour=${1:-}
+    [ -n "$hour" ] || return 1
     mkdir -p "$arch" 2>/dev/null
 
-    # applications: totals.tsv is <name> up down, cur.apps is <name> down up
-    # (plus the busiest client, its bytes and the client count when ac.agg has
-    # them).  Without those three the hour in progress - which is the whole of
-    # what a range view has for the first hour after an install - could never
-    # name a client, so those columns stayed empty until the clock crossed the
-    # hour and roll_hour wrote the archived form of the same row.
-    #
-    # The client named here is the session's busiest for that application rather
-    # than strictly this hour's: ac.agg is a live aggregate with no time window.
-    # It is the same client that has dominated the hour in practice, and a name
-    # that is right in the ordinary case beats a dash that is always right.
-    awk -F'\t' -v snap="$arch/totals.tsv" -v agg="$STATE_DIR/ac.agg" '
+    # Compare each client against the prior hour before selecting the leader.
+    app_clients "$arch/ac.tsv" "${2:-}" > "$STATE_DIR/hour.agg" || return 1
+    awk -F'\t' -v snap="$arch/totals.tsv" -v agg="$STATE_DIR/hour.agg" '
         BEGIN {
             while ((getline l < snap) > 0) {
                 split(l, f, "\t"); su[f[1]] = f[2] + 0; sd[f[1]] = f[3] + 0
@@ -1552,32 +2443,25 @@ publish_current() {
                 else printf "%s\t%.0f\t%.0f\n", $1, d, u
             }
         }' "$STATE_DIR/totals.tsv" > "$STATE_DIR/cur.apps.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.apps.new" "$STATE_DIR/cur.apps"
+        && mv -f "$STATE_DIR/cur.apps.new" "$STATE_DIR/cur.apps" || return 1
 
-    # clients: acct.tsv is <ip> down up, and the page reads one figure per client
-    awk -F'\t' -v snap="$arch/acct.tsv" '
+    # Current and archived ranges use the same cumulative client ledger.
+    awk -F'\t' -v snap="$arch/clients.tsv" '
         BEGIN {
             while ((getline l < snap) > 0) {
-                split(l, f, "\t"); sd[f[1]] = f[2] + 0; su[f[1]] = f[3] + 0
+                split(l, f, "\t"); prev[f[1]]=f[2]+0
             }
             close(snap)
         }
-        {
-            d = $2 - sd[$1]; u = $3 - su[$1]
-            if (d < 0) d = 0
-            if (u < 0) u = 0
-            if (d + u > 0) printf "%s\t%.0f\n", $1, d + u
-        }' "$STATE_DIR/acct.tsv" > "$STATE_DIR/cur.clients.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.clients.new" "$STATE_DIR/cur.clients"
+        $2 > prev[$1] { printf "%s\t%.0f\n", $1, $2-prev[$1] }
+    ' "$STATE_DIR/clients.tsv" > "$STATE_DIR/cur.clients.new" 2>/dev/null \
+        && mv -f "$STATE_DIR/cur.clients.new" "$STATE_DIR/cur.clients" || return 1
 
     # the traffic the box itself carried, a single running number
-    hr=$(sed -n '1p' "$STATE_DIR/router.tsv" 2>/dev/null)
-    case "$hr" in ''|*[!0-9]*) hr=0 ;; esac
-    shr=$(sed -n '1p' "$arch/router" 2>/dev/null)
-    case "$shr" in ''|*[!0-9]*) shr=0 ;; esac
+    read_hour_counters "$arch"
     [ "$hr" -ge "$shr" ] || shr=0
     printf '%s\n' "$((hr - shr))" > "$STATE_DIR/cur.router.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.router.new" "$STATE_DIR/cur.router"
+        && mv -f "$STATE_DIR/cur.router.new" "$STATE_DIR/cur.router" || return 1
 
     # The hour in progress in the device counters, differenced against the same
     # snapshot roll_hour advances: this is what lets a range view total up the
@@ -1594,20 +2478,16 @@ publish_current() {
         { read -r wd; read -r wu; } < "$STATE_DIR/wan.tsv"
         case "$wd" in ''|*[!0-9]*) wd=0 ;; esac
         case "$wu" in ''|*[!0-9]*) wu=0 ;; esac
-        swd=$(sed -n '1p' "$arch/wan.snap" 2>/dev/null)
-        swu=$(sed -n '2p' "$arch/wan.snap" 2>/dev/null)
-        case "$swd" in ''|*[!0-9]*) swd=0 ;; esac
-        case "$swu" in ''|*[!0-9]*) swu=0 ;; esac
         dwd=$((wd - swd)); [ "$dwd" -ge 0 ] || dwd=0
         dwu=$((wu - swu)); [ "$dwu" -ge 0 ] || dwu=0
         printf '%s\n%s\n' "$dwd" "$dwu" > "$STATE_DIR/cur.iface.new" 2>/dev/null \
-            && mv -f "$STATE_DIR/cur.iface.new" "$STATE_DIR/cur.iface"
+            && mv -f "$STATE_DIR/cur.iface.new" "$STATE_DIR/cur.iface" || return 1
     else
-        rm -f "$STATE_DIR/cur.iface"
+        rm -f "$STATE_DIR/cur.iface" || return 1
     fi
 
     printf '%s\n' "$hour" > "$STATE_DIR/cur.hour.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/cur.hour.new" "$STATE_DIR/cur.hour"
+        && mv -f "$STATE_DIR/cur.hour.new" "$STATE_DIR/cur.hour" || return 1
     return 0
 }
 
@@ -1627,19 +2507,25 @@ publish_current() {
 # shown.  A counter that went backwards - the rules were rebuilt, or the state
 # directory was reset while the snapshot stayed on disk - is clamped to zero
 # rather than archived as a negative or a wrapped number.
-roll_hour() {
-    local hour now hr shr dhr n arch="$STATE_DIR/arch"
+finish_hour() {
+    python3 -BS "$SELF_DIR/hourly.py" "$STATE_DIR" "$CFG_DATADIR" "$1" "$CFG_RETENTION" || return 1
+    rm -rf "$STATE_DIR/arch/staging"
+}
+
+roll_hour() { history_write archive_hour "$@"; }
+
+archive_hour() {
+    local hour now hr shr dhr n arch="$STATE_DIR/arch" stage="$STATE_DIR/arch/staging"
+    [ ! -d "$arch/pending" ] || { finish_hour recover || return 1; }
+    hour=${1:-}
+    now=${2:-}
+    [ -n "$hour" ] && [ -n "$now" ] || return 1
+    mkdir -p "$stage" || return 1
     local wd wu swd swu dwd dwu
-    now=$(date +%s 2>/dev/null || echo 0)
-    hour=$(date +%Y-%m-%dT%H 2>/dev/null)
-    [ -n "$hour" ] || hour="h$now"
     mkdir -p "$arch" 2>/dev/null
 
     # router.tsv is a single running total, so a plain subtraction is the delta.
-    hr=$(sed -n '1p' "$STATE_DIR/router.tsv" 2>/dev/null)
-    case "$hr" in ''|*[!0-9]*) hr=0 ;; esac
-    shr=$(sed -n '1p' "$arch/router" 2>/dev/null)
-    case "$shr" in ''|*[!0-9]*) shr=0 ;; esac
+    read_hour_counters "$arch"
     dhr=$((hr - shr))
     [ "$dhr" -ge 0 ] || dhr=0
 
@@ -1661,10 +2547,6 @@ roll_hour() {
     fi
     case "$wd" in ''|*[!0-9]*) wd=0 ;; esac
     case "$wu" in ''|*[!0-9]*) wu=0 ;; esac
-    swd=$(sed -n '1p' "$arch/wan.snap" 2>/dev/null)
-    swu=$(sed -n '2p' "$arch/wan.snap" 2>/dev/null)
-    case "$swd" in ''|*[!0-9]*) swd=0 ;; esac
-    case "$swu" in ''|*[!0-9]*) swu=0 ;; esac
     dwd=$((wd - swd))
     [ "$dwd" -ge 0 ] || dwd=0
     dwu=$((wu - swu))
@@ -1677,10 +2559,8 @@ roll_hour() {
     # therefore written in the opposite order here on purpose: copying them
     # straight across swaps download and upload in the hourly view.
     #
-    # One throughput point per hour, for the week-long view.  The app rows are
-    # the classified client traffic and the router total is what the box itself
-    # carried; together they are the hour.  The client rows are a breakdown of
-    # the app rows, so adding those as well would count the same bytes twice.
+    # The week view uses the same WAN delta as the archived interface.
+    # Only fall back to attributed traffic when no interface was measured.
     # Stored as a point rather than aggregated from hourly.tsv on demand, because
     # that file keys hours by a timestamp string, and turning "2026-09-16T16"
     # back into an epoch needs a date parser the week view should not depend on.
@@ -1688,7 +2568,8 @@ roll_hour() {
     # A row with no traffic this hour is left out rather than archived as a zero:
     # the hour is reconstructed by summing what is there, and a name that was
     # idle for an hour does not need a line saying so.
-    : > "$arch/point"
+    : > "$arch/point" || return 1
+    : > "$stage/hourly.tsv" || return 1
     awk -F'\t' -v h="$hour" -v snap="$arch/totals.tsv" -v rt="$dhr" \
         -v t="$now" -v pt="$arch/point" '
         BEGIN {
@@ -1707,39 +2588,15 @@ roll_hour() {
             td += d; tu += u
         }
         END { printf "%s\t%.0f\t%.0f\n", t, td + rt, tu > pt }
-    ' "$STATE_DIR/totals.tsv" >> "$CFG_DATADIR/hourly.tsv"
-    cat "$arch/point" >> "$CFG_DATADIR/series1h.tsv" 2>/dev/null
-    n=$(wc -l < "$CFG_DATADIR/series1h.tsv" 2>/dev/null || echo 0)
-    if [ "$n" -gt "$SERIES1H_MAX" ]; then
-        tail -n "$SERIES1H_MAX" "$CFG_DATADIR/series1h.tsv" > "$CFG_DATADIR/.series1h.new" 2>/dev/null \
-            && mv -f "$CFG_DATADIR/.series1h.new" "$CFG_DATADIR/series1h.tsv"
+    ' "$STATE_DIR/totals.tsv" >> "$stage/hourly.tsv" || return 1
+    if [ "$dwd" -gt 0 ] || [ "$dwu" -gt 0 ] ||
+       { [ -n "${WAN_IF:-}" ] && [ -s "$STATE_DIR/wan.tsv" ]; }; then
+        printf '%s\t%s\t%s\n' "$now" "$dwd" "$dwu" > "$stage/series1h.tsv" || return 1
+    else
+        cat "$arch/point" > "$stage/series1h.tsv" 2>/dev/null || return 1
     fi
-
-    # Clients.  With the per-host counters running, acct.tsv is the same kind of
-    # running total as totals.tsv and is differenced the same way - clients.tsv
-    # is only its rendering for the live table, and re-differencing that would
-    # compare a derived file with itself.  Without the counters, the conntrack
-    # column in clients.tsv is all there is.
-    if [ -s "$STATE_DIR/acct.tsv" ]; then
-        awk -F'\t' -v h="$hour" -v snap="$arch/acct.tsv" '
-            BEGIN {
-                while ((getline l < snap) > 0) {
-                    split(l, f, "\t")
-                    sd[f[1]] = f[2] + 0; su[f[1]] = f[3] + 0
-                }
-                close(snap)
-            }
-            {
-                d = $2 - sd[$1]; u = $3 - su[$1]
-                if (d < 0) d = 0
-                if (u < 0) u = 0
-                if (d + u <= 0) next
-                # the reader of these rows only ever uses the down column, so the
-                # two directions go there as one figure
-                printf "%s\tclient\t%s\t%.0f\t0\n", h, $1, d + u
-            }
-        ' "$STATE_DIR/acct.tsv" >> "$CFG_DATADIR/hourly.tsv"
-    elif [ -s "$STATE_DIR/clients.tsv" ]; then
+    # clients.tsv covers both counter sources, including mid-hour switches.
+    if [ -s "$STATE_DIR/clients.tsv" ]; then
         awk -F'\t' -v h="$hour" -v snap="$arch/clients.tsv" '
             BEGIN {
                 while ((getline l < snap) > 0) { split(l, f, "\t"); sb[f[1]] = f[2] + 0 }
@@ -1750,31 +2607,16 @@ roll_hour() {
                 if (b < 0) b = 0
                 if (b > 0) printf "%s\tclient\t%s\t%.0f\t0\n", h, $1, b
             }
-        ' "$STATE_DIR/clients.tsv" >> "$CFG_DATADIR/hourly.tsv"
+        ' "$STATE_DIR/clients.tsv" >> "$stage/hourly.tsv" || return 1
     fi
 
-    # The busiest client of each application, so a range view can name it.  The
-    # archive holds app rows and client rows but not the correlation between
-    # them, which is why every per-application client column was a dash in a
-    # range and only the session view could fill it.  ac.agg is where the
-    # collector already keeps that correlation: <app> <count> <bytes> <client>.
-    # The client is stored as the address it is; the page turns it into a device
-    # name from the live summary, which carries the lease names anyway.
-    #
-    # This deliberately sits outside the branch above.  ac.agg comes from ac.tsv,
-    # which is written from the flow log on every poll whichever layer produced
-    # the client totals, so the correlation exists in both counter modes.  Inside
-    # the elif it was reachable only when acct.tsv was empty - that is, only when
-    # the nft counters were off - so on a router running them no archived hour
-    # ever carried a busiest client and every range view showed a dash.
-    if [ -s "$STATE_DIR/ac.agg" ]; then
-        awk -F'\t' -v h="$hour" '
-            $1 != "" && $4 != "" { printf "%s\tapptop\t%s\t%s\t%.0f\t%.0f\n", h, $1, $4, $3 + 0, $2 + 0 }
-        ' "$STATE_DIR/ac.agg" >> "$CFG_DATADIR/hourly.tsv"
-    fi
+    app_clients "$arch/ac.tsv" > "$arch/hour.agg" || return 1
+    awk -F'\t' -v h="$hour" '
+        $1 != "" && $4 != "" { printf "%s\tapptop\t%s\t%s\t%.0f\t%.0f\n", h, $1, $4, $3 + 0, $2 + 0 }
+    ' "$arch/hour.agg" >> "$stage/hourly.tsv" || return 1
 
     if [ "$dhr" -gt 0 ]; then
-        printf '%s\trouter\tproxy\t%s\t0\n' "$hour" "$dhr" >> "$CFG_DATADIR/hourly.tsv"
+        printf '%s\trouter\tproxy\t%s\t0\n' "$hour" "$dhr" >> "$stage/hourly.tsv" || return 1
     fi
 
     # The interface counters for this hour, as one more kind of row.  The name
@@ -1785,82 +2627,129 @@ roll_hour() {
     # how the router row above keeps a repeated roll of the same hour from
     # archiving the same bytes twice.
     if [ "$dwd" -gt 0 ] || [ "$dwu" -gt 0 ]; then
-        printf '%s\twan\t-\t%s\t%s\n' "$hour" "$dwd" "$dwu" >> "$CFG_DATADIR/hourly.tsv"
+        printf '%s\twan\t-\t%s\t%s\n' "$hour" "$dwd" "$dwu" >> "$stage/hourly.tsv" || return 1
     fi
 
-    # The snapshot is taken after the history has been appended, so a failure to
-    # write cannot also lose the bytes it was about to record.
-    cp -f "$STATE_DIR/totals.tsv"  "$arch/totals.tsv"  2>/dev/null
-    cp -f "$STATE_DIR/acct.tsv"    "$arch/acct.tsv"    2>/dev/null
-    cp -f "$STATE_DIR/clients.tsv" "$arch/clients.tsv" 2>/dev/null
-    printf '%s\n' "$hr" > "$arch/router" 2>/dev/null
-    printf '%s\n%s\n' "$wd" "$wu" > "$arch/wan.snap" 2>/dev/null
+    printf '%s\n' "$hr" > "$stage/router" || return 1
+    printf '%s\n%s\n' "$wd" "$wu" > "$stage/wan.snap" || return 1
+    printf '%s\n' "$hour" > "$stage/hour" || return 1
+    finish_hour prepare || return 1
 
-    prune_hourly
-    prune_dnsmap
-    printf '%s\n' "$hour" > "$STATE_DIR/hour"
+    n=$(wc -l < "$CFG_DATADIR/series1h.tsv" 2>/dev/null || echo 0)
+    if [ "$n" -gt "$SERIES1H_MAX" ]; then
+        tail -n "$SERIES1H_MAX" "$CFG_DATADIR/series1h.tsv" > "$CFG_DATADIR/.series1h.new" 2>/dev/null \
+            && mv -f "$CFG_DATADIR/.series1h.new" "$CFG_DATADIR/series1h.tsv"
+    fi
+
     log "hourly bucket $hour written"
-}
-
-# Bound the (client, host, ip) map.  It only grows while the box is up, and
-# classify() reads it on every poll, so a busy network would slowly make every
-# poll more expensive.  Names already resolved live in namemap.tsv and survive
-# this, so a pruned entry degrades to "no DNS answer" for that address only.
-prune_dnsmap() {
-    local max=$CFG_DNSMAP_MAX n
-    [ "$max" -gt 0 ] || return 0
-    n=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
-    [ "$n" -gt "$max" ] || return 0
-    tail -n "$max" "$STATE_DIR/dnsmap.tsv" > "$STATE_DIR/dnsmap.new" 2>/dev/null \
-        && mv -f "$STATE_DIR/dnsmap.new" "$STATE_DIR/dnsmap.tsv"
-    # byte offsets into the file are meaningless after a rewrite
-    printf '0\n' > "$STATE_DIR/nmoff"
-    log "dnsmap pruned: $n -> $max entries"
-}
-
-# Keep only the newest $CFG_RETENTION*24 distinct hours.
-prune_hourly() {
-    local keep=$((CFG_RETENTION * 24))
-    [ "$keep" -gt 0 ] || return 0
-    awk -F'\t' -v keep="$keep" '
-        { hours[$1] = 1 }
-        END {
-            n = 0
-            for (h in hours) order[n++] = h
-            # insertion sort: the number of distinct hours is small
-            for (i = 1; i < n; i++) {
-                v = order[i]; j = i - 1
-                while (j >= 0 && order[j] > v) { order[j+1] = order[j]; j-- }
-                order[j+1] = v
-            }
-            cutoff = ""
-            if (n > keep) cutoff = order[n - keep]
-            for (h in hours) if (cutoff != "" && h < cutoff) drop[h] = 1
-            for (h in drop) print h
-        }' "$CFG_DATADIR/hourly.tsv" > "$CFG_DATADIR/.drop" 2>/dev/null
-    if [ -s "$CFG_DATADIR/.drop" ]; then
-        awk -F'\t' 'NR == FNR { drop[$1] = 1; next } !($1 in drop)' \
-            "$CFG_DATADIR/.drop" "$CFG_DATADIR/hourly.tsv" > "$CFG_DATADIR/.hourly.new" \
-            && mv -f "$CFG_DATADIR/.hourly.new" "$CFG_DATADIR/hourly.tsv"
-    fi
-    rm -f "$CFG_DATADIR/.drop"
+    return 0
 }
 
 # ---------------------------------------------------------------- snapshot for rpcd
-json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+# Most timestamps and option labels contain no JSON escape characters.
+# Keep simple strings on the shell path and sanitize control characters
+# before escaping quotes and backslashes in unusual labels.
+json_escape() {
+    local value="$1"
+    case "$value" in
+        *[[:cntrl:]]*) value=$(printf '%s' "$value" | LC_ALL=C tr '[:cntrl:]' ' ') ;;
+    esac
+    case "$value" in
+        *\\*|*'"'*) printf '%s' "$value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' ;;
+        *) printf '%s' "$value" ;;
+    esac
+}
+
+summary_self() {
+    local input="$1" IFS=' ' n=0 addr
+    # Ordinary address labels have no shell wildcard or JSON escape characters.
+    # Normalize unusual configured input before writing a JSON string.
+    case "$input" in
+        *[!0123456789abcdefABCDEF:.\ ]*)
+            printf '%s' "$input" | tr ' ' '\n' | grep -v '^$' | head -4 | LC_ALL=C tr '[:cntrl:]' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+            ;;
+        *)
+            # The character whitelist makes word splitting safe (no glob).
+            for addr in $input; do
+                [ "$n" -lt 4 ] || break
+                [ "$n" -eq 0 ] || printf ' '
+                printf '%s' "$addr"
+                n=$((n + 1))
+            done
+            ;;
+    esac
+    return 0
+}
+
+# Unquoted JSON counters must be canonical. Reject oversized values before
+# passing them to a numeric conversion or to the browser.
+summary_uint() {
+    case "$1" in ''|0?*|*[!0-9]*) return 1 ;; esac
+    [ "${#1}" -le 20 ]
+}
+
+SUMMARY_AWK='
+    function amount(v) { return length(v)<=20 && v ~ /^[0-9]+$/ }
+    function label(s,    escaped) {
+        if (s !~ /[[:cntrl:]"\\]/) return s
+        gsub(/[[:cntrl:]]/, " ", s)
+        while (match(s,/["\\]/)) {
+            escaped=escaped substr(s,1,RSTART-1) "\\" substr(s,RSTART,1)
+            s=substr(s,RSTART+1)
+        }
+        return escaped s
+    }
+'
+
+# Only reuse the aggregation made by a successful publish in this call.
+# Pending rollovers and failed writes must still get a fresh session summary.
+publish_round() {
+    local agg=
+    if [ -n "$2" ] && publish_current "$2" "$STATE_DIR/ac.agg"; then
+        agg="$STATE_DIR/ac.agg"
+    fi
+    write_summary "$1" "$2" "$agg"
+}
 
 write_summary() {
-    local hour flows dnsmap wd wu
-    hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
+    local stamp hour flows dnsmap wd wu coverage pending rounds router
+    local totals="$STATE_DIR/totals.tsv" acagg="${3:-}"
+    [ -f "$totals" ] && [ -r "$totals" ] || totals=/dev/null
+    if [ "$#" -eq 0 ]; then
+        sample_clock
+        stamp=$SAMPLE_AT; hour=$SAMPLE_HOUR
+    else
+        stamp=$1; hour=${2:-}
+        summary_uint "$stamp" || stamp=0
+    fi
+    pending=; rounds=; router=
+    [ ! -r "$STATE_DIR/pending" ] || IFS= read -r pending < "$STATE_DIR/pending" || :
+    [ ! -r "$STATE_DIR/rounds" ] || IFS= read -r rounds < "$STATE_DIR/rounds" || :
+    [ ! -r "$STATE_DIR/router.tsv" ] || IFS= read -r router < "$STATE_DIR/router.tsv" || :
+    summary_uint "$pending" || pending=0
+    summary_uint "$rounds" || rounds=0
+    summary_uint "$router" || router=0
     # wc -l, not "grep -c . || echo 0": an empty file makes grep print 0 *and*
     # exit non-zero, so the fallback would append a second 0 and the "field":
     # value would end up spanning two lines, which is not valid JSON.
-    flows=$(wc -l < "$STATE_DIR/flow.state" 2>/dev/null || echo 0)
-    dnsmap=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null || echo 0)
+    flows=${ROUND_FLOW_LINES:-}
+    summary_uint "$flows" || flows=$(wc -l < "$STATE_DIR/flow.state" 2>/dev/null) || flows=0
+    summary_uint "$flows" || flows=0
+    dnsmap=${ROUND_DNS_LINES:-}
+    summary_uint "$dnsmap" || dnsmap=$(wc -l < "$STATE_DIR/dnsmap.tsv" 2>/dev/null) || dnsmap=0
+    summary_uint "$dnsmap" || dnsmap=0
+
+    coverage=observed
+    if [ "$ACCT_ON" != 1 ] && [ "${CLIENT_CT_OK:-0}" != 1 ]; then
+        coverage=unavailable
+    elif [ "${CLIENT_LIMITED:-0}" = 1 ]; then
+        coverage=limited
+    fi
 
     {
-        printf '{"collected_at":%s,"interval":%s,"hour":"%s","flows":%s,"dnsmap_lines":%s,' \
-            "$(date +%s 2>/dev/null || echo 0)" "$CFG_INTERVAL" "$(json_escape "$hour")" "$flows" "$dnsmap"
+        printf '{"collected_at":%s,"interval":%s,"hour":"' "$stamp" "$CFG_INTERVAL"
+        json_escape "$hour"
+        printf '","flows":%s,"dnsmap_lines":%s,' "$flows" "$dnsmap"
         # Collector metadata, at the top level of the snapshot because that is
         # where the page reads it from: which build is running, whether the
         # per-host counters are behind the client totals, how many host names are
@@ -1868,6 +2757,7 @@ write_summary() {
         # not totals and must not be nested inside "totals", or the page would
         # silently render none of them.
         printf '"version":"%s"' "$COLLECTOR_VERSION"
+        printf ',"identification":"%s","evidence":%s' "$CFG_MODE" "$IDENTITY"
         printf ',"acct":%s' "$ACCT_ON"
         # Forcing the nft counters on a router that offloads is the one
         # combination that undercounts silently, so the page is told to say so
@@ -1876,10 +2766,16 @@ write_summary() {
         [ "$ACCT_ON" = "1" ] && [ "$ACCT_OFFLOAD" = "1" ] && printf ',"acct_offload":1'
         if [ "$ACCT_ON" = "1" ]; then
             printf ',"accounted":{'
-            awk -F'\t' '{ d += $2; u += $3 } END { printf "\"down\":%.0f,\"up\":%.0f}", d + 0, u + 0 }' \
+            awk -F'\t' "$SUMMARY_AWK"'amount($2) && amount($3) { d += $2; u += $3 } END { printf "\"down\":%.0f,\"up\":%.0f}", d + 0, u + 0 }' \
                 "$STATE_DIR/acct.tsv" 2>/dev/null || printf '"down":0,"up":0}'
         fi
-        [ -s "$STATE_DIR/acct.off" ] && printf ',"acct_error":"%s"' "$(json_escape "$(sed -n '1p' "$STATE_DIR/acct.off")")"
+        if [ -s "$STATE_DIR/acct.off" ]; then
+            local acct_reason=
+            IFS= read -r acct_reason < "$STATE_DIR/acct.off" 2>/dev/null || :
+            printf ',"acct_error":"'
+            json_escape "$acct_reason"
+            printf '"'
+        fi
         # The total the box actually carried, read from the WAN device's own
         # counters.  Published beside the attribution instead of folded into it,
         # because the two answer different questions: this is how much traffic
@@ -1893,9 +2789,11 @@ write_summary() {
         if [ -n "$WAN_IF" ] && [ -s "$STATE_DIR/wan.tsv" ]; then
             wd=0; wu=0
             { read -r wd; read -r wu; } < "$STATE_DIR/wan.tsv"
-            case "$wd" in ''|*[!0-9]*) wd=0 ;; esac
-            case "$wu" in ''|*[!0-9]*) wu=0 ;; esac
-            printf ',"iface":{"dev":"%s","down":%s,"up":%s}' "$(json_escape "$WAN_IF")" "$wd" "$wu"
+            summary_uint "$wd" || wd=0
+            summary_uint "$wu" || wu=0
+            printf ',"iface":{"dev":"'
+            json_escape "$WAN_IF"
+            printf '","down":%s,"up":%s}' "$wd" "$wu"
         fi
         # Whether the firewall offloads, always published: the attribution is
         # partial when it does, and the page has to be able to say so even in the
@@ -1903,96 +2801,109 @@ write_summary() {
         # being the layer being reported.
         [ -z "$ALERT_SAMPLE" ] || printf ',"alerts":%s' "$ALERT_SAMPLE"
         printf ',"offload":%s' "$ACCT_OFFLOAD"
-        printf ',"pending":%s' "$(sed -n '1p' "$STATE_DIR/pending" 2>/dev/null || echo 0)"
-        printf ',"rounds":%s' "$(sed -n '1p' "$STATE_DIR/rounds" 2>/dev/null || echo 0)"
+        printf ',"pending":%s' "$pending"
+        printf ',"rounds":%s' "$rounds"
         # which addresses count as the box itself: shown by the page, and the
         # first thing to look at when a client list seems to have the box in it
-        printf ',"self":"%s"' "$(printf '%s' "$CFG_SELF" | tr ' ' '\n' | grep -v '^$' | head -4 | tr '\n' ' ' | sed -e 's/ *$//' -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
-        # Per-application client breakdown, rebuilt with every snapshot: how
-        # many devices used an application, and which one carried most of it.
-        # The output is redirected explicitly so it does not land in the
-        # snapshot being assembled around it.
-        awk -F'\t' '
-            { sum[$1] += $3; cnt[$1] += 1
-              if ($3 > best[$1]) { best[$1] = $3; who[$1] = $2 } }
-            END { for (k in sum) printf "%s\t%.0f\t%.0f\t%s\n", k, cnt[k], best[k], who[k] }
-        ' "$STATE_DIR/ac.tsv" 2>/dev/null > "$STATE_DIR/ac.agg"
-
-        printf ',"querylog":"%s","apps":[' "$(json_escape "$CFG_QUERYLOG")"
-        # The heaviest N applications are picked inside awk instead of by a
-        # "sort | head | awk" pipeline: the table is small but the pipeline cost
-        # three processes on every snapshot, and a snapshot is written on every
-        # poll.  A partial selection sort over N is a few thousand comparisons.
-        awk -F'\t' -v acagg="$STATE_DIR/ac.agg" -v leases="${TRAFFIC_LEASES:-/tmp/dhcp.leases}" \
-            -v top="$CFG_TOP_APPS" '
+        printf ',"self":"'
+        summary_self "$CFG_SELF"
+        printf '"'
+        if [ -z "$acagg" ]; then
+            acagg="$STATE_DIR/ac.agg"
+            app_clients /dev/null > "$acagg" || acagg=/dev/null
+        fi
+        printf ',"querylog":"'
+        json_escape "$CFG_QUERYLOG"
+        printf '"'
+        # Preserve the previous selection order, including ties. Index the
+        # maximum in each block so large catalogues need no full rescan per row.
+        awk -F'\t' -v acagg="$acagg" -v leases="$STATE_DIR/devices.tsv" \
+            -v top="$CFG_TOP_APPS" -v client_top="$CFG_TOP_CLIENTS" \
+            -v clients="$STATE_DIR/clients.tsv" -v coverage="$coverage" -v counters="$STATE_DIR/stat.tsv" "$SUMMARY_AWK$DEVICE_AWK"'
+          function best_in(first,last,    p,best) {
+              best=first
+              for (p=first+1;p<=last;p++) if (val[p]>val[best]) best=p
+              return best
+          }
           BEGIN {
               while ((getline l < acagg) > 0) {
                   split(l, f, "\t")
-                  if (f[1] == "") continue
+                  if (f[1] == "" || !amount(f[2]) || !amount(f[3])) continue
                   acn[f[1]] = f[2] + 0; acb[f[1]] = f[3] + 0; act[f[1]] = f[4]
               }
               close(acagg)
-              # a DHCP lease turns a bare address into something readable
+              # Use the same verified identity snapshot for both lists.
               while ((getline l < leases) > 0) {
-                  split(l, f, " ")
-                  if (f[3] != "" && f[4] != "") {
-                      nm = f[4]; gsub(/[^A-Za-z0-9._-]/, "_", nm); lname[f[3]] = nm
-                  }
+                  if (split(l,f,"\t")!=4 || f[1]=="" || !valid_mac(f[2])) continue
+                  lname[f[1]]=f[3]
+                  mac[f[1]]=f[2]
               }
               close(leases)
+              # Keep billing address-keyed. Merge verified dual-stack devices
+              # for display only and retain the busiest address as the label.
+              while ((rc=getline l < clients) > 0) {
+                  split(l,f,"\t")
+                  if (!f[1] || !amount(f[2])) { invalid=1; break }
+                  id=(f[1] in mac)?mac[f[1]]:f[1]
+                  total[id]+=f[2]; bytes+=f[2]
+                  if (f[2]+0>peak[id]) { primary[id]=f[1]; peak[id]=f[2]+0 }
+              }
+              close(clients)
+              if (rc<0 || !amount(sprintf("%.0f",bytes+0))) invalid=1
+              if (!invalid) for (id in total) if (total[id]>0) {
+                  nc++; cip[nc]=primary[id]; cby[nc]=total[id]
+              }
+              printf ",\"client_coverage\":\"%s\",\"apps\":[",(invalid?"unavailable":coverage)
               # The names below are not applications at all.  They are the last
               # resort of the attribution - what the protocol and port alone said
               # about a flow whose destination never got a name - and together they
               # carried about a third of the attributed traffic.  Listed among the
               # applications they read as if an app called "SSL/TLS" had been used,
               # so the page is told which of these rows are protocol buckets.
-              npb = split("SSL/TLS QUIC HTTP DNS STUN RTSP Email ICMP Other", pbl, " ")
+              npb = split("SSL/TLS QUIC HTTP DNS STUN RTSP RTMP Email ICMP SSH Telnet FTP RDP SMB MQTT RADIUS SIP L2TP PPTP IPSec MSSQL MySQL PostgreSQL Redis NTP SNMP DHCP Other", pbl, " ")
               for (pi = 1; pi <= npb; pi++) proto[pbl[pi]] = 1
               n = 0
           }
           {
+              if ($1=="" || !amount($2) || !amount($3)) next
               t = $2 + $3
+              total_up += $2; total_down += $3
+              if ($1=="Other") other += t
               if (t <= 0) next
               n++; key[n] = $1; val[n] = t; upv[n] = $2; dnv[n] = $3
           }
           END {
               k = (n < top) ? n : top
+              width = (n > 96 && k > 4) ? 32 : n
+              if (width && width<n) {
+                  for (b=width+1;b<=n;b+=width)
+                      winner[b]=best_in(b,(b+width-1<n ? b+width-1 : n))
+              }
               for (i = 1; i <= k; i++) {
-                  m = i
-                  for (j = i + 1; j <= n; j++) if (val[j] > val[m]) m = j
+                  end = (int((i-1)/width)+1)*width
+                  m = best_in(i,(end<n ? end : n))
+                  for (b=end+1;b<=n;b+=width)
+                      if (val[winner[b]] > val[m]) m = winner[b]
                   if (m != i) {
                       tv = val[i]; val[i] = val[m]; val[m] = tv
                       tk = key[i]; key[i] = key[m]; key[m] = tk
                       tu = upv[i]; upv[i] = upv[m]; upv[m] = tu
                       td = dnv[i]; dnv[i] = dnv[m]; dnv[m] = td
+                      if (m>end) {
+                          b=int((m-1)/width)*width+1
+                          winner[b]=best_in(b,(b+width-1<n ? b+width-1 : n))
+                      }
                   }
                   who = act[key[i]]; wb = acb[key[i]]
                   disp = (who in lname) ? lname[who] : who
                   if (i > 1) printf ","
                   printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f,\"clients\":%.0f,\"top\":\"%s\",\"top_bytes\":%.0f%s}",
-                         key[i], dnv[i], upv[i], acn[key[i]], disp, wb, (key[i] in proto) ? ",\"proto\":1" : ""
+                         label(key[i]), dnv[i], upv[i], acn[key[i]], label(disp), wb, (key[i] in proto) ? ",\"proto\":1" : ""
               }
-          }' "$STATE_DIR/totals.tsv" 2>/dev/null
-        printf '],"clients":['
-        # same trick for the busiest clients
-        awk -F'\t' -v leases="${TRAFFIC_LEASES:-/tmp/dhcp.leases}" -v top="$CFG_TOP_CLIENTS" '
-          BEGIN {
-              while ((getline l < leases) > 0) {
-                  split(l, f, " ")
-                  if (f[3] != "" && f[4] != "") {
-                      nm = f[4]; gsub(/[^A-Za-z0-9._-]/, "_", nm); lname[f[3]] = nm
-                  }
-              }
-              close(leases)
-              n = 0
-          }
-          {
-              b = $2 + 0
-              if (b <= 0) next
-              n++; cip[n] = $1; cby[n] = b
-          }
-          END {
-              k = (n < top) ? n : top
+              # Reuse the same device names and validated application totals.
+              printf "],\"clients\":["
+              n = nc+0
+              k = (n < client_top) ? n : client_top
               for (i = 1; i <= k; i++) {
                   m = i
                   for (j = i + 1; j <= n; j++) if (cby[j] > cby[m]) m = j
@@ -2000,28 +2911,19 @@ write_summary() {
                                 ti = cip[i]; cip[i] = cip[m]; cip[m] = ti }
                   disp = (cip[i] in lname) ? lname[cip[i]] : cip[i]
                   if (i > 1) printf ","
-                  printf "{\"ip\":\"%s\",\"name\":\"%s\",\"bytes\":%.0f}", cip[i], disp, cby[i]
+                  printf "{\"ip\":\"%s\",\"name\":\"%s\",\"bytes\":%.0f}", label(cip[i]), label(disp), cby[i]
               }
-          }' "$STATE_DIR/clients.tsv" 2>/dev/null
-        printf '],"totals":{'
-        awk -F'\t' -v clients="$STATE_DIR/clients.tsv" '
-            BEGIN {
-                while ((getline l < clients) > 0) {
-                    split(l, f, "\t"); client_bytes += f[2] + 0
-                }
-                close(clients)
-            }
-            {
-            up += $2; down += $3
-            if ($1 == "Other") ou += $2 + $3
-        } END {
-            printf "\"down\":%.0f,\"up\":%.0f,\"other\":%.0f,\"client_bytes\":%.0f", down, up, ou, client_bytes
-        }' "$STATE_DIR/totals.tsv" 2>/dev/null
-        printf ',"router":%s' "$(cat "$STATE_DIR/router.tsv" 2>/dev/null || echo 0)"
-        printf ',"client_count":%s' "$(wc -l < "$STATE_DIR/clients.tsv" 2>/dev/null || echo 0)"
-        # stat.tsv: <named via same client> <named via any client> <bucket> <other>
-        awk -F'\t' '{ printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", $1, $2, $3, $4 }' \
-            "$STATE_DIR/stat.tsv" 2>/dev/null
+              printf "],\"totals\":{\"down\":%.0f,\"up\":%.0f,\"other\":%.0f",total_down,total_up,other
+              # Legacy files may contain just one zero on the first line.
+              if ((getline l < counters)>0) {
+                  split(l,counts,"\t")
+                  for (i=1;i<=4;i++) if (!amount(counts[i])) counts[i]=0
+                  printf ",\"exact\":%.0f,\"any\":%.0f,\"bucket\":%.0f,\"residual\":%.0f", counts[1],counts[2],counts[3],counts[4]
+              }
+              close(counters)
+              if (!invalid) printf ",\"client_bytes\":%.0f,\"client_count\":%d",bytes+0,nc+0
+          }' "$totals" 2>/dev/null || return 1
+        printf ',"router":%s' "$router"
         printf '}}\n'
     } > "$STATE_DIR/summary.json.new" 2>/dev/null \
         && mv -f "$STATE_DIR/summary.json.new" "$STATE_DIR/summary.json"
@@ -2031,9 +2933,42 @@ write_summary() {
 run() {
     load_config
     [ "$CFG_ENABLED" = "1" ] || { log "disabled by uci"; return 0; }
+    # The lock belongs to the shell open file description. A second
+    # collector cannot reset a live scan claim or promote a second hour.
+    mkdir -p "$STATE_DIR" || return 1
+    exec 9>>"$STATE_DIR/collector.lock"
+    # A live writer (including an orphaned archive commit) keeps the
+    # lock. Give short-lived helpers a bounded interval to exit on reload.
+    python3 -BS "$SELF_DIR/hourly.py" lock || return 1
+    WORKER_PID=; WORKER_DIR=; NATIVE_MODE=compare; NATIVE_SKIP=0
+    clear_native
+    trap 'worker_stop' EXIT
+    trap 'exit 0' TERM INT
+    collect_rounds
+}
+
+# Read the wall clock once. Both date forms below only format that fixed
+# epoch, even if the process is descheduled across a local hour boundary.
+sample_clock() {
+    SAMPLE_HOUR=
+    SAMPLE_AT=$(date +%s 2>/dev/null) || SAMPLE_AT=0
+    if ! summary_uint "$SAMPLE_AT" || [ "$SAMPLE_AT" = 0 ]; then
+        SAMPLE_AT=0
+        return 0
+    fi
+    # Some date implementations require options before the format.
+    SAMPLE_HOUR=$(date +%Y-%m-%dT%H -d "@$SAMPLE_AT" 2>/dev/null ||
+                  date -d "@$SAMPLE_AT" +%Y-%m-%dT%H 2>/dev/null) || SAMPLE_HOUR=
+}
+
+collect_rounds() {
     init_state
-    auto_purge
-    log "started: interval=${CFG_INTERVAL}s lan4=$CFG_LAN4 lan6=$CFG_LAN6 querylog=$CFG_QUERYLOG"
+    rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state" "$STATE_DIR/window.tsv"
+    identification_mode
+    sample_clock
+    check_month || return 1
+    [ -d "$STATE_DIR/arch/pending" ] || auto_purge
+    log "started: interval=${CFG_INTERVAL}s lan4=$CFG_LAN4 lan6=$CFG_LAN6"
 
     # Publish a snapshot before doing any real work, so that the page reflects
     # the collector starting rather than staying empty until the first round
@@ -2041,22 +2976,36 @@ run() {
     # the service is not running.  Without it, a collector that starts and then
     # stalls in its first round looks identical to one that never started, which
     # is the state that is hardest to tell apart from the outside.
-    account_clients
+    # Only consume nft counters after poll_ct. Consuming the recovery
+    # baseline here would leave the first poll without a client delta.
     # The interface counters are read before anything publishes a snapshot, so
     # that even the very first one carries the total the box really carried
     # rather than an empty one the page would have to explain.
     iface_account
     publish_live_env
-    publish_current
-    write_summary
+    if [ -n "$SAMPLE_HOUR" ]; then
+        [ -f "$STATE_DIR/hour" ] || printf '%s\n' "$SAMPLE_HOUR" > "$STATE_DIR/hour"
+    fi
+    publish_round "$SAMPLE_AT" "$SAMPLE_HOUR"
 
-    local hour last_hour now
-    last_hour=$(cat "$STATE_DIR/hour" 2>/dev/null)
+    local hour last_hour now retry=0
+    # A reload continues the same state. Restarting this counter at 1
+    # makes a completed scan indistinguishable from an older snapshot.
+    read -r ROUNDS < "$STATE_DIR/rounds" || ROUNDS=0
+    case "$ROUNDS" in ''|0*|*[!0-9]*|????????????????*) ROUNDS=0 ;; esac
+    last_hour=
+    [ ! -r "$STATE_DIR/hour" ] || IFS= read -r last_hour < "$STATE_DIR/hour" || :
     while :; do
-        poll_dns
-        poll_dnsmasq
-        resolve_names
-        poll_ct
+        round_options
+        refresh_lan6
+        sample_clock
+        if ! check_month; then
+            log "monthly reset pending, retrying"
+            sleep 5 9>&-
+            continue
+        fi
+        if [ "$MONTH_RESET" = 1 ]; then last_hour=$SAMPLE_HOUR; retry=0; fi
+        poll_ct "$SAMPLE_AT"
         # the counters are read before classify(): they are what the client
         # totals come from, and reading them first keeps a rule rebuild from
         # swallowing the round
@@ -2066,34 +3015,65 @@ run() {
         # window rather than two.
         iface_account
         poll_alerts
-        classify
+        WINDOW_FILE=
+        if [ "$WINDOW_OK" = 1 ] && (umask 077; : > "$STATE_DIR/window.tsv"); then
+            WINDOW_FILE="$STATE_DIR/window.tsv"
+        fi
+        CLIENT_CT_OK=0
+        # The no-delta branch of classify needs no identity or DNS hints.
+        # Let the same interpreter publish its validated empty window.
+        if [ "$CT_CONTIGUOUS" = 1 ] && [ -n "$WINDOW_FILE" ] && [ ! -s "$STATE_DIR/flow.delta" ]; then
+            if classify; then
+                CLIENT_CT_OK=1
+                identify --idle-window "$CFG_INTERVAL"
+            else
+                identify
+            fi
+            resolve_names
+        else
+            identify
+            resolve_names
+            if classify; then CLIENT_CT_OK=$CT_CONTIGUOUS; fi
+        fi
+        if [ "$CLIENT_CT_OK" != 1 ] || [ -z "$WINDOW_FILE" ] || [ "$WINDOW_DONE" = failed ] ||
+           { [ "$WINDOW_DONE" != 1 ] &&
+             ! publish_window; }; then
+            rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
+        fi
+        rm -f "$STATE_DIR/window.tsv" "$STATE_DIR/active-dns.tsv" "$STATE_DIR/active-names.tsv" \
+            "$STATE_DIR/active-dns.tsv.new" "$STATE_DIR/active-names.tsv.new"
+        ROUND_HINTS=
+        ROUND_LABELS=
+        WINDOW_FILE=
         # what the one-second sampler needs: the same counters this round read,
         # and the same decision about which layer is authoritative
         publish_live_env
         collect_npu
-        # one clock read per round, shared by the sample and the hour check
-        now=$(date +%s 2>/dev/null || echo 0)
-        record_sample "$now"
-        hour=$(date +%Y-%m-%dT%H 2>/dev/null)
-        if [ -n "$last_hour" ] && [ "$hour" != "$last_hour" ]; then
-            roll_hour
+        now=$SAMPLE_AT
+        hour=$SAMPLE_HOUR
+        [ "$now" = 0 ] || record_sample "$now"
+        if [ "$retry" -gt 0 ]; then
+            retry=$((retry - 1))
+        elif [ -d "$STATE_DIR/arch/pending" ] ||
+             { [ -n "$hour" ] && [ "$hour" != "$last_hour" ]; }; then
+            if roll_hour "$hour" "$now"; then
+                read -r last_hour < "$STATE_DIR/hour" || last_hour=$hour
+            else
+                log "hourly commit incomplete, retaining live counters for retry"
+                retry=5
+            fi
         fi
-        [ -n "$hour" ] && last_hour=$hour
         ROUNDS=$(( ${ROUNDS:-0} + 1 ))
         printf '%s\n' "$ROUNDS" > "$STATE_DIR/rounds"
-        publish_current
-        write_summary
+        publish_round "$now" "$hour"
         # Website fetching is independent of accounting and requires no settings.
         # One asynchronous pass per minute; the runner locks and times out itself.
         if [ "$((now - ${SITE_ICONS_AT:-0}))" -ge 60 ]; then
             SITE_ICONS_AT=$now
-            /bin/sh /usr/share/traffic/website-icons.sh >/dev/null 2>&1 &
+            /bin/sh /usr/share/traffic/website-icons.sh 9>&- >/dev/null 2>&1 &
         fi
-        # The page's realtime meter samples once a second, which is finer than a
-        # round.  This is a tick loop rather than one `sleep $CFG_INTERVAL` so the
-        # sampler can run between rounds.  live.sh exits after two stat() calls
-        # unless the page is open (rpcd writes the timestamp when it polls), so a
-        # router nobody is watching pays nothing for this.
+        # The independent realtime worker publishes at most once a second.
+        # Sample the cached peak on each tick without starting another worker.
         #
         # The deadline is taken from the START of the round, not from the end of
         # the previous tick.  Sleeping a fixed second AFTER the sampler made every
@@ -2102,10 +3082,25 @@ run() {
         # be CFG_INTERVAL seconds - silently took twice as long, so the history
         # and the rates were built on an interval nobody had configured.
         tick=0
-        round_at=$(date +%s 2>/dev/null)
-        case "$round_at" in ''|*[!0-9]*) round_at= ;; esac
+        round_at=
+        if peak_clock; then round_at=$live_ms; fi
         PEAK_D=0; PEAK_U=0; PEAK_N=0
-        while [ "$tick" -lt "$CFG_INTERVAL" ]; do
+        # Bring the last scan close to midnight, then wake for the new
+        # period. Use local wall time even in non-whole-hour time zones.
+        ticks=$CFG_INTERVAL
+        case "$hour" in
+            ????-??-2[89]T23|????-??-3[01]T23)
+                clock=$(date +%H%M%S 2>/dev/null) || clock=
+                case "$clock" in
+                    23[0-5][0-9][0-5][0-9])
+                        clock=${clock#23}
+                        left=$((3599 - (1${clock%??} - 100) * 60 - (1${clock#??} - 100)))
+                        [ "$left" -gt 0 ] || left=1
+                        [ "$left" -ge "$ticks" ] || ticks=$left ;;
+                    00????) ticks=1 ;;
+                esac ;;
+        esac
+        while [ "$tick" -lt "$ticks" ]; do
             # realtime.sh is an independent procd instance; this loop reads
             # its cached result for the existing coarse history peak only.
             # The one-second sample is the only reading fine enough to see a
@@ -2117,15 +3112,13 @@ run() {
             peak_read
             tick=$((tick + 1))
             wait_s=1
-            if [ -n "$round_at" ]; then
-                now_at=$(date +%s 2>/dev/null)
-                case "$now_at" in ''|*[!0-9]*) now_at= ;; esac
-                if [ -n "$now_at" ]; then
-                    wait_s=$((round_at + tick - now_at))
-                    [ "$wait_s" -lt 0 ] && wait_s=0
-                fi
+            if [ -n "$round_at" ] && peak_clock && [ "$live_ms" -ge "$round_at" ]; then
+                # Integer sleep only. Never sleep longer than one tick.
+                [ $((live_ms - round_at)) -lt $((tick * 1000)) ] || wait_s=0
+            else
+                round_at=
             fi
-            [ "$wait_s" -gt 0 ] && sleep "$wait_s"
+            [ "$wait_s" -gt 0 ] && sleep "$wait_s" 9>&-
         done
         # the maximum of this round, folded into its minute bucket
         record_peak

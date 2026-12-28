@@ -1,12 +1,8 @@
 #!/bin/sh
 # rpcd backend for luci-app-traffic.
 #
-# The collector already writes everything the UI needs into
-# /tmp/traffic/summary.json, so this backend stays thin: it re-emits that
-# snapshot (which also validates it, because jshn has to parse it), aggregates
-# the hourly history on demand, and exposes the effective settings.
-
-. /usr/share/libubox/jshn.sh
+# Frequent polling methods read atomic snapshots directly. Load jshn
+# only for methods that need shell-side JSON handling.
 
 STATE_DIR=${STATE_DIR:-/tmp/traffic}
 
@@ -184,10 +180,10 @@ get_hourly() {
 					k = h SUBSEP nm[j]
 					if (!f1) printf ","
 					f1 = 0
-					printf "{\"name\":\"%s\",\"down\":%d,\"up\":%d", esc(nm[j]), ad[k], au[k]
+					printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f", esc(nm[j]), ad[k], au[k]
 					# the busiest client of that hour and how many clients moved it,
 					# when the archive has them (rows written after 0.1.38 do)
-					if (k in at) printf ",\"top\":\"%s\",\"top_bytes\":%d,\"clients\":%d", esc(at[k]), atb[k], atc[k]
+					if (k in at) printf ",\"top\":\"%s\",\"top_bytes\":%.0f,\"clients\":%.0f", esc(at[k]), atb[k], atc[k]
 					printf "}"
 				}
 				printf "],\"clients\":["
@@ -198,15 +194,15 @@ get_hourly() {
 					k = h SUBSEP cn[j]
 					if (!f2) printf ","
 					f2 = 0
-					printf "{\"ip\":\"%s\",\"bytes\":%d}", esc(cn[j]), cb[k]
+					printf "{\"ip\":\"%s\",\"bytes\":%.0f}", esc(cn[j]), cb[k]
 				}
-				printf "],\"router\":%d", rv[h] + 0
+				printf "],\"router\":%.0f", rv[h] + 0
 				# The device total for this hour of the range.  Only emitted when
 				# the archive actually holds a row for it: a range the archive
 				# predates carries no such row, and the absence of the field is
 				# what makes the page fall back to the attributed bytes and say
 				# 已归属 instead of presenting a part of the hour as its total.
-				if (h in wd) printf ",\"iface\":{\"down\":%d,\"up\":%d}", wd[h], wu[h]
+				if (h in wd) printf ",\"iface\":{\"down\":%.0f,\"up\":%.0f}", wd[h], wu[h]
 				printf "}"
 			}
 			# The hour in progress, so a range never comes back empty merely
@@ -221,22 +217,22 @@ get_hourly() {
 				for (i = 1; i <= nca; i++) {
 					k = can[i]
 					if (i > 1) printf ","
-					printf "{\"name\":\"%s\",\"down\":%d,\"up\":%d", esc(k), cad[k], cau[k]
-					if (k in caw) printf ",\"top\":\"%s\",\"top_bytes\":%d,\"clients\":%d", esc(caw[k]), cwb[k], cwc[k]
+					printf "{\"name\":\"%s\",\"down\":%.0f,\"up\":%.0f", esc(k), cad[k], cau[k]
+					if (k in caw) printf ",\"top\":\"%s\",\"top_bytes\":%.0f,\"clients\":%.0f", esc(caw[k]), cwb[k], cwc[k]
 					printf "}"
 				}
 				printf "],\"clients\":["
 				for (i = 1; i <= ncc; i++) {
 					k = ccn[i]
 					if (i > 1) printf ","
-					printf "{\"ip\":\"%s\",\"bytes\":%d}", esc(k), ccb[k]
+					printf "{\"ip\":\"%s\",\"bytes\":%.0f}", esc(k), ccb[k]
 				}
-				printf "],\"router\":%d", crt
+				printf "],\"router\":%.0f", crt
 				# and the same hour in the device counters, when the collector
 				# measured them; without this the current hour would be the one
 				# bucket a range could never total from the interface, and the
 				# range would fall back for as long as the hour was running.
-				if (cifok) printf ",\"iface\":{\"down\":%d,\"up\":%d}", cifd, cifu
+				if (cifok) printf ",\"iface\":{\"down\":%.0f,\"up\":%.0f}", cifd, cifu
 				printf "}"
 			}
 			printf "]}\n"
@@ -244,21 +240,19 @@ get_hourly() {
 	' "$f"
 }
 
-get_config() {
-	json_init
-	json_add_boolean enabled "$(uci -q get traffic.settings.enabled)"
-	json_add_string interval "$(uci -q get traffic.settings.interval)"
-	json_add_string datadir "$(datadir)"
-	json_add_string querylog "$(uci -q get traffic.settings.querylog)"
-	json_add_string lan4 "$(uci -q get traffic.settings.lan4)"
-	json_add_string lan6 "$(uci -q get traffic.settings.lan6)"
-	json_add_string appmap "$(uci -q get traffic.settings.appmap)"
-	json_add_string retention_days "$(uci -q get traffic.settings.retention_days)"
-	json_add_string top_apps "$(uci -q get traffic.settings.top_apps)"
-	json_add_string top_clients "$(uci -q get traffic.settings.top_clients)"
-	json_add_string resolve_interval "$(uci -q get traffic.settings.resolve_interval)"
-	json_add_string dnsmap_max "$(uci -q get traffic.settings.dnsmap_max)"
-	json_dump
+set_identification() {
+    case "$1" in
+        auto|adguard|independent) ;;
+        *) printf '{"ok":false}\n'; return ;;
+    esac
+    # Keep the collector alive. Only the next attribution window changes.
+    if uci -q set "traffic.settings.identification=$1" && uci -q commit traffic; then
+        rm -f "$STATE_DIR/window.json" "$STATE_DIR/window.state"
+        printf '{"ok":true}\n'
+    else
+        uci -q revert traffic.settings.identification
+        printf '{"ok":false}\n'
+    fi
 }
 
 # Throughput history, in the three tiers the collector maintains:
@@ -313,7 +307,7 @@ get_series() {
 				# to the minute that contains it
 				b = int((f[1] + 0) / 60) * 60
 				if (c++) printf ","
-				printf "[%s,%s,%s,%s,%s,%s]", f[1], f[2] + 0, f[3] + 0, pk[b] + 0, pu[b] + 0, pn[b] + 0
+				printf "[%s,%.0f,%.0f,%.0f,%.0f,%.0f]", f[1], f[2] + 0, f[3] + 0, pk[b] + 0, pu[b] + 0, pn[b] + 0
 			}
 		}' "$STATE_DIR/peaks.tsv" "$f" 2>/dev/null
 	printf ']}\n'
@@ -321,11 +315,43 @@ get_series() {
 
 # Keep each rpcd reply small. The cursor refers to an immutable local snapshot,
 # so collection or an hour rollover cannot change bytes between chunk reads.
+history_revision() {
+	local n=0
+	if [ -f "$STATE_DIR/cur.seq" ]; then
+		read -r n < "$STATE_DIR/cur.seq" || return 1
+	fi
+	[ ! -e "$STATE_DIR/cur.seq.new" ] && [ ! -d "$STATE_DIR/arch/pending" ] || return 1
+	printf '%s' "$n"
+}
+
+# A sequence is meaningful only within one boot and one requested range.
+# Never advertise a reusable response before the first committed publication.
+history_token() {
+	local boot
+	case "$1" in ''|*[!0-9]*|????*) return 1 ;; esac
+	case "$2" in ''|0*|*[!0-9]*|????????????????????*) return 1 ;; esac
+	[ "$1" -gt 0 ] && [ "$1" -le 168 ] || return 1
+	read -r boot 2>/dev/null < "${TRAFFIC_BOOT_ID:-/proc/sys/kernel/random/boot_id}" || return 1
+	case "$boot" in *[!0-9a-f-]*) return 1 ;; esac
+	[ "${#boot}" -eq 36 ] && printf '%s:%s:%s' "$boot" "$1" "$2"
+}
+
 hourly_snapshot() {
+	local seq attempt
 	mkdir -p "$STATE_DIR" || return 1
 	find "$STATE_DIR" -maxdepth 1 -type f -name 'hourly-reply.??????' -mmin +2 -exec rm -f {} \; 2>/dev/null
 	HOURLY_FILE=$(mktemp "$STATE_DIR/hourly-reply.XXXXXX") || return 1
-	get_hourly "$1" > "$HOURLY_FILE" || { rm -f "$HOURLY_FILE"; return 1; }
+	# Never add an old current hour to a newly appended archive. A reader
+	# racing promotion may retry once, then leave the previous UI intact.
+	for attempt in 1 2; do
+		if seq=$(history_revision) && get_hourly "$1" > "$HOURLY_FILE" &&
+		   [ "$seq" = "$(history_revision)" ]; then
+			HOURLY_SEQ=$seq
+			return 0
+		fi
+	done
+	rm -f "$HOURLY_FILE"
+	return 1
 }
 
 get_hourly_safe() {
@@ -339,6 +365,7 @@ get_hourly_safe() {
 }
 
 get_hourly_chunk() {
+	local revision= seq
 	local cursor="$2" offset="${3:-0}" total data next done=false
 	case "$offset" in ''|0[0-9]*|*[!0-9]*) printf '{"error":"Invalid history offset"}\n'; return ;; esac
 	# Bound arithmetic as well as the response; never accept a path from a caller.
@@ -346,7 +373,13 @@ get_hourly_chunk() {
 	[ "$((offset % 32768))" -eq 0 ] || { printf '{"error":"Invalid history offset"}\n'; return; }
 	if [ -z "$cursor" ]; then
 		[ "$offset" -eq 0 ] || { printf '{"error":"Invalid initial offset"}\n'; return; }
+		if [ -n "$4" ] && seq=$(history_revision) && revision=$(history_token "$1" "$seq") &&
+		   [ "$4" = "$revision" ]; then
+			printf '{"unchanged":true,"revision":"%s"}\n' "$revision"
+			return
+		fi
 		hourly_snapshot "$1" || { printf '{"error":"History snapshot failed"}\n'; return; }
+		revision=$(history_token "$1" "$HOURLY_SEQ") || revision=
 		cursor=${HOURLY_FILE##*/}
 	else
 		case "$cursor" in
@@ -365,103 +398,114 @@ get_hourly_chunk() {
 	data=$(dd if="$HOURLY_FILE" bs=32768 skip="$((offset / 32768))" count=1 2>/dev/null | base64 | tr -d '\n\r')
 	next=$((offset + 32768)); [ "$next" -le "$total" ] || next=$total
 	[ "$next" -lt "$total" ] || done=true
-	printf '{"cursor":"%s","offset":%s,"next":%s,"total":%s,"done":%s,"data":"%s"}\n' \
-		"$cursor" "$offset" "$next" "$total" "$done" "$data"
+	printf '{"cursor":"%s","offset":%s,"next":%s,"total":%s,"done":%s,"revision":"%s","data":"%s"}\n' \
+		"$cursor" "$offset" "$next" "$total" "$done" "$revision" "$data"
 	[ "$done" != true ] || rm -f "$HOURLY_FILE"
 }
 
-reset_stats() {
-	local what="$1"
-	rm -f "$STATE_DIR/totals.tsv" "$STATE_DIR/clients.tsv" "$STATE_DIR/router.tsv" "$STATE_DIR/stat.tsv" \
-	      "$STATE_DIR/ac.tsv"
-	: > "$STATE_DIR/totals.tsv"
-	: > "$STATE_DIR/clients.tsv"
-	: > "$STATE_DIR/router.tsv"
-	: > "$STATE_DIR/ac.tsv"
-	# The per-host counters live in the kernel.  Dropping the accumulated copy
-	# and the rule set (so the next round rebuilds it) is what makes a reset
-	# actually start from zero; keeping the absolute baseline would instead
-	# count every counter again from where it stands.
-	rm -f "$STATE_DIR/acct.tsv" "$STATE_DIR/acct.abs" "$STATE_DIR/acct.hosts"
-	# The interface counters are what the published total is, so a reset has to
-	# start them over as well.  The baseline is dropped rather than zeroed: the
-	# next round then takes a fresh baseline instead of measuring a delta against
-	# a reading from before the reset.
-	rm -f "$STATE_DIR/wan.abs" "$STATE_DIR/wan.delta"
-	printf '0\n0\n' > "$STATE_DIR/wan.tsv"
-	printf '0\n0\n0\n' > "$STATE_DIR/stat.tsv"
-	# the sharp tier belongs to the session, the coarse one to the history
-	: > "$STATE_DIR/series10.tsv"
-	printf '0\n0\n0\n' > "$STATE_DIR/minute.tsv"
-	if [ "$what" = "history" ]; then
-		rm -f "$(datadir)/hourly.tsv"
-		: > "$(datadir)/series60.tsv"
-	fi
-	json_init
-	json_add_boolean result 1
-	json_dump
-}
-
-# The page's realtime meter.  The collector rewrites live.json every second, but
-# only while someone is watching - and rpcd is what tells it that someone is:
-# the timestamp written here is read by live.sh, which exits after two stat()
-# calls when it is stale.  That is the whole reason a router with no page open
-# pays nothing for a one-second meter.  The file is a few dozen bytes, so this
-# stays a cat rather than a re-derivation.
+# Wake both workers from one boot-qualified monotonic observation.
 get_live() {
-	local now sample at
-	now=$(date +%s 2>/dev/null || echo 0)
-	printf '%s\n' "$now" > "$STATE_DIR/live.watch.new" 2>/dev/null &&
-		mv -f "$STATE_DIR/live.watch.new" "$STATE_DIR/live.watch"
-	# live.sh writes one compact JSON line with the timestamp first. Read it
-	# once, so its age check and returned rates belong to the same snapshot.
-	# An unwatched sampler leaves its old file behind; waking it does not make
-	# that old rate a current observation.
-	if [ -r "$STATE_DIR/live.json" ] && IFS= read -r sample < "$STATE_DIR/live.json"; then
-		case "$sample" in
-			\{\"at\":*) at=${sample#\{\"at\":}; at=${at%%,*} ;;
-			*) at= ;;
-		esac
-		case "$at" in
-			''|*[!0-9]*|0[0-9]*) ;;
-			*)
-				if [ "${#at}" -le 12 ] && [ "$at" -gt 0 ] &&
-				   [ "$now" -ge "$at" ] 2>/dev/null && [ "$((now - at))" -le 5 ]; then
-					printf '%s\n' "$sample"
-					return
-				fi
-				;;
-		esac
+	local helper="${SELF_DIR:-/usr/share/traffic}/live-watch.sh"
+	if [ -r "$helper" ] && . "$helper" && live_touch && [ -r "$STATE_DIR/live.json" ]; then
+		# Buffer the single line in awk. Shell read and parameter expansion
+		# otherwise walk the entire chart every second for every viewer.
+		# Derive age from the same open file as the returned sample.
+		awk -v now="$live_ms" -v request="$input" '
+			NR == 1 {
+				header=substr($0,1,64)
+				if (!match(header,/^\{"at":[1-9][0-9]*,"monotonic_ms":(0|[1-9][0-9]*),/) ||
+				    substr($0,length($0))!="}") exit 1
+				split(substr(header,1,RLENGTH),f,/[:,]/)
+				if (length(f[2])>12 || length(f[4])>15) exit 1
+				age=now-f[4]
+				if (age<0 || age>=5000) exit 1
+				# The overview only displays the current rates and PPS.
+				# Unqualified calls still receive the complete five-minute chart.
+				end=length($0)
+				if (request ~ /[,{][[:space:]]*"compact"[[:space:]]*:[[:space:]]*1[[:space:]]*[,}]/) {
+					pos=index($0,",\"series\":[")
+					if (pos) end=pos
+				}
+				printf "%s,\"age_ms\":%.0f}\n",substr($0,1,end-1),age
+				exit
+			}
+			END { if (!NR) exit 1 }
+		' "$STATE_DIR/live.json" 2>/dev/null && return
 	fi
-	# No current sample: the page uses its interval rate until the next tick.
 	printf '{"ready":0,"bps_down":0,"bps_up":0,"source":""}\n'
 }
 
-# The collector owns NPU mailbox reads. Every browser reads the same cache.
+# The cache helper already decodes and validates the snapshot. Return its
+# result directly instead of expanding the same tree into shell variables.
 get_npu_status() {
-    local status schema npu_type tunnels_type accounting_type
-    if [ ! -r "$STATE_DIR/npu.json" ]; then
-        printf '{"available":false,"coverage":"collector_pending"}\n'
-        return
-    fi
-    status=$(head -c 131073 "$STATE_DIR/npu.json" 2>/dev/null)
-    if [ "${#status}" -le 131072 ] && jshn -r "$status" >/dev/null 2>&1 && json_load "$status" 2>/dev/null; then
-        json_get_var schema schema
-        json_get_type npu_type npu
-        json_get_type tunnels_type tunnels
-        json_get_type accounting_type accounting
-        case "$schema:$npu_type:$tunnels_type:$accounting_type" in
-            2:object:object:object|3:object:object:object|4:object:object:object) printf '%s\n' "$status"; return ;;
-        esac
-    fi
-    printf '{"available":false,"coverage":"collector_invalid"}\n'
+	local helper="${SELF_DIR:-/usr/share/traffic}/npu-cache"
+	if [ -x "$helper" ] && [ -d "$STATE_DIR" ] &&
+	   { [ -x /usr/bin/mtk-tops-status ] || [ -r "$STATE_DIR/npu.json" ]; }; then
+		"$helper" "$STATE_DIR" /usr/bin/mtk-tops-status rpc 2>/dev/null && return
+	fi
+	printf '{"available":false,"coverage":"collector_pending"}\n'
 }
+
+# Bound responses and age them on the router clock, including after a crash.
+get_window() {
+	local record expiry now start end tick uptime duration field kind
+	record=$(head -c 56001 "$STATE_DIR/window.json" 2>/dev/null)
+	if [ -n "$record" ] && [ "${#record}" -le 56000 ] &&
+	   jshn -r "$record" >/dev/null 2>&1 && json_load "$record" 2>/dev/null; then
+		for field in start end expires sample_mono_ms interval_ms; do
+			json_get_type kind "$field"
+			[ "$kind" = int ] || {
+				printf '{"coverage":"unavailable","rows":[]}\n'
+				return
+			}
+		done
+		json_get_var duration interval_ms
+		json_get_var start start
+		json_get_var expiry expires
+		json_get_var end end
+		json_get_var tick sample_mono_ms
+		uptime=$(awk 'NR==1 && $1 ~ /^[0-9]+[.][0-9]+$/ { printf "%.0f", $1 * 1000; exit }' /proc/uptime 2>/dev/null)
+		now=$(date +%s)
+		case "$start:$end:$expiry:$tick:$uptime:$duration" in
+			:*|*:|*::*|*[!0-9:]*) ;;
+			*) if [ "$start" -gt 0 ] && [ "$start" -lt "$end" ] &&
+			      [ "$duration" -gt 0 ] &&
+			      [ $(((end - start) * 1000 - duration)) -ge -2000 ] &&
+			      [ $(((end - start) * 1000 - duration)) -le 2000 ] &&
+			      [ "$end" -le "$now" ] && [ "$now" -lt "$expiry" ] &&
+			      [ "$tick" -gt 0 ] && [ "$uptime" -ge "$tick" ] &&
+			      [ $((uptime - tick)) -lt $(((expiry - end) * 1000)) ]; then
+				printf '%s\n' "$record"
+				return
+			fi ;;
+		esac
+	fi
+	printf '{"coverage":"unavailable","rows":[]}\n'
+}
+
+# rpcd sends the method in argv and its parameters as one line on stdin.
+case "$1" in
+	call)
+		read -r input
+		case "$2" in
+			getSummary) get_summary; exit $? ;;
+			getLive) get_live; exit $? ;;
+			getNpuStatus) get_npu_status; exit $? ;;
+		esac
+		;;
+esac
+
+. /usr/share/libubox/jshn.sh
 
 case "$1" in
 	list)
 		json_init
 		json_add_object "getSummary"; json_close_object
-		json_add_object "getLive"; json_close_object
+		json_add_object "getWindow"; json_close_object
+		json_add_object "getPathTotals"; json_close_object
+		json_add_object "getLive"
+		json_add_string "compact" "integer"
+		json_close_object
 		json_add_object "getNpuStatus"; json_close_object
 		json_add_object "getHourly"
 		json_add_string "hours" "integer"
@@ -470,41 +514,36 @@ case "$1" in
 		json_add_string "hours" "integer"
 		json_add_string "cursor" "string"
 		json_add_string "offset" "integer"
+		json_add_string "revision" "string"
 		json_close_object
-		json_add_object "getConfig"; json_close_object
 		json_add_object "getSeries"
 		json_add_string "range" "string"
 		json_close_object
 		json_add_object "resolveNow"; json_close_object
-		json_add_object "resetStats"
-		json_add_string "what" "string"
+		json_add_object "setIdentification"
+		json_add_string "mode" "string"
 		json_close_object
 		json_dump
 		;;
 	call)
-		read -r input
 		json_load "$input" 2>/dev/null
 		json_get_var arg_hours hours
-		json_get_var arg_what what
+		json_get_var arg_mode mode
 		json_get_var arg_range range
 		json_get_var arg_cursor cursor
 		json_get_var arg_offset offset
-		# rpcd invokes a plugin as "<script> call <method>" and passes the
-		# arguments as a JSON object on stdin, so the method is $2 - it is not
-		# part of that object.  Reading it out of the stdin JSON instead (which
-		# is what this did) matches nothing, because the caller only sends the
-		# parameters, and every call then answers "unknown method" while looking
-		# like a healthy object.
+		json_get_var arg_revision revision
 		case "$2" in
-			getSummary) get_summary ;;
-			getLive)    get_live ;;
-			getNpuStatus) get_npu_status ;;
+			getWindow) get_window ;;
+			getPathTotals)
+				python3 -BS /usr/share/traffic/window.py "$STATE_DIR" --path-totals ||
+					printf '{"coverage":"unavailable"}\n'
+				;;
 			getHourly)  get_hourly_safe "$arg_hours" ;;
-			getHourlyChunk) get_hourly_chunk "$arg_hours" "$arg_cursor" "$arg_offset" ;;
-			getConfig)  get_config ;;
+			getHourlyChunk) get_hourly_chunk "$arg_hours" "$arg_cursor" "$arg_offset" "$arg_revision" ;;
 			getSeries)  get_series "$arg_range" ;;
 			resolveNow) resolve_now ;;
-			resetStats) reset_stats "$arg_what" ;;
+			setIdentification) set_identification "$arg_mode" ;;
 			*) json_init; json_add_string "error" "unknown method" ; json_dump ;;
 		esac
 		;;

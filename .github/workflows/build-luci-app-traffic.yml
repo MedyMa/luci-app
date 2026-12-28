@@ -90,7 +90,7 @@ jobs:
         run: |
           set -eux
           sudo apt-get update -qq
-          sudo apt-get install -y lua5.1
+          sudo apt-get install -y lua5.1 build-essential libjson-c-dev
           # These suites existed and passed, but nothing ran them: this workflow
           # only built the package, so router-side code had no automated gate at
           # all.  A collector that died on its first round therefore shipped four
@@ -98,6 +98,8 @@ jobs:
           # meter stuck at zero - while every suite that would have caught it sat
           # unrun in tools/.  Anything that can fail in seconds is a gate now.
           cd Luci-app/luci-app-traffic
+          python3 tools/npu-cache-selftest.py
+          python3 tools/native-selftest.py
           sh  tools/package-lifecycle-selftest.sh
           sh  tools/live-selftest.sh
           sh  tools/rpcd-selftest.sh
@@ -116,26 +118,7 @@ jobs:
           node tools/icon-resolution-selftest.js
           node tools/icon-expansion-selftest.js
           node tools/website-icons-index-selftest.js
-          # collector-selftest is NOT here, and it should be.  It is the only
-          # suite that runs record_sample, resolve_names and the series
-          # aggregation - the file where two statements got joined onto one line
-          # and crash-looped the collector through four releases.
-          #
-          # It was added here and taken back out.  Running it on ubuntu-latest
-          # failed assertion 23m, and the failure is real information: that test
-          # asserts the snapshot's degradation reason is "nft is not installed",
-          # which holds on a machine without nft and cannot hold on one with it.
-          # GitHub's runner has nftables, so the collector does try to build the
-          # table, cannot in that container, and records "the counter table could
-          # not be set up" instead - a correct degradation, a different sentence.
-          #
-          # The phase prepends $T/fakebin to PATH rather than replacing it, so
-          # the runner's own nft stays visible.  Fixing that means making the
-          # phase deterministic instead of environment-dependent, and it has to
-          # be fixed with the failure reproducible locally, which needs an nft
-          # stub that fails so the CI condition can be recreated on a machine
-          # that has no nft at all.  Until then the builds stay green and this
-          # gap is written down rather than hidden.
+          bash tools/collector-selftest.sh
 
       - name: Install build dependencies
         run: |
@@ -417,5 +400,5 @@ jobs:
             - ImmortalWrt 25.12-SNAPSHOT apk
 
             Target: ${{ inputs.openwrt_target || 'mediatek' }}/${{ inputs.openwrt_subtarget || 'filogic' }}
-            Package architecture: all
+            Package architecture: target-specific (native connection collector)
 

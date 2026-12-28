@@ -79,13 +79,13 @@ PAGE="/d/Code/Luci-app/luci-app-traffic/htdocs/luci-static/resources/view/traffi
 [ -f "$PAGE" ] || PAGE="$(cd "$SELF/.." && pwd)/htdocs/luci-static/resources/view/traffic/overview.js"
 chk "3 list 声明 getSummary"              "1"     "$(grep -c 'json_add_object "getSummary"' "$RPCD")"
 chk "3a list 声明 getSeries"              "1"     "$(grep -c 'json_add_object "getSeries"' "$RPCD")"
-chk "3b list 声明 resetStats"             "1"     "$(grep -c 'json_add_object "resetStats"' "$RPCD")"
+chk "3b list 声明 getWindow"             "1"     "$(grep -c 'json_add_object "getWindow"' "$RPCD")"
 chk "3c list 声明 resolveNow"             "1"     "$(grep -c 'json_add_object "resolveNow"' "$RPCD")"
-chk "3d 参数类型已声明（含分块游标和偏移）" "6"    "$(printf '%s\n' "$listing" | grep -c '^OUT:')"
+chk "3d 参数类型已声明（含分块游标、偏移和识别模式）" "8"    "$(printf '%s\n' "$listing" | grep -c '^OUT:')"
 
 # Every method the page calls must be both advertised and dispatched, otherwise
 # the page gets "unknown method" or a silent default.
-for m in getSummary getHourly getConfig getSeries resolveNow resetStats; do
+for m in getSummary getHourly getHourlyChunk getWindow getLive getNpuStatus getSeries resolveNow setIdentification; do
     chk "4 分派覆盖 $m"                   "1"     "$(grep -c "^			$m)" "$RPCD")"
 done
 page_methods=$(sed -n "s/.*rpc\.declare({ *object: 'luci\.traffic', *method: '\([A-Za-z]*\)'.*/\1/p" "$PAGE" | sort -u)
@@ -365,6 +365,42 @@ chk "10k 仅客户端计数的当前小时不丢失" \
     '{"hour":"h4","apps":[],"clients":[{"ip":"10.0.0.9","bytes":123}],"router":0}' \
     "$(one "$out" '{"hour":"h4"')"
 
+# All byte fields must survive the BusyBox awk signed 32-bit boundary.
+printf 'h1\twan\t-\t8000000001\t6600000002\nh1\tclient\t192.168.1.8\t5000000001\t0\n' > "$T/data/hourly.tsv"
+printf '7000000003\n9000000001\n' > "$T/state/cur.iface"
+out=$(hr 3)
+chk "11 归档大流量保留全部字节" \
+    '{"hour":"h1","apps":[],"clients":[{"ip":"192.168.1.8","bytes":5000000001}],"router":0,"iface":{"down":8000000001,"up":6600000002}}' \
+    "$(one "$out" '{"hour":"h1"')"
+chk "11a 当前小时大流量保留全部字节" \
+    '{"hour":"h4","apps":[],"clients":[{"ip":"10.0.0.9","bytes":123}],"router":0,"iface":{"down":7000000003,"up":9000000001}}' \
+    "$(one "$out" '{"hour":"h4"')"
+
 echo
+# Optional real libubox and BusyBox test. Supply JSHN_SH and put jshn on PATH.
+if [ -n "${JSHN_SH:-}" ]; then
+    sed -e "s|^\. /usr/share/libubox/jshn.sh|. $JSHN_SH|" \
+        -e "s|/proc/uptime|$T/uptime|g" -e 's/now=$(date +%s)/now=$WALL/g' "$RPCD" > "$T/real.sh"
+    missing='{"coverage":"unavailable","rows":[]}'
+    sample='{"schema":1,"start":990,"end":1000,"expires":1060,"sample_mono_ms":4500000000,"interval_ms":10000,"rows":[],"coverage":"observed"}'
+    window_check() {
+        local out
+        printf '%s\n' "$4" > "$T/state/window.json"
+        printf '%s 0.00\n' "$3" > "$T/uptime"
+        out=$(echo '{}' | WALL="$2" STATE_DIR="$T/state" busybox ash "$T/real.sh" call getWindow)
+        chk "$1" "$5" "$out"
+    }
+    window_check '12 fresh 64-bit tick' 1000 4500000.00 "$sample" "$sample"
+    window_check '12a both clocks before expiry' 1059 4500059.99 "$sample" "$sample"
+    window_check '12b wall expiry' 1060 4500001.00 "$sample" "$missing"
+    window_check '12c monotonic expiry' 1001 4500060.00 "$sample" "$missing"
+    window_check '12d future wall time' 999 4500000.00 "$sample" "$missing"
+    window_check '12e future tick' 1000 4499999.99 "$sample" "$missing"
+    window_check '12f missing uptime' 1000 - "$sample" "$missing"
+    window_check '12i inconsistent scan length' 1000 4500000.00 "${sample/990/980}" "$missing"
+    window_check '12g invalid start' 1000 4500000.00 "${sample/990/1001}" "$missing"
+    window_check '12h invalid tick type' 1000 4500000.00 "${sample/4500000000/\"4500000000\"}" "$missing"
+fi
+
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi
 exit "$fail"

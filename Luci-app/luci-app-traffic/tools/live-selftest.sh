@@ -25,7 +25,8 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
-live="$here/../root/usr/share/traffic/live.sh"
+export SELF_DIR="$here/../root/usr/share/traffic"
+live="$SELF_DIR/live.sh"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
@@ -36,8 +37,7 @@ ck() { # ck <name> <expected> <actual>
 }
 
 export STATE_DIR="$T/state"
-# Explicit compatibility mode only. The procd sampler never scans nft or CT;
-# its default WAN-only contract is exercised by realtime-selftest.py.
+# Explicit compatibility mode only. The procd sampler reads WAN counters.
 export TRAFFIC_LIVE_WAN_ONLY=0
 export TRAFFIC_PROC_UPTIME="$T/uptime"
 sample_second=100
@@ -80,8 +80,6 @@ EOF
 run_live() {
 	sample_second=$((sample_second + 1))
 	printf '%s 0\n' "$sample_second" > "$TRAFFIC_PROC_UPTIME"
-	date +%s > "$STATE_DIR/live.watch"
-	printf '%s\n' "$(( $(date +%s) - 1 ))" > "$STATE_DIR/live.at"
 	sh "$live" --force
 }
 
@@ -347,6 +345,20 @@ ck_delta "empty WAN_IF: conntrack upload"   "500"    up
 ck "empty WAN_IF: source is conntrack"      "conntrack" "$(src)"
 ck "empty WAN_IF: no interface state"       "absent" "$([ -e "$STATE_DIR/live.wan" ] && echo present || echo absent)"
 
+
+# A failed neighbour dump invalidates optional aggregate sources only.
+for kind in nft conntrack; do
+    write_env "$kind"
+    echo VETO6=all >> "$STATE_DIR/live.env"
+    run_live
+    ck "$kind failed neighbour snapshot" "unavailable" "$(src)"
+    run_live
+    ck "$kind repeated failure is not measured zero" "0" "$(ready)"
+    write_env "$kind"
+    run_live
+    ck "$kind fresh snapshot requires baseline" "0" "$(ready)"
+done
+
 # ---- 12. a missing state file must not log ---------------------------------
 # The reads were left to fail on their own, and the shell reports a failed
 # redirection itself, so the 2>/dev/null beside them never silenced it.  These
@@ -356,7 +368,7 @@ ck "empty WAN_IF: no interface state"       "absent" "$([ -e "$STATE_DIR/live.wa
 rm -f "$STATE_DIR/live.watch"
 err=$(sh "$live" 2>&1 >/dev/null)
 ck "no watch file: nothing on stderr" "" "$err"
-rm -f "$STATE_DIR/live.at"
+rm -f "$STATE_DIR/live.at.ms"
 err=$(sh "$live" --force 2>&1 >/dev/null)
 ck "no timestamp file: nothing on stderr" "" "$err"
 

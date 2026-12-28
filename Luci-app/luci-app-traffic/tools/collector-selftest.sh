@@ -1,11 +1,8 @@
 #!/bin/bash
 # collector-selftest.sh - offline regression for luci-app-traffic's collector.
 #
-# Runs collector.sh against a synthetic conntrack snapshot, a stub lua standing
-# in for ans.lua (the real one needs a lua interpreter and the router's querylog,
-# so it is exercised on the device) and small apps/categories tables, then
-# asserts every attribution path:
-#
+# Runs the actual collector and log decoder against synthetic DNS replies,
+# conntrack snapshots and small application/category tables.
 #   1. exact host name wins over a suffix       (music.163.com not 163.com)
 #   2. plain suffix hit                          (www.taobao.com -> Taobao)
 #   3. longest suffix wins                       (deep.cdn.example.com -> Deep,
@@ -14,7 +11,7 @@
 #                                                (a.bar.co.uk -> Foo Bar UK)
 #   5. category suffix hit                       (x.fastly.net -> CDN)
 #   6. nothing in either table -> the site itself (shop.unknownsite.org)
-#   7. DNS answered for another client -> "any" (9.9.9.9 -> Example Org)
+#   7. another client resolving 9.9.9.9 must not name this connection
 #   8. no DNS answer, protocol bucket            (443/tcp -> SSL/TLS, 443/udp ->
 #                                                 QUIC, 554/tcp -> RTSP)
 #   9. the same address:port over tcp and udp counted separately
@@ -81,14 +78,21 @@ echo "=== sh -n ==="
 apostrophes=$(awk '
     BEGIN { q = 0 }
     {
-        if (q % 2 == 0 && $0 ~ /^[[:space:]]*#/) next
-        line = $0
-        n = gsub(/\x27/, "\x27", line)
-        if (q % 2 == 1 && $0 ~ /^[[:space:]]*#/ && n > 0) {
-            printf "  line %d: %s\n", NR, $0
-            hits++
+        if (!q && $0 ~ /^[[:space:]]*#/) next
+        # Outside single quotes, a backslash escapes the next character
+        # (including a literal apostrophe in a shell case pattern).
+        # Inside single quotes even a backslash cannot escape a quote.
+        comment = ($0 ~ /^[[:space:]]*#/)
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (!q && c == "\\") { i++; continue }
+            if (c != "\047") continue
+            if (comment && q) {
+                printf "  line %d: %s\n", NR, $0
+                hits++
+            }
+            q = !q
         }
-        q += n
     }
     END { exit (hits > 0 ? 1 : 0) }
 ' "$COLLECTOR")
@@ -110,27 +114,29 @@ echo "collector syntax OK"
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin"
+mkdir -p "$T/bin" "$T/collector-bin" "$T/blocked" || exit 1
+# Do not discover or change the runner's firewall or network interfaces.
+# Only phases with explicit fixtures can resolve nft or ip.
+for tool in awk basename bash cat chmod cmp cp cut date dd diff dirname env expr find grep head \
+            ln ls md5sum mkdir mktemp mv paste printf python3 readlink rm sed seq sh \
+            sleep sort stat tail tee timeout touch tr uniq wc; do
+    path=$(type -P "$tool") || continue
+    ln -s "$path" "$T/collector-bin/$tool" || exit 1
+done
+PATH="$T/collector-bin"
+export PATH
 
-# stub lua: swallow the querylog lines and emit fixed (client, domain, ip) rows.
-# The last row resolves for a different client, which is what makes a flow fall
-# back to the "any client answered this address" path.
-cat > "$T/bin/lua" <<'EOF'
-#!/bin/sh
-n=0
-while read -r _; do n=$((n+1)); done
-[ "$n" -gt 0 ] || exit 0
-printf '192.168.2.138\tmusic.163.com\t1.1.1.1\n'
-printf '192.168.2.138\twww.taobao.com\t2.2.2.2\n'
-printf '192.168.2.138\tx.fastly.net\t3.3.3.3\n'
-printf '192.168.2.138\tdeep.cdn.example.com\t4.4.4.4\n'
-printf '192.168.2.138\ta.bar.co.uk\t7.7.7.7\n'
-printf '192.168.2.138\tshop.unknownsite.org\t8.8.8.8\n'
-printf '192.168.2.138\tWWW.MEITUAN.COM\t10.10.10.10\n'
-printf '192.168.2.139\texample.org\t9.9.9.9\n'
-exit 0
-EOF
-chmod +x "$T/bin/lua"
+# Generate real AGH wire answers so the production decoder is exercised.
+python3 - > "$T/ql" <<'PYTHON'
+import base64, json, socket, struct
+for i, name in enumerate(['music.163.com', 'www.taobao.com', 'x.fastly.net', 'deep.cdn.example.com',
+                          '', '', 'a.bar.co.uk', 'shop.unknownsite.org', 'example.org', 'WWW.MEITUAN.COM'], 1):
+    if not name:
+        continue
+    labels = b''.join(bytes([len(x)]) + x.encode() for x in name.split('.'))
+    wire = struct.pack('!6H', 1, 0x8180, 1, 1, 0, 0) + labels + struct.pack('!BHHHHHIH', 0, 1, 1, 0xc00c, 1, 1, 600, 4) + bytes([i]*4)
+    print(json.dumps(dict(IP='192.168.2.139' if i == 9 else '192.168.2.138', QH=name, Answer=base64.b64encode(wire).decode())))
+PYTHON
 
 # <name> <TAB> <key> <TAB> H|S   (H = exact host name, S = suffix match)
 {
@@ -144,7 +150,6 @@ chmod +x "$T/bin/lua"
     printf 'Meituan\tmeituan.com\tS\n'
 } > "$T/apps.tsv"
 printf '# category<TAB>suffix\nCDN\tfastly.net\nAds\tdoubleclick.net\n' > "$T/categories.tsv"
-printf '{"IP":"192.168.2.138","QH":"x","Answer":"y"}\n'  > "$T/ql"
 
 # One flow per line.  $6 is the client->server counter (upload) and $7 the
 # server->client counter (download), matching the order the collector reads.
@@ -210,7 +215,7 @@ collect() {
     # the wait below is what timeout used to provide.
     # Generic attribution cases have no WAN. Interface cases override these
     # fixtures explicitly; never accidentally measure the CI host interface.
-    env TRAFFIC_PROC_NET_DEV=/nonexistent TRAFFIC_PROC_NET_ROUTE=/nonexistent TRAFFIC_PROC_NET_ROUTE6=/nonexistent "$@" UCI=/bin/true LUA="$T/bin/lua" CT="$ct" TRAFFIC_QUERYLOG="$ql" \
+    env TRAFFIC_PROC_NET_DEV=/nonexistent TRAFFIC_PROC_NET_ROUTE=/nonexistent TRAFFIC_PROC_NET_ROUTE6=/nonexistent "$@" UCI=/bin/true CT="$ct" TRAFFIC_QUERYLOG="$ql" \
       TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 TRAFFIC_DATADIR="$da" \
       TRAFFIC_APPMAP="$T/apps.tsv" TRAFFIC_CATEGORIES="$T/categories.tsv" \
       STATE_DIR="$st" SELF_DIR="$(cd "$SELF/../root/usr/share/traffic" && pwd)" \
@@ -242,7 +247,7 @@ collect() {
     return 0
 }
 
-run_collector 30
+run_collector 30 TRAFFIC_SELF=192.168.1.6
 
 echo
 echo "--- totals ---"
@@ -266,18 +271,18 @@ chk "3a 短后缀未抢走长后缀的流量"         ""           "$(row 'Examp
 chk "4  多标签后缀 (bar.co.uk)"          "800/8000"   "$(row 'Foo Bar UK')"
 chk "5  类别后缀命中 -> CDN"             "300/3000"   "$(row 'CDN')"
 chk "6  无表项 -> 站点自身域名"           "900/9000"   "$(row 'unknownsite.org')"
-chk "7  其他客户端解析过该地址 -> 命中"    "1000/10000" "$(row 'Example Org')"
+chk "7  其他客户端的应答不参与归属"        "" "$(row 'Example Org')"
 chk "7b 大写主机名归一化后仍命中"          "1100/11000" "$(row 'Meituan')"
-chk "8a 无 DNS + tcp/443 -> SSL/TLS"     "500/5000"   "$(row 'SSL/TLS')"
+chk "8a 无 DNS + tcp/443 -> SSL/TLS"     "1500/15000" "$(row 'SSL/TLS')"
 chk "8b 无 DNS + udp/443 -> QUIC"        "600/6000"   "$(row 'QUIC')"
 chk "8c 无 DNS + tcp/554 -> RTSP"        "700/7000"   "$(row 'RTSP')"
 chk "10 隧道流单独统计"                   "8800"       "$(cat "$T/state/router.tsv")"
 chk "11 三类计数合计 = 客户端总量"         "72600"      "$(awk -F'\t' '{s+=$1+$2+$3+$4} END{print s+0}' "$T/state/stat.tsv")"
 chk "11a 命名(同客户端 DNS)"              "38500"      "$(cut -f1 "$T/state/stat.tsv")"
-chk "11b 命名(任意客户端 DNS)"            "11000"      "$(cut -f2 "$T/state/stat.tsv")"
+chk "11b 命名(其他客户端 DNS)"            "0"      "$(cut -f2 "$T/state/stat.tsv")"
 chk "11c 分类归入"                        "3300"       "$(cut -f3 "$T/state/stat.tsv")"
-chk "11d 其他（协议桶）"                  "19800"      "$(cut -f4 "$T/state/stat.tsv")"
-chk "12 隧道未混入应用列表"               "11"         "$(grep -c . "$T/state/totals.tsv")"
+chk "11d 其他（协议桶）"                  "30800"      "$(cut -f4 "$T/state/stat.tsv")"
+chk "12 隧道未混入应用列表"               "10"         "$(grep -c . "$T/state/totals.tsv")"
 # read a field out of the snapshot's totals object only - a bare grep for
 # "down": would also match every per-application entry
 tot() { grep -o '"totals":{[^}]*}' "$T/state/summary.json" | grep -o "\"$1\":[0-9]*" | cut -d: -f2; }
@@ -361,7 +366,13 @@ echo "=== 按需解析（页面打开时不等节流窗口）==="
 # a fresh resolve timestamp means the throttle would normally hold this host
 # name back; the page asks for it now by dropping the flag
 printf '%s\n' "$(date +%s)" > "$T/state/nmtime"
-printf '192.168.2.138\tnewhost.meituan.com\t10.20.30.40\n' >> "$T/state/dnsmap.tsv"
+python3 - "$T/state/identity.json" <<'PYTHON'
+import json, sys, time
+state = json.load(open(sys.argv[1]))
+state['logs'].append(['192.168.2.138', 'newhost.meituan.com', '10.20.30.40', time.time()+300])
+with open(sys.argv[1], 'w') as stream:
+    json.dump(state, stream)
+PYTHON
 printf '1\n' > "$T/state/pending"
 # The throttle window has to outlast the run or this phase cannot mean anything.
 # CFG_RESOLVE defaults to 30 and run_collector was asked for 30 seconds, so the
@@ -395,7 +406,12 @@ ipv4 2 tcp 6 119 ESTABLISHED src=192.168.2.1 dst=2.2.2.2 sport=2002 dport=443 pa
 ipv6 2 tcp 6 119 ESTABLISHED src=fdc8:64ed:f962:0000:0000:0000:0000:0001 dst=2400:3200:0000:0000:0000:0000:0000:0001 sport=2003 dport=443 packets=1 bytes=300 tos=0 src=2400:3200:0000:0000:0000:0000:0000:0001 dst=fdc8:64ed:f962:0000:0000:0000:0000:0001 sport=443 dport=2003 packets=1 bytes=3000 tos=0 [ASSURED] mark=0 use=1
 ipv6 2 tcp 6 119 ESTABLISHED src=fdc8:64ed:f962:0000:0000:0000:0000:0050 dst=2400:3200:0000:0000:0000:0000:0000:0002 sport=2004 dport=443 packets=1 bytes=400 tos=0 src=2400:3200:0000:0000:0000:0000:0000:0002 dst=fdc8:64ed:f962:0000:0000:0000:0000:0050 sport=443 dport=2004 packets=1 bytes=4000 tos=0 [ASSURED] mark=0 use=1
 EOF
-run_collector_at 30 "$T/state2" "$T/data2" "$T/ct2" /nonexistent \
+# The isolated PATH has no ip. This positive case needs a successful
+# empty neighbour dump. lan6-selftest covers failed and partial dumps.
+mkdir -p "$T/empty-neigh"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "-6 neigh show" ]' > "$T/empty-neigh/ip"
+chmod +x "$T/empty-neigh/ip"
+run_collector_at 30 "$T/state2" "$T/data2" "$T/ct2" /nonexistent "PATH=$T/empty-neigh:$PATH" \
     TRAFFIC_SELF="192.168.2.1 fdc8:64ed:f962:0000:0000:0000:0000:0001" \
     TRAFFIC_LAN6=fdc8:64ed:f962:
 c2() { awk -F'\t' -v ip="$1" '$1==ip {print $2}' "$T/state2/clients.tsv"; }
@@ -630,6 +646,16 @@ chk "23l 无 nft 时降级并如实上报"           "0"                 "$(grep
 chk "23m 降级原因写入快照"                  "nft is not installed" "$(grep -o '"acct_error":"[^"]*"' "$T/state6/summary.json" | cut -d'"' -f4)"
 chk "23n 降级时客户端总量仍由 conntrack 给出" "72600"           "$(awk -F'\t' '$1=="192.168.2.138"{print $2}' "$T/state6/clients.tsv")"
 
+# Also reproduce a runner with nft installed but without firewall access.
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$T/blocked/nft"
+chmod +x "$T/blocked/nft"
+run_collector_at 30 "$T/state-denied" "$T/data-denied" "$T/ct" "$T/ql" \
+    "PATH=$T/blocked:$PATH" TRAFFIC_SELF="192.168.2.1"
+chk "23o nft 缺权限时说明建表失败" "the counter table could not be set up" \
+    "$(grep -o '"acct_error":"[^"]*"' "$T/state-denied/summary.json" | cut -d'"' -f4)"
+chk "23p 建表失败仍由 conntrack 计量" "72600" \
+    "$(awk -F'\t' '$1=="192.168.2.138"{print $2}' "$T/state-denied/clients.tsv")"
+
 echo
 echo "=== 快照结构（页面读取的字段必须在这一层）==="
 # A field written into the wrong nesting level is invisible: rpcd only checks
@@ -666,7 +692,7 @@ esac
 exec "$START_AWK" "$@"
 EOF
 chmod +x "$T/start-bin/awk"
-( START_AWK="$(command -v awk)" PATH="$T/start-bin:$PATH" UCI=/bin/true LUA="$T/bin/lua" CT="$T/ct" TRAFFIC_QUERYLOG="$T/ql" TRAFFIC_LAN4=192.168.2. \
+( START_AWK="$(command -v awk)" PATH="$T/start-bin:$PATH" UCI=/bin/true CT="$T/ct" TRAFFIC_QUERYLOG="$T/ql" TRAFFIC_LAN4=192.168.2. \
   TRAFFIC_INTERVAL=30 TRAFFIC_DATADIR="$T/data8" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state8" \
   SELF_DIR="$(cd "$SELF/../root/usr/share/traffic" && pwd)" \
@@ -688,7 +714,10 @@ echo "=== dnsmasq 查询日志作为第二域名来源 ==="
 # does see arrive from dnsmasq instead of from the device.  dnsmasq's own log has
 # both the device address and those domains.
 mkdir -p "$T/state7" "$T/data7"
-cat > "$T/dnsmasq.log" <<'EOF'
+: > "$T/dnsmasq.log"
+run_collector_at 30 "$T/state7" "$T/data7" "$T/ct2" /nonexistent \
+    "TRAFFIC_DNSLOG=$T/dnsmasq.log" TRAFFIC_SELF="192.168.2.1" TRAFFIC_LAN6=fdc8:64ed:f962:
+cat >> "$T/dnsmasq.log" <<'EOF'
 Aug 10 12:00:00 router daemon.info dnsmasq[1234]: query[A] www.youtube.com from 192.168.2.50
 Aug 10 12:00:00 router daemon.info dnsmasq[1234]: reply www.youtube.com is 142.250.185.78
 Aug 10 12:00:01 router daemon.info dnsmasq[1234]: query[AAAA] www.youtube.com from 192.168.2.50
@@ -772,7 +801,7 @@ wait_rounds() {
 # env, not a bare assignment prefix: this shell does not treat a quoted
 # "NAME=value" word as an assignment, so the prefix form only works unquoted -
 # and the device paths have to be quoted because they are built from $T.
-env PATH="$T/bin:$PATH" UCI=/bin/true LUA="$T/bin/lua" CT="$T/ctempty" \
+env PATH="$T/bin:$PATH" UCI=/bin/true CT="$T/ctempty" \
   TRAFFIC_QUERYLOG=/nonexistent TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 \
   TRAFFIC_DATADIR="$T/data9" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state9" \
@@ -821,10 +850,9 @@ chk "26d5 网卡会话累计未被归档清空"         "4000/900"  "$(sed -n '1
 # roll, and it is what makes the second roll below archiving nothing rather than
 # the same bytes twice.
 chk "26d6 整点推进了网卡快照"               "4000/900"  "$(sed -n '1p' "$T/state9/arch/wan.snap")/$(sed -n '2p' "$T/state9/arch/wan.snap")"
-# The week tier is one point per hour, and its down column carries the router
-# total as well, because the box's own traffic belongs to the hour too.
-chk "26e series1h 下行含路由器流量"         "5777"      "$(cut -f2 "$T/data9/series1h.tsv" | head -n 1)"
-chk "26f series1h 上行"                     "1000"      "$(cut -f3 "$T/data9/series1h.tsv" | head -n 1)"
+# The 7-day series uses WAN deltas even when attribution differs.
+chk "26e series1h 下行取网卡增量"            "4000"      "$(cut -f2 "$T/data9/series1h.tsv" | head -n 1)"
+chk "26f series1h 上行取网卡增量"            "900"       "$(cut -f3 "$T/data9/series1h.tsv" | head -n 1)"
 chk "26g series1h 每次滚动一个点"           "2"         "$(grep -c . "$T/data9/series1h.tsv")"
 chk "26h series1h 无流量的小时为 0"         "0/0"       "$(sed -n '2p' "$T/data9/series1h.tsv" | cut -f2,3 | tr '\t' '/')"
 # The second roll had nothing new to archive, and the live counters it measured
@@ -904,7 +932,7 @@ Inter-|   Receive                                                |  Transmit
   eth2: 5000000     4000    0    0    0     0          0         0   800000     3000    0    0    0     0       0          0
 EOF
 : > "$T/ctempty11"
-env UCI=/bin/true LUA="$T/bin/lua" CT="$T/ctempty11" \
+env UCI=/bin/true CT="$T/ctempty11" \
   TRAFFIC_QUERYLOG=/nonexistent TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 \
   TRAFFIC_DATADIR="$T/data11" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state11" \
@@ -978,7 +1006,7 @@ Inter-|   Receive                                                |  Transmit
  face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
   eth2: 5000000     4000    0    0    0     0          0         0   800000     3000    0    0    0     0       0          0
 EOF
-env UCI=/bin/true LUA="$T/bin/lua" CT="$T/ctempty11" \
+env UCI=/bin/true CT="$T/ctempty11" \
   TRAFFIC_QUERYLOG=/nonexistent TRAFFIC_LAN4=192.168.2. TRAFFIC_INTERVAL=2 \
   TRAFFIC_DATADIR="$T/data14" TRAFFIC_APPMAP="$T/apps.tsv" \
   TRAFFIC_CATEGORIES="$T/categories.tsv" STATE_DIR="$T/state14" \
@@ -1003,6 +1031,181 @@ chk "27m 设备消失后不再复用上一轮增量"       "0/0" \
     "$(sed -n '3p' "$T/state14/series10.tsv" | cut -f2,3 | tr '\t' '/')"
 chk "27n 设备消失后会话总量不再增长"         "5000/1000" \
     "$(sed -n '1p' "$T/state14/wan.tsv")/$(sed -n '2p' "$T/state14/wan.tsv")"
+
+# Change only RX, then recreate an interface with larger absolute counters.
+(
+    . "$T/collector-functions.sh"
+    STATE_DIR="$T/identity"
+    TRAFFIC_SYS_CLASS_NET="$T/sys"
+    TRAFFIC_WAN_IF=eth2
+    PROC_NET_DEV="$T/netdev-identity"
+    mkdir -p "$STATE_DIR" "$T/sys/eth2"
+    sample_dev() {
+        echo "$1" > "$T/sys/eth2/ifindex"
+        echo "eth2: $2 0 0 0 0 0 0 0 $3 0" > "$PROC_NET_DEV"
+        iface_account
+        tr '\n' / < "$STATE_DIR/wan.tsv" >> "$T/identity-results"
+    }
+    sample_dev 3 500 900
+    sample_dev 3 2 920
+    sample_dev 8 7000 9000
+    sample_dev 8 7002 9001
+)
+chk "28 计数单向归零与同名接口重建" "0/0/2/20/2/20/4/21/" "$(cat "$T/identity-results")"
+
+# Rounded wall seconds and monotonic milliseconds must share scan boundaries.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(dirname "$COLLECTOR")" python3 - "$T" <<'PYTHON'
+import json, os, sys, time
+from pathlib import Path
+import window
+
+os.chdir(sys.argv[1])
+Path("epoch").write_text("test")
+Path("devices.tsv").touch()
+Path("window.tsv").write_text("#totals\t0\t0\n")
+window.unifi.load = lambda: ("missing", {})
+base = int(time.time()) - 30
+def scan(end, tick, duration):
+    Path("conntrack.json").write_text(json.dumps(dict(available=True, sampled_at=base+end,
+        sample_mono_ms=tick, interval_ms=duration)))
+    window.publish("auto", 10)
+    return json.loads(Path("window.json").read_text())
+
+assert scan(0, 10000, 0)["coverage"] == "unavailable"
+a = scan(13, 22530, 12530)
+b = scan(26, 35890, 13360)
+assert a["start"] == base and a["end"] == b["start"] == base+13
+assert b["end"] == base+26 and b["interval_ms"] == 13360
+assert scan(26, 35890, 13360) == b
+assert scan(29, 36900, 1000)["coverage"] == "unavailable"
+PYTHON
+chk "29 窗口边界连续、重放不变、断档不发布" "0" "$?"
+
+# Never access a real NPU. Check the exact reply layout including 64-bit sums.
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(dirname "$COLLECTOR")" python3 - <<'PYTHON'
+import errno, ipaddress, struct, time
+from unittest.mock import patch
+import identity
+
+a = ipaddress.ip_address("192.0.2.1")
+b = ipaddress.ip_address("198.51.100.1")
+batch = [(str(i), a, b, 2000+i, 443, 6, 2**32) for i in range(32)]
+def reply(fd, cmd, buf, mutate=True):
+    if cmd == 0xc2085273:
+        struct.pack_into("<II", buf, 0, 8, 0x11111111)
+        return 0
+    assert cmd == 0xc8445274 and len(buf) == 2116
+    for index in (0, 32, 35):
+        struct.pack_into("<Q", buf, 1732 + index*8, 32 * 2**32)
+    buf[2080:2112] = bytes([1])*32
+    return 0
+
+with patch.object(identity.fcntl, "ioctl", side_effect=reply) as call:
+    expected = [(str(i), "SSL/TLS") for i in range(32)]
+    assert identity.assist(0, batch, 0) == [] and not call.called
+    assert identity.assist(0, batch, time.monotonic()+5) == expected and call.call_count == 1
+    def old(fd, cmd, buf, *args):
+        if cmd == 0xc8445274:
+            raise OSError(errno.ENOTTY, "old driver")
+        return reply(fd, cmd, buf)
+    call.side_effect = old
+    assert identity.assist(0, batch, time.monotonic()+5) == expected[:8]
+    call.side_effect = lambda *args: 0
+    try:
+        identity.assist(0, batch, time.monotonic()+5)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted corrupt accounting reply")
+PYTHON
+chk "30 CX0 批量校验、过期、旧驱动和错误回执" "0" "$?"
+
+# A CT outage must only suppress directions whose nft bill actually committed.
+# Preserve a previously billed B upload, even if the collector is restarted.
+for target in acct.ct-overlap acct.abs clients.tsv; do
+    (
+        . "$T/collector-functions.sh"
+        LAN6_AWK=$(cat "$SELF/../root/usr/share/traffic/lan6.awk") || exit 1
+        STATE_DIR="$T/gap-$target"
+        CFG_DATADIR="$STATE_DIR/history"
+        UCI=/bin/true
+        CFG_LAN4=10.0.0.
+        uci_get() { echo 1; }
+        hnat_accounting() { return 1; }
+        acct_available() { return 0; }
+        acct_sync() { return 0; }
+        log() { :; }
+        acct_read() {
+            if [ "$1" = pre ]; then
+                printf '10.0.0.1\t100\n10.0.0.2\t10\n'
+            else
+                printf '10.0.0.1\t0\n10.0.0.2\t0\n'
+            fi
+        }
+        mv() {
+            if [ "$3" = "$STATE_DIR/$target" ] && [ ! -f "$STATE_DIR/failed" ]; then
+                touch "$STATE_DIR/failed"
+                return 1
+            fi
+            command mv "$@"
+        }
+        init_state
+        printf '10.0.0.2\t10\t0\t10\n' > "$STATE_DIR/clients.tsv"
+        printf '10.0.0.2\t0\t1\n' > "$STATE_DIR/acct.ct-overlap"
+        printf 'pre\t10.0.0.2\t10\n' > "$STATE_DIR/acct.abs"
+        CT_CONTIGUOUS=0
+        account_clients
+        classify
+        [ -f "$STATE_DIR/failed" ] && [ -s "$STATE_DIR/acct.off" ] &&
+            [ ! -f "$STATE_DIR/sample.tsv" ] && [ "$ACCT_ON" = 0 ] || exit 1
+        init_state
+        CT_CONTIGUOUS=1
+        printf 'ipv4|tcp|10.0.0.1|42000|192.0.2.1|443|z:0|id:1\t160\t300\nipv4|tcp|10.0.0.2|42000|192.0.2.2|443|z:0|id:2\t40\t50\n' > "$STATE_DIR/flow.delta"
+        account_clients
+        classify || exit 1
+        [ "$CLIENT_LIMITED" = 1 ] && [ ! -e "$STATE_DIR/acct.ct-overlap" ] &&
+            awk '$1=="10.0.0.1" && $2==460 && $3==300 && $4==160 {a++}
+                 $1=="10.0.0.2" && $2==60 && $3==50 && $4==10 {b++}
+                 END {exit !(a==1 && b==1)}' "$STATE_DIR/clients.tsv" &&
+            awk '{u+=$2;d+=$3} END {exit !(u==200 && d==350)}' "$STATE_DIR/totals.tsv"
+    )
+    chk "31 $target 替换失败时只排除已入账方向" "0" "$?"
+done
+
+# Validate the actual snapshot, including a zero from a working CT source.
+(
+    . "$T/collector-functions.sh"
+    STATE_DIR="$T/client-coverage"
+    CFG_DATADIR="$STATE_DIR/history"
+    UCI=/bin/true
+    init_state
+    WAN_IF=eth1
+    printf '222\n333\n' > "$STATE_DIR/wan.tsv"
+    write_summary && cp "$STATE_DIR/summary.json" "$T/missing.json" || exit 1
+    CLIENT_CT_OK=1
+    write_summary && cp "$STATE_DIR/summary.json" "$T/zero.json" || exit 1
+    CLIENT_LIMITED=1
+    printf '192.0.2.1\t33\t13\t20\n' > "$STATE_DIR/clients.tsv"
+    write_summary && cp "$STATE_DIR/summary.json" "$T/limited.json" || exit 1
+    for mode in absent malformed; do
+        rm -f "$STATE_DIR/clients.tsv"
+        if [ "$mode" = malformed ]; then printf '192.0.2.1\tbad\n' > "$STATE_DIR/clients.tsv"; fi
+        write_summary && cp "$STATE_DIR/summary.json" "$T/$mode.json" || exit 1
+    done
+    python3 - "$T" <<'PYTHON'
+import json,sys
+from pathlib import Path
+for case, coverage, value in [('missing','unavailable',0),('zero','observed',0),
+                              ('limited','limited',33),('absent','unavailable',None),
+                              ('malformed','unavailable',None)]:
+    d=json.loads((Path(sys.argv[1])/(case+'.json')).read_text())
+    assert d['client_coverage']==coverage, case
+    assert d['iface']==dict(dev='eth1',down=222,up=333)
+    assert d['totals'].get('client_bytes')==value,case
+    assert d['totals'].get('client_count')==(1 if value else value),case
+PYTHON
+)
+chk "32 客户端缺测、实测零、受限、账本异常均保留 WAN" "0" "$?"
 
 echo
 if [ "$fail" = 0 ]; then echo "=== 全部通过 ==="; else echo "=== 有失败 ==="; fi

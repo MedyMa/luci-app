@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: Apache-2.0
+# Runs only after S95done. No enrollment on package install or restart.
+START=99
+
+boot() {
+	[ -z "$IPKG_INSTROOT" ] || return 0
+	[ -x /etc/rc.d/S95done ] || return 0
+	[ -r /proc/sys/kernel/random/boot_id ] || return 0
+	[ -L /overlay/.fs_state ] && [ "$(readlink /overlay/.fs_state)" = 2 ] || return 0
+	[ -b /dev/fitrw ] || return 0
+	[ ! -e /tmp/mtk-preinit-ok ] && [ ! -e /tmp/mtk-boot-ready ] || return 0
+	[ ! -e /tmp/sysupgrade.tar ] && [ ! -e /sysupgrade.tgz ] || return 0
+	# A boot witness on tmpfs only. Separate operator approval is mandatory.
+	local witness
+	witness="$(mktemp /tmp/traffic-boot.XXXXXX)" || return 0
+	cat /proc/sys/kernel/random/boot_id > "$witness" && ln -T "$witness" /tmp/traffic-fitrw-boot 2>/dev/null
+	rm -f "$witness"
+}
