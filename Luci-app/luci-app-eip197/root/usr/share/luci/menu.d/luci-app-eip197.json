@@ -1,0 +1,11 @@
+{
+  "admin/mtk": {
+    "title": "MTK", "order": 80,
+    "action": { "type": "firstchild", "recurse": true }
+  },
+  "admin/mtk/eip197": {
+    "title": "EIP-197", "order": 56,
+    "action": { "type": "view", "path": "mtk/eip197" },
+    "depends": { "acl": ["luci-app-eip197"] }
+  }
+}
