@@ -1,0 +1,2564 @@
+#!/usr/bin/python3 -BS
+# SPDX-License-Identifier: GPL-2.0-only
+from contextlib import ExitStack
+import fcntl
+import glob
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+
+BIN = '/usr/sbin/dpdk'
+INIT = '/etc/init.d/dpdk'
+NS = '/var/run/netns/dpdklab'
+IP = '/usr/libexec/ip-full'
+LAB = ('dpdklab0', 'dpdklab1')
+MIRROR = 'dpdkmirror0'
+SAMPLE = '/var/run/dpdk-sample.json'
+CLIENT_LIMIT = 128 * 1024  # 1024 local IPv6 rows, sizes and sample metadata
+PREFERENCE = '/etc/dpdk-monitor'
+LOCK = '/var/lock/dpdk.lock'
+RESTORE_WAIT = 60
+SOURCE_GRACE = 15
+METHODS = {key: {} for key in ('status', 'snapshot', 'start', 'stop', 'probe')}
+METHODS['status'] = {'history': False}
+METHODS['monitor'] = {'source': ''}
+METHODS['lookup'] = {'mac': ''}
+for key in ('add', 'del'):
+    METHODS[key] = {'mac': '', 'port': 0}
+
+
+def run(*args, timeout=5):
+    proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+    return proc.stdout.decode('utf-8').strip()
+
+
+def service():
+    services = json.loads(run('/bin/ubus', 'call', 'service', 'list', '{"name":"dpdk"}'))
+    if not isinstance(services, dict) or services.get('error'):
+        raise ValueError
+    entry = services.get('dpdk', {})
+    if not isinstance(entry, dict):
+        raise ValueError
+    instances = entry.get('instances', {})
+    if not isinstance(instances, dict) or any(
+            name not in ('lab', 'monitor', 'restore') or not isinstance(info, dict) or
+            type(info.get('running')) is not bool for name, info in instances.items()):
+        raise ValueError
+    lab = instances.get('lab', {}).get('running') is True
+    monitor = instances.get('monitor', {})
+    if monitor.get('running') is True:
+        return ('conflict' if lab else 'monitor'), monitor.get('pid')
+    return ('isolated' if lab else 'normal'), None
+
+
+def valid_device(name):
+    return isinstance(name, str) and name != 'lo' and re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}', name)
+
+
+def ports(isolated=False, *, counters=True):
+    args = [IP, '-n', 'dpdklab'] if isolated else [IP]
+    result = {}
+    options = ['-j', '-s'] if counters else ['-j']
+    for row in json.loads(run(*args, *options, 'link', 'show')):
+        name = row.get('ifname')
+        if not valid_device(name) or (isolated and name not in (*LAB, MIRROR)):
+            continue
+        flags = row.get('flags', [])
+        up = 'UP' in flags and 'LOWER_UP' in flags
+        mtu = row.get('mtu')
+        stats = row.get('stats64') or row.get('stats') or {}
+        port = dict(name=name, up=up, mtu=mtu, index=row.get('ifindex'),
+                    ready=up and not row.get('master') and mtu == 1500,
+                    sample=up and row.get('link_type') == 'ether' and
+                    not os.path.isdir('/sys/class/net/' + name + '/wireless') and
+                    not re.fullmatch(r'(?:ra[ix]?|apcli[xi]?|wlan|wds)[0-9]+', name))
+        for direction in ('rx', 'tx'):
+            value = stats.get(direction, {}).get('bytes')
+            if type(value) is int and 0 <= value < 2**53:
+                port[direction] = value
+        result[name] = port
+    if isolated:
+        # Never infer L3 isolation from link flags. Match by both name and
+        # ifindex so a namespace change cannot splice together two devices.
+        addresses = json.loads(run(*args, '-j', 'addr', 'show'))
+        for name in LAB:
+            port = result.get(name)
+            if not port:
+                continue
+            rows = [r for r in addresses if r.get('ifname') == name]
+            port['unaddressed'] = (type(port['index']) is int and port['index'] > 0 and
+                                   len(rows) == 1 and rows[0].get('ifindex') == port['index']
+                                   and rows[0].get('addr_info') == [])
+            port['ready'] = (port['ready'] and port['unaddressed'] and
+                             rows[0].get('link_type') == 'ether' and not rows[0].get('master'))
+    return result
+
+
+def interfaces(*, counters=True):
+    # Only devices actually bound to netifd LAN/WAN. Never add the two
+    # counters together: forwarded frames may be visible on both sides.
+    devices = ports(counters=counters)
+    root = json.loads(run('/bin/ubus', 'call', 'network.interface', 'dump'))
+    result = {}
+    if not isinstance(root, dict) or not isinstance(root.get('interface'), list):
+        raise ValueError
+    for row in root['interface']:
+        key = row.get('interface')
+        if key not in ('lan', 'wan'):
+            continue
+        for name in (row.get('device'), row.get('l3_device')):
+            if name in devices:
+                result[key] = dict(devices[name], sample=devices[name]['sample'] and row.get('up') is True)
+                break
+    return result
+
+
+def sources():
+    values = interfaces()
+    if os.path.exists(NS):
+        try:
+            values.update(ports(True))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return values
+
+
+def get_source(key):
+    if key not in ('lan', 'wan', MIRROR):
+        raise ValueError
+    # Keep revalidating the binding and link flags before every window.
+    # Only the UI needs the full interface counter dump.
+    row = (ports(True) if key == MIRROR else interfaces(counters=False)).get(key)
+    if not row or not row['sample'] or type(row['index']) is not int or row['index'] <= 0:
+        raise ValueError
+    return row
+
+
+def validate_sample(stats):
+    if not isinstance(stats, dict):
+        raise ValueError
+    for k in ('frames','bytes','ipv4','ipv6','arp','tagged','duration_ms'):
+        if type(stats.get(k)) is not int or not 0 <= stats[k] < 2**53:
+            raise ValueError
+    # Missing classifier data cannot establish a measured zero.
+    npu_frames = stats.get('npu_frames')
+    if ('npu_frames' in stats and
+            (type(npu_frames) is not int or not 0 <= npu_frames <= stats['frames'])):
+        raise ValueError
+    if 'cpu_frames' in stats and (type(stats['cpu_frames']) is not int or
+            npu_frames is None or stats['cpu_frames'] + npu_frames != stats['frames']):
+        raise ValueError
+    if 'rx_wait' in stats and stats['rx_wait'] not in ('socket', 'timer'):
+        raise ValueError
+    classifier = stats.get('classifier')
+    if classifier not in (None, 'active', 'ready', 'cpu', 'fallback'):
+        raise ValueError
+    if ((classifier == 'active' and not npu_frames) or
+            (classifier in ('cpu', 'ready') and npu_frames)):
+        raise ValueError
+    if 'classifier_reason' in stats:
+        reasons = {'cpu': ('load_gate', 'unavailable', 'probe_busy', 'probe_failed', 'expired'),
+                   'fallback': ('expired', 'batch_failed', 'flow_failed')}
+        if stats['classifier_reason'] not in reasons.get(classifier, ()):
+            raise ValueError
+    if 'l2_busy_frames' in stats or 'l2_deferred_frames' in stats:
+        busy, deferred = stats.get('l2_busy_frames'), stats.get('l2_deferred_frames')
+        if (type(busy) is not int or type(deferred) is not int or
+                min(busy, deferred) < 0 or npu_frames is None or
+                busy + deferred + npu_frames > stats['frames']):
+            raise ValueError
+    for k, limit in (('socket_drops', 2**32 - 1), ('truncated', stats['frames'])):
+        if k in stats and (type(stats[k]) is not int or not 0 <= stats[k] <= limit):
+            raise ValueError
+    if 'socket_packets' in stats and (type(stats['socket_packets']) is not int or
+            'socket_drops' not in stats or
+            not stats['frames'] + stats['socket_drops'] <= stats['socket_packets'] < 2**32):
+        raise ValueError
+    if (stats['frames'] > 65536 or stats['tagged'] > stats['frames'] or
+            stats.get('limited') is not (stats['frames'] == 65536) or
+            sum(stats[k] for k in ('ipv4','ipv6','arp')) > stats['frames']):
+        raise ValueError
+    if (not stats['duration_ms'] or bool(stats['frames']) != bool(stats['bytes']) or
+            (not stats['frames'] and stats.get('socket_drops'))):
+        raise ValueError
+
+
+def sample(pid, *, local=False):
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        with open(SAMPLE) as f:
+            raw = f.read(8193)
+            if len(raw) > 8192:
+                return None
+            row = json.loads(raw)
+        if (not isinstance(row, dict) or type(row.get('time')) is not int or
+                type(row.get('pid')) is not int or type(row.get('index')) is not int or
+                row['index'] <= 0):
+            return None
+        validate_sample(row['stats'])
+        age = int(time.monotonic() * 1000) - row['time']
+        if (row['pid'] == pid and 0 <= age < 8000 and
+                row['source'] in ('lan', 'wan', MIRROR) and valid_device(row['name'])):
+            if local:
+                if not isinstance(row['stats'].get('ppe_delta'), dict):
+                    return None
+                with open(SAMPLE + '.clients', 'rb') as f:
+                    payload = f.read(CLIENT_LIMIT + 1)
+                if len(payload) > CLIENT_LIMIT:
+                    return None
+                detail = json.loads(payload)
+                if not isinstance(detail, dict) or any(detail.get(k) != row[k] for k in
+                        ('pid', 'time', 'index', 'name', 'source', 'session')):
+                    return None
+                row['client_bytes'] = detail['clients']
+                row['policy_review'] = detail.get('policy_review')
+            return dict(row, age_ms=age)
+    except (ValueError, OSError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def usage(value, *, all_cores=False):
+    # Keep the five-core mean for display. The classifier runs on Core0,
+    # which can be saturated even when the other four cores are idle.
+    # Joint RX can execute on any receive core. Gate it on the maximum.
+    if (not isinstance(value, dict) or value.get('available') is not True or
+            type(value.get('schema')) is not int or value['schema'] != 1 or
+            value.get('coverage') != 'complete' or value.get('unit') != 'mean_core_busy_percent' or
+            type(value.get('core_count')) is not int or value['core_count'] != 5 or
+            type(value.get('percent_milli')) is not int or
+            not 0 <= value['percent_milli'] <= 100000):
+        return None, None
+    mean = value['percent_milli']
+    if 'cores' not in value:
+        # Legacy providers only support display and average-based backoff.
+        return mean, None
+    cores = value['cores']
+    if (not isinstance(cores, dict) or set(cores) != {'Core0', 'Core1', 'Core2', 'Core3', 'CoreM'} or
+            any(type(v) is not int or not 0 <= v <= 100000 for v in cores.values())):
+        return None, None
+    total = sum(cores.values())
+    if mean != (max(1, total // 5) if total else 0):
+        return None, None
+    return mean, max(cores.values()) if all_cores else max(mean, cores['Core0'])
+
+
+def load_sample(*, all_cores=True):
+    # A cached display sample cannot establish freshness for a new RX window.
+    try:
+        result = subprocess.run(['/usr/bin/mtk-npu-usage'], timeout=2,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, check=True)
+        return usage(json.loads(result.stdout), all_cores=all_cores)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        return None, None
+
+
+def live_load():
+    return load_sample()[1]
+
+
+def returns():
+    # HOST-visible RX DMA returns only. Never infer full hardware totals.
+    try:
+        with open('/proc/npu/dataplane') as f:
+            data = f.read(8193)
+        rows = data.splitlines()
+        if len(data) > 8192 or rows[:2] != [
+                '# schema=1 source=rx_dma_tunnel_reason coverage=cpu_returns unit=inner_frame_bytes',
+                '# index generation ifindex rx_packets rx_bytes']:
+            return None
+        result = {}
+        for line in rows[2:]:
+            fields = line.split()
+            if len(fields) != 5 or any(len(x) > 20 or not x.isascii() or not x.isdigit() for x in fields):
+                return None
+            i, gen, idx, packets, length = map(int, fields)
+            if i >= 32 or i in result or not 0 < idx < 2**31 or max(gen, packets, length) >= 2**64:
+                return None
+            result[i] = (gen, idx, packets, length)
+        return result
+    except (OSError, ValueError):
+        return None
+
+
+def returned(before, after):
+    if not before or not after or before.keys() != after.keys():
+        return None
+    frames = size = 0
+    for i, a in before.items():
+        b = after[i]
+        if a[:2] != b[:2] or b[2] < a[2] or b[3] < a[3]:
+            return None
+        frames += b[2] - a[2]
+        size += b[3] - a[3]
+    if max(frames, size) < 2**53:
+        return dict(frames=frames, bytes=size)
+    return None
+
+
+# These files are system-wide observations. Opening acquires a bounded
+# window; the first read freezes it. No sample is charged to an interface.
+COPY_FIELDS = 'observed keepalive sampled qdma wdma both ipv4 ipv6 unmatched'
+PATH_FIELDS = 'frames qdma wdma ipv4 ipv6 tagged verified'
+RX_FIELDS = 'ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles'
+
+
+WIFI_RX = 'from_wdma to_wdma both wifi_bytes wifi_ipv4 wifi_ipv6 wifi_arp wifi_vlan'
+WIFI_PATH = 'wifi from_wdma to_wdma both wifi_ipv4 wifi_tagged wifi_sampled wifi_verified'
+
+
+RX_QUALITY = 'peak_pending partial'
+
+
+def observer_rows(stream, schema, fields, count, extra=None, quality=None):
+    text = stream.read(2049)
+    lines = text.splitlines()
+    if quality and lines and lines[0] == f'# {schema}-v4 {fields} {extra} {quality} candidates stride':
+        schema += '-v4'
+        fields += ' ' + extra + ' ' + quality + ' candidates stride'
+    elif quality and lines and lines[0] == f'# {schema}-v3 {fields} {extra} {quality}':
+        schema += '-v3'
+        fields += ' ' + extra + ' ' + quality
+    elif extra and lines and lines[0] == '# ' + schema + '-v2 ' + fields + ' ' + extra:
+        schema += '-v2'
+        fields += ' ' + extra
+    else:
+        schema += '-v1'
+    if (len(text) > 2048 or not text.endswith('\n') or len(lines) != count + 1 or
+            lines[0] != '# ' + schema + ' ' + fields):
+        raise ValueError
+    names = fields.split()
+    for line in lines[1:]:
+        values = line.split()
+        if (len(values) != len(names) or
+                any(len(v) > 10 or not v.isascii() or not v.isdigit() for v in values)):
+            raise ValueError
+        yield dict(zip(names, map(int, values)))
+
+
+def wifi_counts_valid(row, n):
+    src, dst, both = (row[k] for k in ('from_wdma', 'to_wdma', 'both'))
+    return both <= min(src, dst) and src + dst - both == n
+
+
+def hardware_counts(copies, rx, paths=None):
+    result = {}
+    if copies is not None:
+        try:
+            c, = observer_rows(copies, 'ppe-copy', COPY_FIELDS, 1)
+            n = c['ipv4'] + c['ipv6']
+            if (c['observed'] <= 4096 and c['observed'] == c['keepalive'] + c['sampled'] and
+                    c['observed'] == n + c['unmatched'] and c['both'] <= min(c['qdma'], c['wdma']) and
+                    c['qdma'] + c['wdma'] - c['both'] <= n):
+                result['ppe_copies'] = c
+        except (OSError, ValueError):
+            pass
+    if rx is not None:
+        try:
+            checked = 0
+            totals = dict(attempted_rings=0, valid_rings=0)
+            for i, r in enumerate(observer_rows(rx, 'tdma-rx', RX_FIELDS, 4, WIFI_RX, RX_QUALITY)):
+                n = r['frames']
+                if (r['ring'] != i or not n + r['rejected'] <= r['attempts'] <= 512 or
+                        max(r['wdma'], r['qdma'], r['vlan'], r['ipv4'] + r['ipv6'] + r['arp']) > n or
+                        not 16 * n <= r['bytes'] <= 1600 * n or r['cycles'] >= 2**32):
+                    raise ValueError
+                if 'stride' in r:
+                    stride = r.pop('stride')
+                    if (not 1 <= stride <= 256 or stride & (stride - 1) or
+                            totals.setdefault('stride', stride) != stride or
+                            r['candidates'] + r['rejected'] > r['attempts'] or
+                            n != (r['candidates'] + stride - 1) // stride):
+                        raise ValueError
+                if 'wifi_bytes' in r:
+                    w = r['wdma']
+                    other = n - w
+                    b = r['bytes'] - r['wifi_bytes']
+                    protocols = ('ipv4', 'ipv6', 'arp')
+                    if (not wifi_counts_valid(r, w) or
+                            not 16 * w <= r['wifi_bytes'] <= 1600 * w or
+                            not 16 * other <= b <= 1600 * other or
+                            r['wifi_vlan'] > w or not 0 <= r['vlan'] - r['wifi_vlan'] <= other or
+                            any(r['wifi_' + k] > r[k] for k in protocols) or
+                            sum(r['wifi_' + k] for k in protocols) > w or
+                            sum(r[k] - r['wifi_' + k] for k in protocols) > other):
+                        raise ValueError
+                if 'peak_pending' in r:
+                    if (r['peak_pending'] > 51 or (n and not r['peak_pending']) or
+                            not r['rejected'] <= r['partial'] <= r['attempts'] or
+                            (not r['attempts'] and r['peak_pending'])):
+                        raise ValueError
+                # A generation mismatch is returned as an all-zero ring.
+                # Count only rings with frames or a clean empty observation.
+                if not r['attempts'] and r['cycles']:
+                    raise ValueError
+                if r['attempts']:
+                    checked |= 1 << i
+                    totals['attempted_rings'] += 1
+                    if n or not (r['rejected'] or r.get('partial')):
+                        totals['valid_rings'] += 1
+                totals['limit_rings'] = totals.get('limit_rings', 0) + (r['attempts'] == 512)
+                for k, value in r.items():
+                    if k == 'peak_pending':
+                        totals[k] = max(totals.get(k, 0), value)
+                    elif k != 'ring':
+                        totals[k] = totals.get(k, 0) + value
+            # Optional r36 evidence from this exact sealed file. Reading a
+            # global progress file here could pair two different generations.
+            try:
+                import struct
+                gen, crx, drx = struct.unpack('=III', fcntl.ioctl(rx.fileno(), 0x800c5276, bytes(12)))
+                if 0 < gen < 0xffffffff and (crx | drx) < 16:
+                    totals['generation'] = gen
+                    totals['moved_rings'] = bin(crx | drx).count('1')
+                    # Never match a cursor change to a check on a different ring.
+                    totals['unchecked_moved'] = bin((crx | drx) & ~checked).count('1')
+            except (OSError, AttributeError, ValueError, struct.error):
+                pass
+            result['tdma_rx'] = totals
+        except (OSError, ValueError):
+            pass
+    if paths is not None:
+        try:
+            row, = observer_rows(paths, 'path-l2', PATH_FIELDS, 1, WIFI_PATH)
+            n = row['frames']
+            if 'wifi' in row:
+                w = row['wifi']
+                if (w > 32 or n + w > 128 or not wifi_counts_valid(row, w) or
+                        max(row['wifi_ipv4'], row['wifi_tagged'], row['wifi_sampled']) > w or
+                        (row['verified'], row['wifi_verified']) not in ((0, 0), (n, w))):
+                    raise ValueError
+            if (n <= 128 and n == row['qdma'] + row['wdma'] == row['ipv4'] + row['ipv6']
+                    and row['verified'] in (0, n) and row['tagged'] <= n):
+                result['path_l2'] = row
+        except (OSError, ValueError):
+            pass
+    return result
+
+
+def observation(hardware, copies, paths, rx_state):
+    # A zero-filled Wi-Fi slot does not establish that the PPE reader ran.
+    c = hardware.get('ppe_copies')
+    p = hardware.get('path_l2')
+    t = hardware.get('tdma_rx')
+    ingress = 'unavailable' if paths is None else 'invalid'
+    if p:
+        ingress = 'limited' if p['frames'] + p.get('wifi', 0) == 128 else 'valid'
+    ppe = 'unavailable' if copies is None else 'invalid'
+    if c:
+        ppe = 'limited' if c['observed'] == 4096 else 'valid'
+    wifi = 'unavailable'
+    if c and p and 'wifi' in p:
+        w = p['wifi']
+        if (w > c['wdma'] or p['wifi_sampled'] > c['sampled'] or
+                w - p['wifi_sampled'] > c['keepalive'] or
+                p['wifi_ipv4'] > c['ipv4'] or w - p['wifi_ipv4'] > c['ipv6']):
+            wifi = 'invalid'
+        elif w == 32 or ppe == 'limited' or w < c['wdma'] or c['unmatched']:
+            wifi = 'limited'
+        else:
+            wifi = 'valid'
+    tdma = rx_state
+    if t:
+        if t.get('unchecked_moved'):
+            tdma = 'limited' if t['frames'] else 'incomplete'
+        elif not t['attempted_rings']:
+            tdma = 'incomplete' if t.get('moved_rings') else 'idle'
+        elif not t['frames'] and (t['rejected'] or t.get('partial')):
+            tdma = 'incomplete'
+        elif (t['limit_rings'] or t['rejected'] or t.get('partial') or
+              t['valid_rings'] < 4 or t.get('stride', 1) > 1):
+            tdma = 'limited'
+        else:
+            tdma = 'valid'
+    return dict(ingress=ingress, ppe=ppe, wifi=wifi, tdma=tdma)
+
+
+def observe(stack, path):
+    try:
+        return stack.enter_context(open(path, 'r', encoding='ascii'))
+    except OSError:
+        return None
+
+
+def saved_source():
+    # Never evaluate a backup as shell, or trust a saved device name/index.
+    try:
+        fd = os.open(PREFERENCE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as f:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                return {b'lan\n': 'lan', b'wan\n': 'wan'}.get(f.read(5))
+    except OSError:
+        pass
+    return None
+
+
+def remember(key):
+    if key not in ('off', 'lan', 'wan'):
+        return
+    # In-place package upgrades can skip rc.common enable. r25 had no START.
+    if key != 'off':
+        if not (os.path.islink('/etc/rc.d/S99dpdk') and os.path.islink('/etc/rc.d/K10dpdk')):
+            run(INIT, 'enable')
+        if saved_source() == key:
+            return
+    tmp = PREFERENCE + '.' + os.urandom(8).hex()
+    with open(tmp, 'xb') as f:
+        try:
+            f.write((key + '\n').encode('ascii'))
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, PREFERENCE)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+
+
+def restore():
+    key = saved_source()
+    if not key:
+        return
+    # Do not hold the RPC lock while waiting for netifd. A manual stop
+    # during this window cancels the request before a sampler is launched.
+    end = time.monotonic() + RESTORE_WAIT
+    while time.monotonic() < end and saved_source() == key:
+        try:
+            get_source(key)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            time.sleep(1)
+            continue
+        with open(LOCK, 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # A concurrent RPC may be stopping or changing the monitor.
+                # Retry only lock acquisition, never a submitted procd start.
+                time.sleep(.5)
+                continue
+            if time.monotonic() < end and saved_source() == key:
+                print(f'dpdk monitor: requesting saved {key} monitor restore', file=sys.stderr)
+                call('monitor', {'source': key})
+        return
+
+
+# One immutable HNAT window per sample. This supplements the display only:
+# the same bytes can already be in conntrack, nft and interface counters.
+PPE_LOCAL = '/sys/kernel/debug/hnat/local_flow_deltas'
+PPE_WINDOW = '/sys/kernel/debug/hnat/flow_deltas'
+PPE_RULES = '/etc/dpdk-flow.rules'
+PPE_DEVICE = '/proc/npu/mirror'
+PPE_IOCTL = 0xc0005274 | (2116 << 16)  # _IOWR('R', 0x74, dpdk_delta_batch)
+PPE_LIMIT = 196608
+
+
+def ppe_lan():
+    # Use actual LAN prefixes, never assume private addresses identify a LAN.
+    import ipaddress as ip
+    try:
+        data = json.loads(run('/bin/ubus', 'call', 'network.interface.lan', 'status', timeout=0.5))
+        if data.get('up') is not True:
+            return ()
+        rows = data.get('ipv4-address', []) + data.get('ipv6-address', [])
+        rows += [r['local-address'] for r in data.get('ipv6-prefix-assignment', [])
+                 if 'local-address' in r]
+        lan = [ip.ip_interface('%s/%d' % (r['address'], r['mask'])) for r in rows[:32]]
+        return tuple(v for v in lan if v.network.prefixlen and not v.ip.is_link_local)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return ()
+
+
+def ppe_bank(rules):
+    import struct
+    bank = b''.join(struct.pack('!BBBBHH16s', n.version, n.prefixlen, p, 0, a, b,
+                                n.network_address.packed) for n, p, a, b in rules)
+    return rules, bank.ljust(192, b'\0')
+
+
+def ppe_rules(flow=None):
+    import ipaddress as ip
+    import struct
+    rules = []
+    try:
+        if flow is not None and flow.get('invalid'):
+            raise ValueError
+        if flow is not None and 'rule_bank' in flow:
+            # Consume the exact rules used by this child, even if the file
+            # changed during sampling. Never expose the bank in snapshots.
+            text = flow['rule_bank']
+            if not isinstance(text, str) or not re.fullmatch(r'(?:[a-f0-9]{48}){0,8}', text):
+                raise ValueError
+            for family, bits, proto, pad, first, last, addr in struct.iter_unpack(
+                    '!BBBBHH16s', bytes.fromhex(text)):
+                if (family not in (4, 6) or proto not in (0, 6, 17) or pad or first > last or
+                        (family == 4 and any(addr[4:]))):
+                    raise ValueError
+                net = ip.ip_network((addr[:4] if family == 4 else addr, bits), strict=False)
+                rules.append((net, proto, first, last))
+        else:
+            # Older samplers have no rule bank. Stream comments as bytes
+            # and bound individual records, not the entire file.
+            with open(PPE_RULES, 'rb') as f:
+                while True:
+                    line = f.readline(159)
+                    if not line:
+                        break
+                    if line.startswith(b'#'):
+                        while line and not line.endswith(b'\n'):
+                            line = f.readline(159)
+                        continue
+                    if line in (b'\n', b'\r\n'):
+                        continue
+                    if (len(line) == 159 and not line.endswith(b'\n') or len(rules) >= 8 or
+                            not re.fullmatch(rb'[0-9a-fA-F:.]{1,47}/[0-9]{1,3}\s+[0-9]{1,3}'
+                                             rb'\s+[0-9]{1,5}\s+[0-9]{1,5}\s*', line)):
+                        raise ValueError
+                    cidr, proto, first, last = line.decode('ascii').split()
+                    addr, bits = cidr.split('/')
+                    net = ip.ip_network((addr, int(bits)), strict=False)
+                    proto, first, last = int(proto), int(first), int(last)
+                    if proto not in (0, 6, 17) or not 0 <= first <= last <= 65535:
+                        raise ValueError
+                    rules.append((net, proto, first, last))
+        if flow is not None and bool(rules) != flow['enabled']:
+            raise ValueError
+    except (ValueError, OSError):
+        return None, bytes(192)
+    return ppe_bank(rules)
+
+
+def ppe_rows(raw, lan):
+    import ipaddress as ip
+    if not raw.endswith('\n') or len(raw) > PPE_LIMIT:
+        raise ValueError
+    header, *lines = raw.splitlines()
+    name, *values = header.split()
+    duration, total, packets, skipped, missed, reads, unassigned = map(int, values)
+    bridge = name == 'ppe-delta-v2'
+    if (name not in ('ppe-delta-v1', 'ppe-delta-v2') or not 0 < duration <= 5000 or len(lines) > 1024 or
+            not 0 <= skipped <= total < 2**53 or not 0 <= packets < 2**53 or
+            not 0 <= missed < 2**53 or not 0 < reads < 2**53 or
+            not 0 <= unassigned <= packets or missed + len(lines) > reads):
+        raise ValueError
+    rows = []
+    bridge_bytes = 0
+    # Prefix ownership is valid only for this snapshot. Reuse the parsed
+    # endpoints of repeated flows, bounded by the 1024-row input limit.
+    endpoints = {}
+    router = {v.ip for v in lan}
+
+    def endpoint(text):
+        if text not in endpoints:
+            addr = ip.ip_address(text)
+            endpoints[text] = addr, any(addr in v.network for v in lan)
+        return endpoints[text]
+
+    for line in lines:
+        source, dest, *fields = line.split()
+        src, src_lan = endpoint(source)
+        dst, dst_lan = endpoint(dest)
+        sp, dp, proto, direction, size, count = map(int, fields)
+        if (src.version != dst.version or proto not in (6, 17) or not 0 <= direction <= (2 if bridge else 1)
+                or not 0 <= sp <= 65535 or not 0 <= dp <= 65535 or
+                not 0 <= size < 2**48 or not 0 <= count <= packets):
+            raise ValueError
+        # Normalize replies to the original tuple. A translated inbound
+        # destination may not identify a LAN host. Do not guess its owner.
+        local = src if src_lan else dst
+        client = None
+        if (src_lan != dst_lan and src not in router and dst not in router
+                and not (local.is_multicast or local.is_unspecified or local.is_link_local)
+                and not any(v.version == 4 and v.network.prefixlen < 31 and
+                            local in (v.network.network_address, v.network.broadcast_address) for v in lan)):
+            client = str(local)
+        if direction == 2:
+            bridge_bytes += size
+            direction = 0  # bridge rows are already in wire order
+        # The original initiator may be outside the LAN (e.g. inbound
+        # IPv6). Keep the client first and match only the remote service.
+        if client is not None and dst_lan:
+            src, dst, sp, dp = dst, src, dp, sp
+            direction ^= 1
+        rows.append((client, src, dst, sp, dp, proto, direction, size, count))
+    if sum(row[7] for row in rows) + skipped != total or sum(row[8] for row in rows) + unassigned != packets:
+        raise ValueError
+    return rows, dict(ms=duration, total=total, skipped=skipped, missed=missed,
+                      packets=packets, reads=reads, records=len(rows),
+                      bridge_bytes=bridge_bytes if bridge else None)
+
+
+# Load only in a monitor that sees nonempty HNAT windows. Keep the same
+# parser for the process lifetime, including a missing/older shared library.
+PPE_LIBRARY = '/usr/libexec/luci-dpdk-ppe.so'
+_ppe_parser = None
+_PPE_BATCH_SIZE = 2497  # tuples, client keys, CPU reference and key count
+_PPE_SUMMARY_SIZE = 144  # 11 totals, unknown, count and 5 ranked indices
+_PPE_CLIENT_SIZE = 56  # canonical address, upload, download
+
+
+def ppe_native(raw, lan, rules, bank, encoded=None):
+    global _ppe_parser
+    if (_ppe_parser is False or len(raw) > PPE_LIMIT or len(lan) > 32 or
+            not raw.endswith('\n') or not raw.isascii() or len(bank) != 192):
+        return None
+    count = raw.count('\n') - 1
+    if not 0 < count <= 1024 or '\r' in raw:
+        return None
+    try:
+        import ctypes as ct
+        import struct
+        if _ppe_parser is None:
+            lib = ct.CDLL(PPE_LIBRARY)
+            fn = lib.dpdk_ppe_v1
+            fn.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_char_p, ct.c_size_t,
+                           ct.c_char_p, ct.c_size_t, ct.c_void_p, ct.c_size_t]
+            fn.restype = ct.c_int
+            reduce = lib.dpdk_ppe_reduce_v1
+            reduce.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_size_t, ct.c_uint64,
+                               ct.c_void_p, ct.c_size_t]
+            reduce.restype = ct.c_int
+            encode = lib.dpdk_ppe_clients_v1
+            encode.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t]
+            encode.restype = ct.c_size_t
+            _ppe_parser = fn, reduce, encode
+        fn, reduce, encode = _ppe_parser
+        prefixes = b''.join(struct.pack('BB16s', v.version, v.network.prefixlen, v.ip.packed)
+                            for v in lan)
+        data = bytearray(raw, 'ascii')
+        data.append(0)
+        buf = bytearray(64 + ((count + 31) // 32) * _PPE_BATCH_SIZE)
+        if not fn(ct.byref(ct.c_char.from_buffer(data)), len(raw),
+                  prefixes, len(lan), bank, len(rules),
+                  ct.byref(ct.c_char.from_buffer(buf)), len(buf)):
+            return None
+        del data
+        ms, total, packets, skipped, missed, reads, records, bridge = struct.unpack_from('<8Q', buf)
+        if records != count or skipped > total:
+            return None
+        summary = bytearray(_PPE_SUMMARY_SIZE + count * _PPE_CLIENT_SIZE)
+        if not reduce(ct.byref(ct.c_char.from_buffer(buf, 64)), len(buf)-64, count, total-skipped,
+                      ct.byref(ct.c_char.from_buffer(summary)), len(summary)):
+            return None
+        clients, *leaders = struct.unpack_from('<6Q', summary, 96)
+        if clients > count or any(i >= clients for i in leaders[:min(clients, 5)]):
+            return None
+        if encoded is not None:
+            # 39 address characters, two 16-digit counters and punctuation.
+            encoded[:] = bytes(80 * clients + 3)
+            used = encode(ct.byref(ct.c_char.from_buffer(summary)), len(summary),
+                          ct.byref(ct.c_char.from_buffer(encoded)), len(encoded))
+            if not 2 <= used < len(encoded):
+                return None
+            del encoded[used:]
+    except (ImportError, OSError, AttributeError):
+        _ppe_parser = False
+        return None
+    except MemoryError:
+        return None
+    report = dict(ms=ms, total=total, packets=packets, skipped=skipped,
+                  missed=missed, reads=reads, records=records,
+                  bridge_bytes=None if bridge == 2**64 - 1 else bridge)
+    return memoryview(buf)[64:], report, summary
+
+
+def ppe_summary(summary, client_bytes):
+    import struct
+    totals = struct.unpack_from('<11Q', summary)
+    unknown, count, *leaders = struct.unpack_from('<7Q', summary, 88)
+
+    def client(i):
+        addr, up, down = struct.unpack_from('<40sQQ', summary, _PPE_SUMMARY_SIZE + i * _PPE_CLIENT_SIZE)
+        return addr.partition(b'\0')[0].decode('ascii'), up, down
+
+    top = []
+    for i in leaders[:min(count, 5)]:
+        key, up, down = client(i)
+        top.append((key, up + down))
+    if client_bytes is not None:
+        for i in range(count):
+            key, up, down = client(i)
+            client_bytes[key] = [up, down]
+    return list(totals), unknown, count, top
+
+
+def ppe_native_batch(native, start, count, bank, device, allowed):
+    import struct
+    offset = start // 32 * _PPE_BATCH_SIZE
+    batch = native[offset:offset + _PPE_BATCH_SIZE]
+    expected = batch[2112:2496]
+    buf = bytearray(2116)
+    struct.pack_into('<I', buf, 0, count)
+    buf[4:196] = bank
+    buf[196:1732] = batch[:1536]
+    return ppe_submit(buf, expected, device, allowed), expected
+
+
+def ppe_batch(rows, rules, bank, device, allowed):
+    import struct
+    clients = {}
+    sums = [0] * 43
+    # A closed window or CPU fallback needs only the sums. Never prepare
+    # a mailbox payload that cannot be submitted.
+    if device is not None:
+        matches = bytearray(32)
+        buf = bytearray(2116)
+        struct.pack_into('<I', buf, 0, len(rows))
+        buf[4:196] = bank
+    for i, (key, src, dst, sp, dp, proto, direction, size, _) in enumerate(rows):
+        idx = clients.setdefault((key, direction), len(clients))
+        match = 0
+        for j, (net, p, a, b) in enumerate(rules, 1):
+            if (not p or p == proto) and a <= dp <= b and dst in net:
+                match = j
+                break
+        if device is not None:
+            struct.pack_into('!BBHH16s16sBB', buf, 196 + 48*i, src.version, proto, sp, dp,
+                             src.packed, dst.packed, idx, direction)
+            struct.pack_into('<Q', buf, 236 + 48*i, size)
+            matches[i] = match
+        sums[idx] += size
+        sums[32 + (proto == 17)] += size
+        sums[34 + match] += size
+    if device is None:
+        return 'cpu', sums, clients
+    best = max(range(32), key=sums.__getitem__)
+    expected = struct.pack('<43QI32s4x', *sums, best, matches)
+    return ppe_submit(buf, expected, device, allowed), sums, clients
+
+
+def ppe_submit(buf, expected, device, allowed):
+    state = 'cpu'
+    # The worker may be stopped or paused while building the batch.
+    if device is not None and allowed():
+        try:
+            rc = fcntl.ioctl(device, PPE_IOCTL, buf, True)
+            if not rc and memoryview(buf)[1732:] == expected:
+                state = 'cx0'
+            else:
+                state = 'mismatch'
+        except BlockingIOError:
+            state = 'busy'
+        except OSError as e:
+            import errno
+            state = 'busy' if e.errno == errno.EBUSY else 'unavailable'
+    return state
+
+
+# A single monitor process spans all windows. Only a restart can
+# requalify a v6 reducer that returned a mathematically wrong answer.
+ppe_health = 'untested'
+
+
+def ppe_selftest(device, allowed):
+    import ipaddress as ip
+    rules, bank = ppe_bank([(ip.ip_network('192.0.2.0/25'), 6, 443, 443),
+                            (ip.ip_network('2001:db8::/48'), 17, 53, 53)])
+    a, b = ip.ip_address('192.0.2.1'), ip.ip_address('2001:db8::1')
+    rows = [(0, a, a, 1, 443, 6, 0, 0xffffffff, 1),
+            (1, b, b, 2, 53, 17, 1, 0x100000004, 1),
+            (0, a, a, 3, 80, 6, 1, 2, 1)]
+    return ppe_batch(rows, rules, bank, device, allowed)[0]
+
+
+def ppe_window(raw, load, lan, flow=None, client_bytes=None, review=None, *,
+               load_at, stopping):
+    global ppe_health
+    import struct
+    rules, bank = ppe_rules(flow)
+    encoded = client_bytes if isinstance(client_bytes, bytearray) else None
+    native = ppe_native(raw, lan, rules or [], bank, encoded)
+    if native is None:
+        rows, report = ppe_rows(raw, lan)
+        totals, by_client, split = [0] * 11, {}, {}
+    else:
+        native, report, summary = native
+        rows = range(report['records'])
+    if rules is None:
+        report['rules_error'] = True
+        rules = []
+    verified = errors = busy = 0
+    # Shadow only. A DNS match in a read-clear delta may predate the
+    # current policy. Never use it to change a route, CT or packet mark.
+    dns_slots = [35+j for j, (net, proto, lo, hi) in enumerate(rules)
+                 if lo == hi == 53]
+    audited = dns = 0
+    # Space submissions, never retry a batch. Bound added mailbox
+    # latency and share the driver's 4 ms rate limit with all observers.
+    with ExitStack() as stack:
+        # Count the load measurement, LAN lookup and parsing against the
+        # same five-second limit as the packet sampler. Never renew on retry.
+        deadline = min(time.monotonic() + 0.05, sample_deadline(load, load_at) / 1e9)
+
+        def allowed():
+            return not stopping() and time.monotonic() < deadline
+
+        device = None
+        if rows and ppe_health != 'disabled' and allowed():
+            try:
+                device = stack.enter_context(open(PPE_DEVICE, 'rb', buffering=0))
+            except OSError:
+                pass
+        earliest = 0
+        if device and ppe_health == 'untested':
+            state = ppe_selftest(device, allowed)
+            if state == 'cx0':
+                ppe_health = 'verified'
+                earliest = time.monotonic() + 0.004
+            else:
+                if state == 'mismatch':
+                    ppe_health = 'disabled'
+                if state == 'busy':
+                    busy = len(rows)
+                elif state != 'cpu':
+                    errors = 1
+                device = None
+        for start in range(0, len(rows), 32):
+            count = min(32, len(rows) - start)
+            if device and earliest < deadline and allowed():
+                wait = earliest - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+            if earliest >= deadline or not allowed():
+                device = None
+            if native is None:
+                state, sums, keys = ppe_batch(rows[start:start+count], rules, bank, device, allowed)
+            else:
+                if device is None:
+                    break  # all remaining CPU results are already included
+                state, expected = ppe_native_batch(native, start, count, bank, device, allowed)
+            earliest = time.monotonic() + 0.004
+            if state == 'cx0':
+                verified += count
+                if dns_slots:
+                    audited += count
+                    if native is None:
+                        dns += sum(sums[j] for j in dns_slots)
+                    else:
+                        dns += sum(struct.unpack_from('<Q', expected, j*8)[0] for j in dns_slots)
+            elif state == 'busy':
+                busy += count
+            elif state in ('mismatch', 'unavailable'):
+                if state == 'mismatch':
+                    ppe_health = 'disabled'
+                errors += 1
+                device = None
+            if native is not None:
+                continue
+            for (key, direction), j in keys.items():
+                if key is not None:
+                    split.setdefault(key, [0, 0])[direction] += sums[j]
+                by_client[key] = by_client.get(key, 0) + sums[j]
+            for j in range(11):
+                totals[j] += sums[32+j]
+    if native is None:
+        if not (sum(by_client.values()) == sum(totals[:2]) == sum(totals[2:]) ==
+                report['total'] - report['skipped']):
+            raise ValueError
+        unknown = by_client.pop(None, 0)
+        if any(sum(split[k]) != n for k, n in by_client.items()):
+            raise ValueError
+        if encoded is not None:
+            encoded[:] = json.dumps(split, separators=(',', ':')).encode('ascii')
+        elif client_bytes is not None:
+            client_bytes.update(split)
+        clients = len(by_client)
+        top = sorted(by_client.items(), key=lambda item: (-item[1], item[0]))[:5]
+    else:
+        totals, unknown, clients, top = ppe_summary(summary, None if encoded is not None else client_bytes)
+    if ppe_health == 'disabled':
+        report['cx0_disabled'] = True
+    if review is not None and audited and not report.get('cx0_disabled'):
+        review.update(cx0_rows=audited, dns_rule_bytes=dns)
+    return dict(report, tcp=totals[0], udp=totals[1], rules=totals[2:] if rules else None,
+                clients=clients, unknown=unknown, top=top, npu=verified,
+                cpu=len(rows)-verified, busy=busy, errors=errors, lan=bool(lan))
+
+
+# The monitor already owns both exclusive observation files. Never open a
+# competing window from rpcd, and never persist a request in UCI or /etc.
+PROBE = '/var/run/dpdk-ps.json'
+PROBE_TTL = 7000
+
+
+def probe_write(job):
+    tmp = PROBE + '.' + str(os.getpid())
+    try:
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC |
+                               os.O_NOFOLLOW, 0o600), 'w') as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(job, f, separators=(',', ':'))
+        os.replace(tmp, PROBE)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def probe_read(session):
+    if not session:
+        return None
+    try:
+        with open(PROBE) as f:
+            raw = f.read(4097)
+            if len(raw) > 4096:
+                return None
+            job = json.loads(raw)
+        if (isinstance(job, dict) and job.get('session') == session and
+                type(job.get('stamp')) is int and isinstance(job.get('state'), str)):
+            age = int(time.monotonic() * 1000) - job['stamp']
+            if 0 <= age < 60000:
+                if job['state'] == 'queued' and age >= PROBE_TTL:
+                    job['state'] = 'expired'
+                if job['state'] == 'running' and age >= PROBE_TTL + 6000:
+                    job['state'] = 'unknown'
+                return job
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def probe_gate(record, hw):
+    if not record or record['source'] not in ('lan', 'wan'):
+        return 'off'
+    stats = record['stats']
+    if not hw or not hw.get('ps_runtime') or not stats.get('ps_session'):
+        return 'unsupported'
+    if hw['ps_blocked'] or hw['paused'] or hw['quarantine']:
+        return 'blocked'
+    if hw['ps_busy']:
+        return 'busy'
+    if (stats.get('reduced') or type(stats.get('npu_milli')) is not int or not 0 <= stats['npu_milli'] < 95000
+            or record['age_ms'] >= 5000 or stats.get('classifier') not in ('active', 'ready')
+            or stats.get('rx_observer') not in ('idle', 'sampled')
+            or not isinstance(stats.get('tdma_rx'), dict)
+            or 'generation' not in stats['tdma_rx']):
+        return 'waiting'
+    return 'ready'
+
+
+def probe_status(record, hw):
+    gate = probe_gate(record, hw)
+    session = record['stats'].get('ps_session') if record else None
+    job = probe_read(session)
+    if job and job['state'] in ('queued', 'running'):
+        gate = 'busy'
+    if job and (job.get('unicast') or 'asm_source' in job):
+        job = None  # Local-only counters do not belong in LuCI status.
+    if job and 'token' in job:
+        job.pop('token')
+        job['train'] = True
+    if job:
+        job.pop('selection', None)
+        job.pop('window', None)
+        for key in ('request_id', 'arm_id', 'rx_witness', 'rx_train', 'ring_read_ms'):
+            job.pop(key, None)
+    return dict(gate=gate, last=job)
+
+
+def train_request(unicast=False, *, asm_source=None):
+    # The isolated HNAT split tool supplies a network-order IPv4 byte
+    # sequence packed as a little-endian word. No public RPC or auto-arm.
+    if asm_source is not None and (unicast or type(asm_source) is not int or
+                                   not 0 < asm_source < 2**32):
+        raise ValueError('无效组播来源')
+    # Optional framing on this local CLI stream only. Keep legacy two-line output.
+    request = None if unicast else os.environ.get('S07_REQUEST_ID')
+    if request is not None and not re.fullmatch('[0-9a-f]{32}', request):
+        raise ValueError('无效请求编号')
+    # Local root diagnostic only, never an RPC. Share the existing queue
+    # with the PPE probe, but do not touch PPE or request a second RX fd.
+    with open(LOCK, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode, pid = service()
+        record = current_sample(pid) if mode == 'monitor' else None
+        stats = record['stats'] if record else {}
+        session = stats.get('ps_session')
+        rx = stats.get('tdma_rx')
+        load = stats.get('npu_milli')
+        old = probe_read(session)
+        if (os.geteuid() != 0 or not session or stats.get('reduced') or record['source'] not in ('lan', 'wan') or
+                record['age_ms'] >= 5000 or not isinstance(rx, dict) or
+                not rx.get('generation') or rx.get('stride', 1) != 1 or
+                stats.get('rx_observer') not in ('idle', 'sampled') or
+                type(load) is not int or not 0 <= load < 95000 or
+                (old and old['state'] in ('running', 'queued')) or
+                pair_active() or dma_reserved()):
+            raise ValueError('需要已就绪的 LAN/WAN 旁路、1:1 RX、空闲窗口及低于 95% 的负载')
+        token = int.from_bytes(os.urandom(4), 'little')
+        if not token:
+            raise ValueError('请重新生成测试编号')
+        stamp = int(time.monotonic() * 1000)
+        job = dict(session=session, stamp=stamp, state='queued', token=token)
+        if request:
+            job['request_id'] = request
+        if unicast:
+            job['unicast'] = True
+        if asm_source is not None:
+            job['asm_source'] = asm_source
+        probe_write(job)
+    announced = False
+    while time.monotonic() * 1000 - stamp < PROBE_TTL + 6000:
+        row = probe_read(session)
+        if (not row or row.get('token') != token or row['stamp'] != stamp or
+                row.get('request_id') != request or row.get('asm_source') != asm_source):
+            raise ValueError('监测会话已变化')
+        if not unicast and row.get('armed') and row['state'] == 'running' and not announced:
+            ack = dict(token=token, state='armed')
+            if request:
+                if not row.get('arm_id'):
+                    raise ValueError('监测进程缺少本次接收窗口凭据')
+                ack.update(request_id=request, arm_id=row['arm_id'])
+            print(json.dumps(ack), flush=True)
+            announced = True
+        if row['state'] not in ('queued', 'running'):
+            if unicast:
+                return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed', 'token')}
+            if not announced and row['state'] in ('seen','absent','invalid','unobserved','limited'):
+                raise ValueError('接收窗口已结束，未确认发包时机')
+            export_train_rings(row)
+            witness = row.pop('rx_witness', None)
+            if request and witness:
+                print(json.dumps(witness), flush=True)
+            return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed')}
+        time.sleep(0.03)
+    raise ValueError('核验窗口超时')
+
+
+# Linux abstract sockets expire with the foreground command. One private
+# connection per window, never a persisted enable bit or a second RX owner.
+def joint_address(session):
+    if not isinstance(session, str) or not re.fullmatch('[0-9a-f]{32}', session):
+        raise ValueError('无有效旁路会话')
+    return '\0dpdk-joint-' + session
+
+
+def joint_peer(sock):
+    import socket
+    import struct
+    return struct.unpack('=iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[:2]
+
+
+def cooperate():
+    import socket
+    if os.geteuid() != 0:
+        raise ValueError('需要本机管理员权限')
+    mode, pid = service()
+    row = current_sample(pid) if mode == 'monitor' else None
+    if not row or row['source'] not in ('lan', 'wan') or pair_active() or dma_reserved():
+        raise ValueError('需要已经运行的 LAN 或 WAN 旁路')
+    address = joint_address(row['stats'].get('ps_session'))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(address)
+        listener.listen(1)
+        listener.settimeout(18)
+        while True:
+            conn, _ = listener.accept()
+            with conn:
+                if joint_peer(conn) != (pid, 0):
+                    continue
+                conn.settimeout(8)
+                data = conn.recv(4097)
+                if not data or len(data) > 4096:
+                    raise ValueError('联合窗口已中止')
+                report = json.loads(data)
+                print(json.dumps(report, separators=(',', ':')), flush=True)
+                if report['state'] in ('unsupported', 'unknown', 'refused', 'invalid_rules'):
+                    raise ValueError('联合处理不可用，已停止请求')
+
+
+def joint_volumes(values):
+    # Validate anonymous packed records again before reporting coverage.
+    def unpack(value):
+        return value >> 20, value & 0xfffff
+
+    def valid(frames, size):
+        return 0 <= frames <= 512 and 16 * frames <= size <= 1600 * frames
+
+    frames = size = egress = out = attributed = assigned = 0
+    rings = []
+    for offset in range(28, 40, 3):
+        n, b = unpack(values[offset])
+        e, eb = unpack(values[offset+1])
+        a, ab = unpack(values[offset+2])
+        if not (valid(n, b) and valid(n-e, b-eb) and valid(e-a, eb-ab) and valid(a, ab)):
+            raise ValueError
+        frames += n
+        size += b
+        egress += e
+        out += eb
+        attributed += ab
+        assigned += a
+        rings.append(dict(copies=n, bytes=b, egress_bytes=eb, attributed=ab))
+    clients = sorted((x for x in values[40:] if x), reverse=True)
+    if (frames != sum(values[2:5]) or size != values[1] or egress != sum(values[3:5]) or
+            sum(clients) != attributed or len(clients) > assigned or
+            any(x < 16 for x in clients) or (assigned and not clients)):
+        raise ValueError
+    return dict(rings=rings, destinations=len(clients), leaders=clients[:3],
+                egress_bytes=out, attributed=attributed, unattributed=out-attributed)
+
+
+class LoadGuard:
+    """A peak on any core suspends optional work until all five are below 90%."""
+    def __init__(self):
+        self.path = SAMPLE + '.cooling'
+        self.allowed = False
+        try:
+            os.lstat(self.path)
+            self.cooling = True
+        except FileNotFoundError:
+            self.cooling = False
+        except OSError:
+            self.cooling = True
+
+    def observe(self, peak):
+        self.allowed = False
+        if type(peak) is not int or not 0 <= peak <= 100000:
+            return False
+        if peak >= 95000:
+            self.cooling = True
+            # /var/run is boot-local. A monitor restart must not clear a
+            # previous trip, and a failed write must still stop this worker.
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            except OSError:
+                pass
+        elif self.cooling and peak < 90000:
+            try:
+                os.unlink(self.path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return False
+            self.cooling = False
+        self.allowed = not self.cooling
+        return self.allowed
+
+
+class JointRX:
+    """Only service a live root listener. Never queue, reload or reconfigure."""
+    def __init__(self, guard=None):
+        self.guard = guard
+        self.paused = False
+
+    def start(self, stack, session, rx, load, load_at, permitted, stopping):
+        try:
+            import socket
+            import struct
+            # No daemon or filesystem endpoint. Release even the failed
+            # connect immediately on the default, inactive path.
+            with ExitStack() as pending:
+                conn = pending.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+                conn.setblocking(False)
+                conn.connect(joint_address(session))
+                if joint_peer(conn)[1] != 0:
+                    return
+                stack.callback(pending.pop_all().close)
+        except (ImportError, AttributeError, OSError, ValueError):
+            return
+        job = dict(state='paused')
+        try:
+            if not permitted or not sample_deadline(load, load_at) or stopping():
+                self.paused = True
+            elif rx is None:
+                job['state'] = 'unavailable'
+            else:
+                rules, bank = ppe_rules()
+                peak = load_sample(all_cores=True)[1]
+                if self.guard is not None and not self.guard.observe(peak):
+                    peak = None
+                limit = 90000 if self.paused else 95000
+                self.paused = type(peak) is not int or not 0 <= peak < limit
+                if rules is None:
+                    job['state'] = 'invalid_rules'
+                elif not self.paused and not (pair_active() or dma_reserved()):
+                    # One-shot probes run first. Recheck the queue under its
+                    # lock in case a request arrived during the load reading.
+                    with open(LOCK, 'a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        pending = probe_read(session)
+                        if pending and pending['state'] in ('queued', 'running'):
+                            job['state'] = 'busy'
+                        elif sample_deadline(peak, load_at) and not stopping():
+                            # A closed foreground peer must not arm another
+                            # window. The reader never writes to the socket.
+                            import select
+                            poll = select.poll()
+                            poll.register(conn, select.POLLIN)
+                            if poll.poll(0):
+                                return
+                            header = struct.pack('=II', 1, peak)
+                            fcntl.ioctl(rx.fileno(), 0x40c8527e, header + bank)
+                            job.update(state='armed', rule_count=len(rules))
+        except OSError as exc:
+            import errno
+            job['state'] = ('unsupported' if exc.errno == errno.ENOTTY else
+                            'busy' if exc.errno == errno.EAGAIN else 'refused')
+        except (ValueError, ImportError, AttributeError):
+            job['state'] = 'refused'
+        return conn, job
+
+    def finish(self, pending, rx, hardware):
+        conn, job = pending
+        if job['state'] == 'armed':
+            unicast_result(job, rx, hardware, joint=True)
+            if job['state'] == 'unknown':
+                job = dict(state='unknown')
+            if job['state'] == 'limited':
+                self.paused = True
+        try:
+            conn.send(json.dumps(job, separators=(',', ':')).encode('ascii'))
+        except OSError:
+            pass  # Reader left or stalled. Never block the sampling loop.
+
+
+def unicast_result(job, rx, hardware, *, joint=False):
+    # Same sealed window only. Do not add a subset of the TDMA sample
+    # to WAN, connection tracking or client totals.
+    import struct
+    job['state'] = 'unknown'
+    t = hardware.get('tdma_rx')
+    if rx is None or not t or t.get('stride', 1) != 1:
+        return
+    try:
+        if joint:
+            values = struct.unpack('=52I', fcntl.ioctl(rx.fileno(), 0x80d0527f, bytes(208)))
+        elif job.get('rule_count'):
+            values = struct.unpack('=27I', fcntl.ioctl(rx.fileno(), 0x806c527d, bytes(108)))
+        else:
+            values = struct.unpack('=9I', fcntl.ioctl(rx.fileno(), 0x8024527d, bytes(36)))
+        gen, size, up, down, peer, partial, rejected, tcp, udp = values[:9]
+        n = up + down + peer
+        if (not 0 < gen < 0xffffffff or gen != t.get('generation') or
+                not n <= t['wdma'] <= t['frames'] <= t['attempts'] <= 2048 or
+                up > t['from_wdma'] - t['both'] or down > t['to_wdma'] - t['both'] or
+                peer > t['both'] or not 16*n <= size <= 1600*n or
+                not 16*(t['wdma']-n) <= t['wifi_bytes']-size <= 1600*(t['wdma']-n) or
+                tcp + udp > min(n, t['wifi_ipv4'] + t['wifi_ipv6']) or
+                partial != t['partial'] or rejected != t['rejected']):
+            return
+        if joint or (job.get('rule_count') and n):
+            count = job['rule_count']
+            hits, sizes = values[9:18], values[18:27]
+            if (not 0 <= count <= 8 or any(hits[count+1:]) or sum(hits) != tcp + udp or
+                    any(not 16*f <= b <= 1600*f for f, b in zip(hits, sizes)) or
+                    not 16*(n-tcp-udp) <= size-sum(sizes) <= 1600*(n-tcp-udp)):
+                return
+            # The first bin contains unmatched TCP/UDP. Non-IP traffic,
+            # short headers and fragments have no application assignment.
+            if n and count:
+                job['rx_rules'] = dict(frames=hits[:count+1], bytes=sizes[:count+1])
+        if joint:
+            volumes = joint_volumes(values)
+            job['cx0_batches'] = values[27]
+            if n:
+                job.update(volumes)
+        limited = partial or rejected or t['limit_rings'] or t.get('unchecked_moved') or (
+            not t['attempts'] and t.get('moved_rings'))
+        job.update(state=('limited' if limited else 'unobserved' if not t['attempts']
+                          else 'seen' if n else 'absent'), generation=gen,
+                   attempts=t['attempts'], tdma=t['frames'], wdma=t['wdma'],
+                   copies=n, bytes=size, up=up, down=down, peer=peer,
+                   partial=partial, rejected=rejected, tcp=tcp, udp=udp, other=n-tcp-udp)
+        # Preserve real zeroes from a clean check and positive evidence
+        # from a partial one. An idle ring supplies no packet counts.
+        if not t['attempts'] or (limited and not t['frames']):
+            for name in ('tdma', 'wdma', 'copies', 'bytes', 'up', 'down', 'peer',
+                         'tcp', 'udp', 'other'):
+                job[name] = None
+    except (OSError, AttributeError, KeyError, ValueError, struct.error):
+        pass
+
+
+def train_result(job, rx, hardware):
+    import struct
+    job['state'] = 'unknown'
+    t = hardware.get('tdma_rx')
+    if rx is None or not t or t.get('stride', 1) != 1:
+        return
+    try:
+        if 'asm_source' in job:
+            values = struct.unpack('=10I', fcntl.ioctl(rx.fileno(), 0x8028527b, bytes(40)))
+            if not values[9] or values[9] != job['asm_source']:
+                return
+        else:
+            import errno
+            try:
+                values = struct.unpack('=9I', fcntl.ioctl(rx.fileno(), 0x8024527b, bytes(36)))
+            except OSError as exc:
+                if exc.errno != errno.ENOTTY:
+                    raise
+                values = struct.unpack('=7I', fcntl.ioctl(rx.fileno(), 0x801c527b, bytes(28)))
+        gen, token, marked, corrupt, up, down, peer = values[:7]
+        count = bin(up | down | peer).count('1')
+        if (not 0 < gen < 0xffffffff or gen != t.get('generation') or token != job['token'] or
+                not 0 <= t['wdma'] <= t['frames'] <= t['attempts'] <= 2048 or
+                not 0 <= corrupt <= marked <= t['wdma'] or
+                sum(bin(x).count('1') for x in (up, down, peer)) > marked - corrupt or
+                bool(count) != bool(marked - corrupt) or
+                bin(up).count('1') > t['from_wdma'] - t['both'] or
+                bin(down).count('1') > t['to_wdma'] - t['both'] or
+                bin(peer).count('1') > t['both']):
+            return
+        if len(values) >= 9:
+            n, size = values[7:9]
+            if 'asm_source' in job and (down or peer or n != marked-corrupt):
+                return
+            rest = t['wdma'] - n
+            if (not marked-corrupt <= n <= t['wdma']-corrupt or
+                    not 16*n <= size <= 1600*n or
+                    not 16*rest <= t['wifi_bytes']-size <= 1600*rest):
+                return
+            if t['frames']:
+                job['rx_copy'] = dict(frames=n, bytes=size)
+        limited = bool(t['limit_rings'] or t['rejected'] or t.get('partial') or t.get('unchecked_moved') or
+                       (not t['attempts'] and t.get('moved_rings')))
+        job.update(state=('limited' if limited else 'unobserved' if not t['attempts']
+                          else 'invalid' if corrupt else 'seen' if count else 'absent'),
+                   generation=gen, marked=marked, corrupt=corrupt, unique=count,
+                   duplicates=marked-corrupt-count, up=up, down=down, peer=peer,
+                   attempts=t['attempts'], wdma=t['wdma'], tdma=t['frames'])
+    except (OSError, AttributeError, KeyError, ValueError, struct.error):
+        pass
+
+
+def queue_probe():
+    current = status()
+    if (current['mode'] != 'monitor' or current['probe']['gate'] != 'ready' or
+            not current['hnat'] or 'DMA' in current['conflicts'] or current['pair_active']):
+        raise ValueError
+    record = current['monitor']
+    probe_write(dict(session=record['stats']['ps_session'], state='queued',
+                     stamp=int(time.monotonic() * 1000)))
+    return {'ready': 'queued'}
+
+
+def take_probe(session):
+    # A worker restart creates a different session, including on PID reuse.
+    # Commit consumption before the ioctl. Never replay after a crash.
+    if not session or not os.path.exists(PROBE):
+        return None
+    try:
+        with open(LOCK, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            job = probe_read(session)
+            if job and job['state'] == 'queued':
+                job['state'] = 'running'
+                probe_write(job)
+                return job
+    except OSError:
+        pass
+    return None
+
+
+def start_probe(job, ledger, rx, load, load_at, stopping, guard=None):
+    import struct
+    job['state'] = 'waiting'
+    if ((ledger is None and 'token' not in job) or rx is None or type(load) is not int or
+            not 0 <= load < 95000 or load_at is None or stopping()):
+        return
+    try:
+        # Do not retry on a restarted worker or a mode change during
+        # the potentially slow telemetry read.
+        rules, bank = ppe_rules() if job.get('unicast') else (None, None)
+        fresh = live_load()
+        if guard is not None and not guard.observe(fresh):
+            return
+        now = time.monotonic()
+        if (type(fresh) is not int or not 0 <= fresh < 95000 or
+                not 0 <= now - load_at < 5 or
+                not 0 <= int(now * 1000) - job['stamp'] < PROBE_TTL or
+                pair_active() or dma_reserved() or stopping()):
+            return
+        with open(LOCK, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if stopping() or probe_read(job['session']) != dict(job, state='running'):
+                return
+            # Do not arm from stale telemetry after checking device ownership
+            # and reading the queued request. Retain the original deadline.
+            now = time.monotonic()
+            if (not 0 <= now - load_at < 5 or
+                    not 0 <= int(now * 1000) - job['stamp'] < PROBE_TTL or stopping()):
+                return
+            if 'token' in job:
+                token = job['token']
+                if type(token) is not int or not 0 < token < 2**32:
+                    return
+                if 'asm_source' in job:
+                    source = job['asm_source']
+                    if type(source) is not int or not 0 < source < 2**32 or job.get('unicast'):
+                        return
+                    fcntl.ioctl(rx.fileno(), 0x400c527a, struct.pack('=III', token, fresh, source))
+                elif rules:
+                    import errno
+                    header = struct.pack('=II', token, fresh)
+                    try:
+                        fcntl.ioctl(rx.fileno(), 0x40c8527c, header + bank)
+                        job['rule_count'] = len(rules)
+                    except OSError as exc:
+                        if exc.errno != errno.ENOTTY:
+                            raise
+                        fcntl.ioctl(rx.fileno(), 0x4008527c, header)
+                else:
+                    cmd = 0x4008527c if job.get('unicast') else 0x4008527a
+                    fcntl.ioctl(rx.fileno(), cmd, struct.pack('=II', token, fresh))
+                if job.get('request_id'):
+                    # Fresh for every successful arm, even within one worker session.
+                    import hashlib
+                    job['arm_id'] = hashlib.sha256(
+                        bytes.fromhex(job['session']) + os.urandom(16)).hexdigest()[:32]
+                probe_write(dict(job, state='running', armed=True))
+            else:
+                fcntl.ioctl(ledger, 0x40085278, struct.pack('=II', rx.fileno(), fresh))
+        job['state'] = 'armed'
+        return True
+    except (OSError, ValueError):
+        job['state'] = 'refused'
+
+
+def probe_result(ledger):
+    # The extended result is sampled atomically. Only ENOTTY means an
+    # older kernel. Never re-arm or retry a failed observation.
+    import errno
+    import struct
+    try:
+        raw = fcntl.ioctl(ledger, 0x801c5279, bytes(28))
+    except OSError as exc:
+        if exc.errno != errno.ENOTTY:
+            raise
+        return (*struct.unpack('=4I', fcntl.ioctl(ledger, 0x80105279, bytes(16))), None)
+    gen, code, ppe, copies, published, eligible, wireless = struct.unpack('=7I', raw)
+    if not wireless <= eligible <= published or (code >= 3 and not eligible):
+        raise ValueError
+    reason = None
+    if code == 2:
+        reason = ('no-publication' if not published else
+                  'ineligible' if not eligible else 'hash-miss')
+    return gen, code, ppe, copies, dict(published=published, eligible=eligible,
+                                        wireless=wireless, miss=reason)
+
+
+def read_train_rings(job, rx):
+    # Optional r52 receipt on the original sealed fd. Never reopen or re-arm.
+    import struct
+    window = job['window']
+    masks = window['rings']
+    start = int(time.monotonic() * 1000)
+    values = list(struct.unpack('=56I', fcntl.ioctl(rx.fileno(), 0x80e0527b, bytes(224))))
+    if (values[:4] != [1, job['generation'], job['token'], job.get('asm_source', 0)] or
+            values[4] >= 5000 or values[5:8] != [window['cx0_batches'], masks['crx'], masks['drx']]):
+        return
+    # Keep token and source out of probe-result and the regular monitor.
+    job.update(rx_train=values, ring_read_ms=start)
+
+
+def export_train_rings(row):
+    values = row.pop('rx_train', None)
+    start = row.pop('ring_read_ms', None)
+    if (not isinstance(values, list) or len(values) != 56 or type(start) is not int or
+            any(type(v) is not int or not 0 <= v < 2**32 for v in values)):
+        return
+    elapsed = int(time.monotonic() * 1000) - start
+    if elapsed >= 0 and isinstance(row.get('window'), dict):
+        values[4] += elapsed
+        row['window']['train_rings'] = values
+
+
+def finish_probe(job, ledger, hardware, rx=None):
+    import struct
+    if job['state'] == 'armed' and 'token' in job:
+        if job.get('unicast'):
+            unicast_result(job, rx, hardware)
+        else:
+            # hardware_counts obtained progress from this sealed RX fd.
+            # Freeze it before reading the independent train ioctl on the same fd.
+            if rx is not None and job.get('arm_id'):
+                expected = (hardware.get('tdma_rx') or {}).get('generation')
+                if type(expected) is int and 0 < expected < 0xffffffff:
+                    job['rx_witness'] = dict(state='rx-progress', generation=expected,
+                                             token=job['token'], request_id=job['request_id'],
+                                             arm_id=job['arm_id'])
+            train_result(job, rx, hardware)
+    elif job['state'] == 'armed':
+        job['state'] = 'unknown'
+        try:
+            gen, code, ppe, copies, selection = probe_result(ledger)
+            t = hardware.get('tdma_rx')
+            if (t and 0 < gen < 0xffffffff and t.get('generation') == gen and
+                    ppe <= 2 and (code != 2 or not (ppe or copies)) and
+                    code in (2, 3, 4, 5, 6)):
+                job.update(state={2: 'miss', 3: 'pending', 4: 'cleared',
+                                  5: 'changed', 6: 'unsafe'}[code],
+                           generation=gen)
+                if t.get('attempts') and (t['frames'] or not (
+                        t.get('rejected') or t.get('partial') or t.get('unchecked_moved') or t.get('limit_rings'))):
+                    job.update(tdma=t['frames'], wdma=t['wdma'])
+                if selection is not None:
+                    job['selection'] = selection
+                if code != 2:
+                    job.update(ppe=ppe, copies=copies)
+        except (OSError, ValueError, struct.error):
+            pass
+    # Keep contemporaneous host evidence with the sealed RX generation.
+    # Do not infer native replication or original delivery from these counts.
+    t = hardware.get('tdma_rx')
+    if t and job.get('generation') and job['generation'] == t.get('generation'):
+        path = hardware.get('path_l2') or {}
+        ppe = hardware.get('ppe_copies') or {}
+        job['window'] = dict(host_wdma=path.get('wdma'), ppe_sampled=ppe.get('sampled'),
+                             attempts=t.get('attempts'), moved_rings=t.get('moved_rings'),
+                             unchecked_moved=t.get('unchecked_moved'), partial=t.get('partial'),
+                             rejected=t.get('rejected'), limit_rings=t.get('limit_rings'))
+        if 'rx_copy' in job:
+            key = 'asm_copy' if 'asm_source' in job else 'unicast_copy'
+            job['window'][key] = job.pop('rx_copy')
+        if rx is not None:
+            try:
+                import errno
+                try:
+                    values = struct.unpack('=8I', fcntl.ioctl(rx.fileno(), 0x80205276, bytes(32)))
+                except OSError as exc:
+                    if exc.errno != errno.ENOTTY:
+                        raise
+                    values = struct.unpack('=4I', fcntl.ioctl(rx.fileno(), 0x80105276, bytes(16)))
+                gen, crx, drx, batches = values[:4]
+                if gen == t['generation'] and (crx | drx) < 16:
+                    job['window']['cx0_batches'] = batches
+                    if len(values) == 8:
+                        frames, wdma, copies, marked = values[4:]
+                        if (frames < 16 and not (wdma & ~frames or copies & ~wdma or marked & ~copies)
+                                and bool(frames) == bool(t.get('frames')) and bool(wdma) == bool(t.get('wdma'))):
+                            job['window']['rings'] = dict(crx=crx, drx=drx, frames=frames,
+                                                          wdma=wdma, copies=copies, marked=marked)
+                            if job.get('rx_witness') and not job.get('unicast'):
+                                read_train_rings(job, rx)
+            except (OSError, AttributeError, ValueError, struct.error):
+                pass  # Older RX drivers only return cursor masks.
+    try:
+        with open(LOCK, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current = probe_read(job['session'])
+            if (current and current['stamp'] == job['stamp'] and current['state'] == 'running' and
+                    all(current.get(k) == job.get(k) for k in ('token', 'request_id', 'arm_id', 'asm_source', 'unicast'))):
+                probe_write(job)
+    except OSError:
+        pass  # The consumed request remains non-replayable.
+
+
+def arm_probe(ledger, rx, load, load_at, stopping, guard=None):
+    # The read-only ledger is always passive, including on the first
+    # window. Only an opt-in module with a live RX epoch accepts this.
+    if (ledger is None or rx is None or type(load) is not int or
+            not 0 <= load < 95000 or load_at is None or
+            not 0 <= time.monotonic() - load_at < 5):
+        return True  # No additional telemetry taken. Keep the normal sample gate.
+    try:
+        with open('/sys/module/mtkhnat/parameters/ps_flow_stride') as f:
+            stride = int(f.read(16))
+    except (OSError, ValueError):
+        return True
+    if stride < 16 or stride > 65536 or stride & (stride - 1):
+        return True
+    # A fresh high/unknown reading also vetoes the ordinary classifier.
+    fresh = live_load()
+    if guard is not None and not guard.observe(fresh):
+        return False
+    if not sample_deadline(fresh, load_at) or stopping():
+        return False
+    try:
+        import struct
+        fcntl.ioctl(ledger, 0x40085275, struct.pack('=II', rx.fileno(), fresh))
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def save_clients(record, clients, review):
+    # Keep legacy 8 KiB readers independent of the private per-IP table.
+    # A reader accepts a sidecar only for the same process, session and tick.
+    path = SAMPLE + '.clients'
+    tmp = path + '.' + str(os.getpid())
+    try:
+        detail = {k: record[k] for k in ('pid', 'time', 'index', 'name', 'source', 'session')}
+        detail['policy_review'] = review
+        prefix = json.dumps(detail, separators=(',', ':'))[:-1].encode('ascii') + b',"clients":'
+        if len(prefix) + len(clients) + 1 <= CLIENT_LIMIT:
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC |
+                                   os.O_NOFOLLOW, 0o600), 'wb') as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write(prefix)
+                f.write(clients)
+                f.write(b'}')
+            os.replace(tmp, path)
+    except OSError:
+        pass  # optional diagnostics must not stop sampling
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def sample_deadline(load, load_at):
+    if (type(load) is not int or not 0 <= load < 95000 or load_at is None or
+            not 0 <= time.monotonic() - load_at < 5):
+        return 0
+    return int((load_at + 5) * 1_000_000_000)
+
+
+def wait_for_source(key, stopping):
+    """Pause an established monitor across a brief link/netifd outage."""
+    deadline = time.monotonic() + SOURCE_GRACE
+    print(f'dpdk monitor: {key} unavailable, pausing sampling', file=sys.stderr)
+    # Do not let a recent pre-outage sample reappear as soon as the link is up.
+    # Never block a concurrent stop on the RPC lock.
+    with open(LOCK, 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            if not stopping() and sample(os.getpid()):
+                for path in (SAMPLE, SAMPLE + '.clients'):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+    while not stopping() and time.monotonic() < deadline:
+        for _ in range(10):
+            if stopping():
+                return None
+            time.sleep(0.1)
+        if stopping() or time.monotonic() >= deadline:
+            break
+        try:
+            owned = service() == ('monitor', os.getpid()) and saved_source() == key
+            if not owned or pair_active() or dma_reserved() or stopping():
+                return None
+            current = get_source(key)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if time.monotonic() < deadline:
+            return current
+    if not stopping():
+        print(f'dpdk monitor: {key} recovery timed out', file=sys.stderr)
+    return None
+
+
+def monitor_loop(key):
+    import signal
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    session = os.urandom(16).hex() if key in ('lan', 'wan') else None
+    guard = LoadGuard()
+    joint = JointRX(guard)
+    load = load_at = None
+    tmp = SAMPLE + '.' + str(os.getpid())
+    row = get_source(key)
+    first = True
+    prefix = [IP, 'netns', 'exec', 'dpdklab'] if key == MIRROR else []
+    try:
+        while not stopping:
+            resumed = False
+            try:
+                current = get_source(key)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # Never retry first activation, isolated mirror or sampler faults.
+                if first or key == MIRROR:
+                    raise
+                current = wait_for_source(key, lambda: stopping)
+                if not current:
+                    break
+                resumed = True
+            if stopping:
+                break
+            if (current['name'], current['index']) != (row['name'], row['index']):
+                raise ValueError('monitor source changed')
+            if resumed:
+                # Reacquire load and reject queued probes from before the gap.
+                # Keep the hardware cooldown guard across the pause.
+                session = os.urandom(16).hex()
+                load = load_at = None
+                print(f'dpdk monitor: {key} restored, resuming sampling', file=sys.stderr)
+            before = returns()
+            # A sample can outlast the stop RPC. Reap only our own child,
+            # including when procd signals us during process creation.
+            cmd = [*prefix, BIN, 'mirror', row['name']]
+            policy_before = passwall_status(private=True) if key != MIRROR else None
+            with ExitStack() as stack:
+                job = pending = None
+                copies = rx = paths = ledger = raw = None
+                rx_state = 'local'
+                permitted = True
+                if key != MIRROR:
+                    copies = observe(stack, '/sys/kernel/debug/hnat/mirror_copies')
+                    # A fresh load reading is required for both optional windows.
+                    if (type(load) is not int or load < 0 or load_at is None or
+                            not 0 <= time.monotonic() - load_at < 5):
+                        rx_state = 'load_unknown'
+                    elif load >= 95000:
+                        rx_state = 'throttled'
+                    else:
+                        rx = observe(stack, '/proc/npu/mirror-rx')
+                        rx_state = 'invalid' if rx is not None else 'unavailable'
+                        paths = observe(stack, '/sys/kernel/debug/hnat/mirror_paths')
+                    # Both debugfs paths share one observation lock. Select
+                    # the DNAT convention at open, before the first MIB delta.
+                    ledger = observe(stack, PPE_LOCAL)
+                    if ledger is None:
+                        ledger = observe(stack, PPE_WINDOW)
+                        if ledger is not None:
+                            try:
+                                fcntl.ioctl(ledger, 0x5277)
+                            except OSError:
+                                pass  # v1 kernels keep reporting CT rows
+                    if not stopping:
+                        job = take_probe(session)
+                        if job:
+                            permitted = start_probe(
+                                job, ledger, rx if copies or 'token' in job else None,
+                                load, load_at, lambda: stopping, guard)
+                        else:
+                            permitted = arm_probe(ledger, rx, load, load_at, lambda: stopping, guard)
+                            pending = joint.start(stack, session, rx, load, load_at, permitted, lambda: stopping)
+                if stopping:
+                    break
+                # Use the same boot clock in the child. An expired reading
+                # cannot become fresh again during EAL startup or a burst.
+                until = sample_deadline(load, load_at) if permitted and guard.allowed else 0
+                env = dict(os.environ, MTK_CX0_UNTIL_NS=str(until), MTK_CX0_PROBE_FILE=tmp)
+                child = stack.enter_context(subprocess.Popen(
+                    cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+                deadline = time.monotonic() + 5
+                try:
+                    while not stopping:
+                        try:
+                            output, _ = child.communicate(timeout=0.1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if time.monotonic() >= deadline:
+                                raise
+                    if stopping:
+                        child.terminate()
+                        child.communicate(timeout=0.5)
+                        break
+                    captured = int(time.monotonic() * 1000)
+                    if child.returncode:
+                        raise subprocess.CalledProcessError(child.returncode, cmd)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    if stopping:
+                        break
+                    raise
+                # A read seals the CPU sample and may issue one CX0 batch.
+                # Do not request that batch after cancellation or on failure.
+                if stopping:
+                    break
+                if not until or time.monotonic_ns() >= until:
+                    paths = None  # Closing without reading avoids the L2 submission.
+                hardware = hardware_counts(copies, rx, paths)
+                if job:
+                    finish_probe(job, ledger, hardware, rx)
+                elif pending:
+                    joint.finish(pending, rx, hardware)
+                if ledger is not None:
+                    try:
+                        raw = ledger.read(PPE_LIMIT + 1)
+                    except (OSError, UnicodeError):
+                        pass
+            stats = json.loads(output)
+            validate_sample(stats)
+            for field in ('tdma_rx', 'ppe_copies', 'path_l2'):
+                stats.pop(field, None)
+            stats.update(hardware)
+            quality = observation(hardware, copies, paths, rx_state)
+            stats['mirror_observation'] = quality
+            stats['rx_observer'] = ('sampled' if quality['tdma'] in ('valid', 'limited')
+                                    else quality['tdma'])
+            delta = returned(before, returns())
+            if stopping:
+                break
+            flow = stats.get('flow')
+            if flow is not None:
+                keys = ('packets', 'hits', 'verified', 'errors', 'throttled', 'batches', 'cpu_ns', 'ioctl_ns')
+                if (not isinstance(flow, dict) or type(flow.get('enabled')) is not bool or
+                        type(flow.get('invalid')) is not bool or
+                        any(type(flow.get(k)) is not int or not 0 <= flow[k] < 2**53 for k in keys) or
+                        not isinstance(flow.get('matches'), list) or len(flow['matches']) != 8 or
+                        any(type(n) is not int or not 0 <= n <= 65536 for n in flow['matches']) or
+                        sum(flow['matches']) > flow['packets'] or flow['packets'] > stats['frames'] or
+                        flow['verified'] + flow['hits'] + flow['throttled'] > flow['packets'] or
+                        not flow['batches'] <= flow['verified'] <= 8 * flow['batches']):
+                    raise ValueError
+            # Read after the sampler has released the mailbox. On v4+ the
+            # Traffic cache can predate the entire CX0 measurement window.
+            load_at = time.monotonic()
+            mean, load = load_sample()
+            if stopping:
+                break
+            # Leave more headroom when TOPS is busy or a burst filled the ring budget.
+            load_ok = guard.observe(load)
+            slow = not load_ok or stats['limited'] or bool(stats.get('socket_drops'))
+            if slow:
+                stats['reduced_reason'] = ('load_unknown' if load is None else
+                                           'cooling' if not load_ok else 'rx_pressure')
+            if slow and load is not None and load < 95000:
+                # Suppress optional windows on pressure. Preserve known high load for TDMA status.
+                load = None
+            client_bytes, review = bytearray(), {}
+            stats.pop('ppe_delta', None)
+            if raw is not None:
+                try:
+                    lan = ppe_lan()
+                    if stopping:
+                        break
+                    stats['ppe_delta'] = ppe_window(
+                        raw, load, lan, flow, client_bytes, review,
+                        load_at=load_at, stopping=lambda: stopping)
+                    if (not review or not policy_before or policy_before['mode'] != 'guard' or
+                            passwall_status(private=True) != policy_before):
+                        review = None
+                except (OSError, ValueError, ImportError, OverflowError):
+                    pass
+            if stopping:
+                break
+            if flow is not None:
+                flow.pop('rule_bank', None)
+            stats.update(npu_milli=mean, tops_returns=delta, reduced=slow)
+            if session:
+                stats['ps_session'] = session
+            if not 0 <= int(time.monotonic() * 1000) - captured < 8000:
+                raise ValueError
+            data = dict(pid=os.getpid(), time=captured, source=key,
+                        name=row['name'], index=row['index'], stats=stats)
+            if 'ppe_delta' in stats:
+                data['session'] = session
+                save_clients(data, client_bytes, review)
+            # The top list contains local IPs. Never publish a world-readable cache.
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC |
+                                   os.O_NOFOLLOW, 0o600), 'w') as f:
+                os.fchmod(f.fileno(), 0o600)
+                json.dump(data, f, separators=(',', ':'))
+            if first and key != MIRROR:
+                # Never let a late/cancelled worker re-arm a stopped service.
+                with open(LOCK, 'a') as lock:
+                    # A short, full ring can complete before the launch RPC
+                    # drops its lock. Bound the wait and yield to stop.
+                    for _ in range(20):
+                        if stopping:
+                            return
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            time.sleep(0.05)
+                    else:
+                        return
+                    current = get_source(key)
+                    if (service() != ('monitor', os.getpid()) or stopping or
+                            (current['name'], current['index']) != (row['name'], row['index']) or
+                            pair_active() or dma_reserved() or os.stat(tmp).st_size > 8192):
+                        return
+                    os.replace(tmp, SAMPLE)
+                    remember(key)
+                first = False
+                print(f"dpdk monitor: {key} started on {row['name']} ifindex={row['index']} pid={os.getpid()}",
+                      file=sys.stderr)
+            else:
+                os.replace(tmp, SAMPLE)
+            pause = 30 if slow else 10
+            for _ in range(pause):
+                if stopping:
+                    break
+                time.sleep(0.1)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        # Only remove the private table owned by this worker.
+        try:
+            with open(LOCK, 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state = service()
+                if state == ('monitor', os.getpid()) or state[0] == 'normal':
+                    os.unlink(SAMPLE + '.clients')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+
+def current_sample(pid, sources=None, *, local=False):
+    record = sample(pid, local=True) if local else sample(pid)
+    if not record:
+        return None
+    if sources is None:
+        try:
+            current = get_source(record['source'])
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    else:
+        current = sources.get(record['source'], {})
+    if (current.get('sample') and current.get('index') == record['index'] and
+            current.get('name') == record['name']):
+        return record
+    return None
+
+
+def ppe_snapshot():
+    # The kernel owns read-clear MIBs. This file exposes cumulative ledger
+    # counters only. Never consume a flow entry or add these to sampled bytes.
+    keys = ('mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
+            'read_error', 'unknown_loss_events', 'unowned_bytes', 'paused', 'quarantine')
+    extra = ('bridge_bytes', 'bridge_active', 'bridge_stale', 'bridge_nomem')
+    allowed = frozenset(keys + extra)
+    try:
+        with open('/sys/kernel/debug/hnat/accounting', encoding='ascii') as f:
+            raw = f.read(32769)
+        if len(raw) > 32768 or not raw.startswith('experimental_enabled=1\n') or not raw.endswith('\n'):
+            return None
+        rows = {}
+        for line in raw.splitlines():
+            if not line.startswith('ppe='):
+                continue
+            fields = line.split()
+            if not re.fullmatch(r'ppe=[0-2]', fields[0]):
+                return None
+            row = rows.setdefault(fields[0], {})
+            for item in fields[1:]:
+                name, _, value = item.partition('=')
+                if name in allowed:
+                    if name in row or not re.fullmatch(r'[0-9]{1,20}', value):
+                        return None
+                    row[name] = int(value)
+        if any('bridge_bytes' in row for row in rows.values()):
+            keys += extra
+        if not rows or any(row.keys() != set(keys) for row in rows.values()):
+            return None
+        if 'ipv6_account_engines=' in raw:
+            # A truncated snapshot can end with a valid newline and a full
+            # row for the penultimate engine. Do not publish a partial sum.
+            count = re.findall(r'^ipv6_account_engines=([1-3])$', raw, re.M)
+            if (count != [str(len(rows))] or set(rows) != {f'ppe={i}' for i in range(len(rows))}
+                    or not re.search(r'\bpoll_enabled=[01]\b', raw)):
+                return None
+        if any(row['ct_written_bytes'] + row.get('bridge_bytes', 0) + row['unowned_bytes'] >
+               row['mib_read_bytes'] for row in rows.values()):
+            return None
+        totals = {k: sum(row[k] for row in rows.values()) for k in keys}
+        if max(totals.values()) >= 2**53:
+            return None
+        ps = re.findall(r'^ps_runtime=1 busy=([01]) blocked=([01])$', raw, re.M)
+        if len(ps) == 1:
+            totals.update(ps_runtime=1, ps_busy=int(ps[0][0]), ps_blocked=int(ps[0][1]))
+        return totals
+    except (OSError, UnicodeError):
+        return None
+
+
+def probing(pid):
+    # The sampler holds an exclusive lock only during known-answer probes.
+    # Existence alone also covers normal publication and interrupted writes.
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        fd = os.open(SAMPLE + '.' + str(pid), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return False
+
+
+def snapshot():
+    mode, pid = service()
+    if mode == 'monitor' and probing(pid):
+        return dict(monitoring=True, probing=True)
+    record = current_sample(pid) if mode == 'monitor' else None
+    if record:
+        return dict(ppe=ppe_snapshot(), **{k: record[k] for k in ('name', 'source', 'stats', 'age_ms')})
+    return {'monitoring': mode == 'monitor'}
+
+
+def tdma_status():
+    """Root-only diagnostics. Use sealed monitor data, never start an RX window."""
+    if os.geteuid() != 0:
+        raise PermissionError
+    mode, pid = service()
+    rec = current_sample(pid) if mode == 'monitor' else None
+    if not rec or rec['source'] not in ('lan', 'wan') or rec['age_ms'] >= 5000:
+        return dict(state='unavailable')
+    stats = rec['stats']
+    t = stats.get('tdma_rx')
+    if not isinstance(t, dict) or not t.get('generation'):
+        return dict(state='unavailable')
+    ingress = stats.get('path_l2') or {}
+    quality = stats.get('mirror_observation') or {}
+    data = dict(generation=t['generation'], age_ms=rec['age_ms'],
+                host_wdma=ingress.get('wdma') if quality.get('ingress') in ('valid', 'limited') else None)
+    for k in ('attempts', 'attempted_rings', 'valid_rings', 'moved_rings', 'unchecked_moved',
+              'partial', 'rejected', 'limit_rings'):
+        data[k] = t.get(k)
+    frames = t.get('frames')
+    incomplete = (t.get('unchecked_moved') or t.get('partial') or t.get('rejected') or
+                  t.get('limit_rings') or (not t.get('attempts') and t.get('moved_rings')))
+    if incomplete:
+        state = 'limited'
+    elif not t.get('attempts'):
+        state = 'unobserved'
+    elif not frames:
+        state = 'no-confirmed-frame'
+    else:
+        state = 'wdma-seen' if t.get('wdma') else 'rx-seen'
+    # Nonzero counts are verified samples, never extrapolate from them.
+    observed = frames or (t.get('valid_rings') and not incomplete)
+    data.update(state=state, frames=frames if observed else None,
+                wdma=t.get('wdma') if observed else None, stride=t.get('stride', 1))
+    return data
+
+
+def unicast_report(text, receipts=False):
+    """One root-only snapshot. Expose aggregates, not station MACs or prefixes."""
+    rows = text.splitlines()
+    if rows == ['active=0 failed=1']:
+        return {'state': 'failed'}
+    if len(rows) != 10 or not text.endswith('\n'):
+        raise ValueError
+
+    def fields(line, names):
+        fields = line.split(' ')
+        if len(fields) != len(names) or any(not re.fullmatch(key + r'=[0-9]{1,20}', item)
+                                            for key, item in zip(names, fields)):
+            raise ValueError
+        vals = [int(item.split('=')[1]) for item in fields]
+        if any(x >= 1 << (64 if k in ('bytes', 'bindings') else 32) for k, x in zip(names, vals)):
+            raise ValueError
+        return dict(zip(names, vals))
+
+    head = fields(rows[0], 'active fault bindings submitted completed'.split())
+    if head['active'] != 1 or head['fault']:
+        return {'state': 'failed'}
+    mask = 0xffffffff
+    queued = (head['submitted'] - head['completed']) & mask
+    if queued > 128 or not re.fullmatch('flow_v1=[a-f0-9]{384}', rows[5]):
+        raise ValueError
+    rules, bank = ppe_rules()
+    same = rules is not None and bank.hex() == rows[5][8:]
+    totals = dict.fromkeys(('copies', 'bytes', 'tcp', 'udp', 'unknown', 'hits', 'limited'), 0)
+    rings, clients, matches, sizes = [], {}, [0] * 9, [0] * 9
+    evidence = dict(up=0, down=0, peer=0, duplicates=0, corrupt=0)
+    seen = received = 0
+    for i in range(4):
+        r = fields(rows[i + 1], 'ring rx group wired copies bytes from to peer ipv4 ipv6 other tagged fault'.split())
+        if r['ring'] != i or r['fault'] or any((sum(r[k] for k in keys) - r['copies']) & mask
+                                                for keys in (('from', 'to', 'peer'), ('ipv4', 'ipv6', 'other'))):
+            raise ValueError
+        line = rows[6 + i]
+        if ((r['rx'] - r['group'] - r['wired'] - r['copies']) & mask or
+                not re.fullmatch('report%d=[a-f0-9]{432}' % i, line)):
+            raise ValueError
+        v = [int(line[j:j + 8], 16) for j in range(8, len(line), 8)]
+        if evidence.setdefault('token', v[48]) != v[48]:
+            raise ValueError
+        for key, bitmap in zip(('up', 'down', 'peer'), v[49:52]):
+            evidence['duplicates'] += bin(bitmap & seen).count('1')
+            evidence[key] |= bitmap
+            seen |= bitmap
+        evidence['duplicates'] += v[52]
+        evidence['corrupt'] += v[53]
+        received += r['rx']
+        tcp, udp, unknown, hits, limited, busy, elapsed, peak, depth = v[:9]
+        if ((tcp + udp + unknown + limited - r['copies']) & mask or
+                (sum(v[9:18]) - tcp - udp) & mask or busy > elapsed or depth > 32):
+            raise ValueError
+        def pair(j):
+            return v[j] | (v[j + 1] << 32)
+        rule_bytes = [pair(18 + 2 * j) for j in range(9)]
+        used = 0
+        for j in range(36, 48, 4):
+            addr = v[j] << 16 | v[j + 1]
+            value = pair(j + 2)
+            if v[j + 1] > 65535 or bool(addr) != bool(value) or (addr >> 40) & 1:
+                raise ValueError
+            if value:
+                clients[addr] = clients.get(addr, 0) + value
+                used += value
+        if max(sum(rule_bytes), used) > r['bytes']:
+            raise ValueError
+        for j in range(9):
+            matches[j] += v[9 + j]
+            sizes[j] += rule_bytes[j]
+        r.update(tcp=tcp, udp=udp, unknown=unknown, hits=hits, limited=limited)
+        for k in totals:
+            totals[k] += r[k]
+        rings.append(dict(copies=r['copies'], bytes=r['bytes'], depth=depth, peak_cycles=peak,
+                          busy_milli=max(1, busy * 100000 // elapsed) if busy else (0 if elapsed else None)))
+    if receipts:
+        # A live snapshot can straddle submissions. Require quiet endpoints
+        # and a fresh token for each run. Never infer end-to-end delivery here.
+        return dict(evidence, received=received & mask, submitted=head['submitted'],
+                    completed=head['completed'], copies=totals['copies'], limited=totals['limited'])
+    return dict(state='active', bindings=head['bindings'], pending=queued, rings=rings,
+                submitted=head['submitted'], completed=head['completed'],
+                rules_current=same, matches=matches[1:] if same and rules else None,
+                rule_bytes=sizes[1:] if same and rules else None, unmatched=sizes[0],
+                destinations=len(clients), attributed=sum(clients.values()),
+                leaders=sorted(clients.values(), reverse=True)[:3], **totals)
+
+
+def unicast_status(receipts=False):
+    paths = glob.glob('/sys/bus/platform/drivers/mt7988-unicast/*/stats')
+    if not paths:
+        return None
+    if len(paths) == 1:
+        try:
+            with open(paths[0], encoding='ascii') as f:
+                return unicast_report(f.read(4097), receipts)
+        except (OSError, ValueError):
+            pass
+    return {'state': 'unavailable'}
+
+
+def conflicts():
+    groups = {'HNAT': ('mtkhnat', 'mtk_hnat'),
+              'WHNAT / WARP': ('warp', 'whnat', 'mtk_warp', 'mt_wifi', 'mt_wifi7',
+                              'mtk_hwifi', 'mtk_wed', 'en_npu'),
+              'NPU': ('npu', 'mtk_npu', 'mtk_wdma_copy')}
+    if not os.access('/sys/module', os.R_OK | os.X_OK):
+        return ['sysfs']
+    present = set(os.listdir('/sys/module'))
+    result = [name for name, keys in groups.items() if present.intersection(keys)]
+    if 'NPU' not in result and os.path.exists('/dev/npu-dpdk'):
+        result.append('NPU')
+    return result
+
+
+def dma_reserved():
+    # The dedicated kernel reserves the MACs before registering UIO.
+    return os.path.exists('/sys/firmware/devicetree/base/soc/ethernet@15100000/mediatek,exclusive-dpdk')
+
+
+def pair_active():
+    try:
+        with open('/sys/module/dpdk_uio/parameters/pair_active') as f:
+            return f.read().strip() == 'Y'
+    except OSError:
+        return False
+
+
+def passwall_status(*, private=False):
+    try:
+        with open('/sys/kernel/debug/hnat/passwall') as f:
+            policy = int(f.read().strip())
+        with open('/sys/kernel/debug/hnat/passwall_retired') as f:
+            retired = int(f.read().strip())
+        if 0 <= policy <= 0xffffffff and 0 <= retired < 2**32:
+            return dict(mode='hold' if policy == 0xffffffff else 'guard' if policy else 'off',
+                        retired=retired, **({'mark': policy} if private else {}))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+# debugfs.c emits four lines per Inline XFRM state. An empty read is a
+# valid empty list. A partial record or unknown ABI invalidates the pair.
+_XFRM = re.compile(
+    rb'XFRM STATE: spi 0x[0-9a-f]{1,8}, cdrt_idx {1,3}[0-9]{1,10}: (?:INBOUND|OUTBOUND)\n'
+    rb'\tState: (configured|rekey-required)\n'
+    rb'\tHost bytes: ([0-9]{1,20})\n'
+    rb'\tHost packets \(TX submitted / RX delivered\): ([0-9]{1,20})\n')
+
+
+def inline_counts():
+    with open('/sys/kernel/debug/mtk_crypto/xfrm_params', 'rb') as f:
+        data = f.read(65537)
+    if len(data) > 65536:
+        return None
+    pos = configured = rekey = 0
+    while pos < len(data):
+        m = _XFRM.match(data, pos)
+        if not m or max(int(m[2]), int(m[3])) >= 1 << 64:
+            return None
+        pos = m.end()
+        if m[1] == b'configured':
+            configured += 1
+        else:
+            rekey += 1
+    return configured, rekey
+
+
+def eip_status():
+    base = '/sys/module/crypto_eip_inline'
+    info = dict(loaded=os.path.isdir(base), af_alg=os.path.isdir('/sys/module/algif_aead'), sa_valid=False)
+    if not info['loaded']:
+        return info
+    try:
+        pair = inline_counts()
+        if pair is not None:
+            info.update(sa=pair[0], stale=pair[1], sa_valid=True)
+    except OSError:
+        pass
+    try:
+        with open(base + '/parameters/gcm_stats') as f:
+            data = f.read(256)
+        if re.fullmatch(r'(off|testing|ready|failed|reset|quarantine)( [0-9]{1,19}){7}\n', data):
+            state, *values = data.split()
+            info.update(state=state, **dict(zip(('enc', 'dec', 'bytes', 'bad_tag', 'faults',
+                                                 'rejected', 'pending'), map(int, values))))
+    except (OSError, UnicodeError):
+        pass
+    return info
+
+
+def status():
+    uio = set()
+    dma = False
+    for path in glob.glob('/sys/class/uio/uio*/name'):
+        try:
+            with open(path) as f:
+                name = f.readline().strip()
+            if name in ('mt7988-dma-v1', 'r4-mt7988-dma-v1'):
+                dma = True
+            if name not in ('dpdk-lab0', 'dpdk-lab1'):
+                continue
+            directory = os.path.dirname(path)
+            with open(os.path.join(directory, 'version')) as version:
+                if version.read().strip() != '2':
+                    continue
+            # Check the actual node without opening it. Open claims a queue.
+            node = os.stat('/dev/' + os.path.basename(directory), follow_symlinks=False)
+            with open(os.path.join(directory, 'dev')) as numbers:
+                if (stat.S_ISCHR(node.st_mode) and
+                        numbers.read().strip() == f'{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}'):
+                    uio.add(name)
+        except OSError:
+            pass
+    npu = 'absent'
+    if os.path.exists('/dev/npu-dpdk') and stat.S_ISCHR(os.stat('/dev/npu-dpdk').st_mode):
+        try:
+            npu = run(BIN, 'npu', 'available')
+        except (OSError, subprocess.SubprocessError):
+            npu = 'error'
+    isolated = os.path.exists(NS)
+    try:
+        devices = sources()
+        sampled = time.monotonic_ns() // 1000000
+    except (OSError, subprocess.SubprocessError, ValueError):
+        devices = None
+        sampled = time.monotonic_ns() // 1000000
+    blocks = conflicts()
+    reserved = dma_reserved()
+    if dma or reserved:
+        blocks.append('DMA')
+    mode, pid = service()
+    record = current_sample(pid, devices or {}) if mode == 'monitor' else None
+    active = pair_active()
+    if active and mode != 'isolated':
+        blocks.append('UIO')
+        mode = 'conflict'
+    hw = ppe_snapshot() if record else None
+    return dict(mode=mode, saved_source=saved_source(), monitor=record, ppe=hw,
+                probing=mode == 'monitor' and probing(pid),
+                probe=probe_status(record, hw), pair_active=active,
+                passwall=passwall_status(), eip=eip_status(),
+                dma_reserved=reserved, dma_registered=dma,
+                conflicts=blocks, engine=os.access(BIN, os.X_OK), isolated=isolated, ports=devices,
+                sampled=sampled,
+                npu_milli=record['stats'].get('npu_milli') if record else None,
+                hnat='HNAT' in blocks,
+                uio={'dpdk-lab0', 'dpdk-lab1'} <= uio, running=mode in ('isolated', 'conflict'), npu=npu)
+
+
+def call(action, data):
+    if action == 'status' and isinstance(data, dict):
+        if data and (set(data) != {'history'} or type(data['history']) is not bool):
+            raise ValueError
+        result = status()
+        if data.get('history'):
+            sys.path.insert(0, '/usr/libexec')
+            try:
+                from mtk_history import history
+                result['history'] = history(result)
+            except ImportError:
+                pass
+        return result
+    if action not in METHODS or not isinstance(data, dict) or data.keys() != METHODS[action].keys():
+        raise ValueError
+    if action == 'probe':
+        return queue_probe()
+    if action == 'snapshot':
+        return snapshot()
+    if action in ('start', 'stop', 'monitor'):
+        if action == 'monitor':
+            s = status()
+            if s['mode'] != 'normal' or not s['engine'] or 'DMA' in s['conflicts']:
+                raise ValueError
+            key = data['source']
+            if key == MIRROR and s['saved_source']:
+                raise ValueError
+            get_source(key)
+            for path in (SAMPLE, SAMPLE + '.clients'):
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+            run(INIT, 'start', 'monitor', key)
+        elif action == 'start':
+            s = status()
+            if s['saved_source'] or s.get('conflicts', ['unknown']) or s['hnat'] or s['mode'] != 'normal' or not (s['engine'] and s['uio'] and s['isolated']):
+                raise ValueError
+            if not s['ports'] or not all(s['ports'].get(k, {}).get('ready') for k in LAB):
+                raise ValueError
+            # Recheck just before handing off to procd. The kernel also
+            # verifies both devices under RTNL when it activates the pair.
+            fresh = ports(True)
+            if any(not fresh.get(k, {}).get('ready') or
+                   fresh[k]['index'] != s['ports'][k]['index'] for k in LAB):
+                raise ValueError
+            # A launch can outlive the ubus request. Cancel it if the kernel
+            # and procd do not both confirm ownership, even on a read error.
+            try:
+                run(INIT, 'start', 'isolated')
+                for _ in range(20):
+                    time.sleep(0.1)
+                    if pair_active() and service()[0] == 'isolated':
+                        return {'ready': 'attached'}
+                raise ValueError
+            except (OSError, ValueError, subprocess.SubprocessError):
+                run(INIT, 'stop')
+                raise
+        elif service()[0] != 'normal' or pair_active():
+            run(INIT, 'stop')
+        if action == 'monitor':
+            return {'ready': 'pending'}
+        time.sleep(0.1)
+        for _ in range(8):
+            if service()[0] == 'normal' and not pair_active():
+                # Extraction overlays an existing configuration. An omitted
+                # file would leave a previous LAN/WAN selection intact.
+                remember('off')
+                return {}
+            time.sleep(0.15)
+        raise ValueError
+    if action in ('add', 'del'):
+        current = status()
+        if current['mode'] != 'normal' or any(b != 'NPU' for b in current['conflicts']):
+            raise ValueError
+    mac = data['mac']
+    if not isinstance(mac, str) or mac == '00:00:00:00:00:00' or not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', mac):
+        raise ValueError
+    args = [BIN, 'npu', action, mac]
+    if action != 'lookup':
+        port = data['port']
+        if type(port) is not int or not 0 <= port <= 10:
+            raise ValueError
+        args.append(str(port))
+    return {'result': run(*args)}
+
+
+def main():
+    if sys.argv[1:] == ['list']:
+        return METHODS
+    if len(sys.argv) != 3 or sys.argv[1] != 'call':
+        return {'ok': False}
+    try:
+        data = json.loads(sys.stdin.buffer.readline(4096))
+        if isinstance(data, dict):
+            data.pop("ubus_rpc_session", None)
+        if sys.argv[2] in ('status', 'snapshot'):
+            return dict(ok=True, **call(sys.argv[2], data))
+        with open(LOCK, 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return dict(ok=True, **call(sys.argv[2], data))
+    except BlockingIOError:
+        return {'ok': False, 'error': 'busy'}
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'timeout'}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {'ok': False}
+
+
+if __name__ == '__main__':
+    # Keep dedicated TOPS diagnostics local. Normal rpcd polls must not
+    # issue a management mailbox command to sample the RX rings.
+    if sys.argv[1:] == ['tdma-status']:
+        try:
+            print(json.dumps(tdma_status()))
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            sys.exit('TDMA status unavailable')
+    elif sys.argv[1:] == ['probe-result']:
+        # No ubus method or ACL. Read only the current worker's short-lived result.
+        if os.geteuid() != 0:
+            sys.exit('Requires root')
+        mode, pid = service()
+        rec = current_sample(pid) if mode == 'monitor' else None
+        row = probe_read(rec['stats'].get('ps_session')) if rec else None
+        if not row:
+            sys.exit('No recent result for this monitor')
+        print(json.dumps({k: v for k, v in row.items()
+                          if k not in ('session', 'token', 'stamp', 'armed',
+                                       'request_id', 'arm_id', 'rx_witness', 'asm_source', 'rx_train', 'ring_read_ms')}))
+    elif sys.argv[1:] == ['ppe-clients']:
+        mode, pid = service()
+        record = current_sample(pid, local=True) if mode == 'monitor' else None
+        if not record or 'client_bytes' not in record:
+            sys.exit('No fresh PPE client window')
+        d = record['stats']['ppe_delta']
+        print(json.dumps(dict(sampled=record['time'], age_ms=record['age_ms'],
+                              columns=['up', 'down'], total=d['total'], skipped=d['skipped'],
+                              unknown=d['unknown'], clients=record['client_bytes'],
+                              policy_review=record['policy_review'])))
+    elif sys.argv[1:] == ['cooperate']:
+        try:
+            cooperate()
+        except KeyboardInterrupt:
+            pass
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(str(exc))
+    elif sys.argv[1:] == ['unicast-status']:
+        report = unicast_status()
+        if report is None:
+            sys.exit('No unicast driver')
+        print(json.dumps(report))
+    elif sys.argv[1:] == ['unicast-receipt']:
+        report = unicast_status(True)
+        if not report or not report.get('token'):
+            sys.exit('No active unicast observation')
+        print(json.dumps(report))
+    elif sys.argv[1:] == ['unicast-rules']:
+        rules, bank = ppe_rules()
+        if rules is None:
+            sys.exit('Cannot read or parse /etc/dpdk-flow.rules')
+        print(bank.hex())
+    elif sys.argv[1:] in (['verify-tdma'], ['observe-unicast']):
+        try:
+            print(json.dumps(train_request(unicast=sys.argv[1] == 'observe-unicast')), flush=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            sys.exit(str(exc))
+    elif sys.argv[1:] == ['restore']:
+        restore()
+    elif len(sys.argv) == 3 and sys.argv[1] == 'monitor':
+        monitor_loop(sys.argv[2])
+    else:
+        print(json.dumps(main()))

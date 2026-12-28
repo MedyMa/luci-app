@@ -1,0 +1,28 @@
+#!/bin/bash
+# lab directory contains init.c and ram. Supply absolute paths via environment.
+set -eu
+dir=$(dirname "$(realpath "$0")")
+"${CROSS_COMPILE}gcc" -std=gnu11 -Os -static -Wall -Wextra -Werror -o init "$dir/init.c"
+lib=$(echo "$SDK"/staging_dir/toolchain-*/lib)
+cat >files <<LIST
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+dir /sys 0755 0 0
+dir /proc 0755 0 0
+dir /tmp 1777 0 0
+dir /run 0755 0 0
+dir /etc 0755 0 0
+dir /root 0700 0 0
+dir /var 0755 0 0
+slink /var/run /run 0777 0 0
+dir /lib 0755 0 0
+dir /usr 0755 0 0
+dir /usr/sbin 0755 0 0
+file /init $PWD/init 0755 0 0
+file /usr/sbin/dpdk $PMD 0755 0 0
+file /lib/libc.so $lib/libc.so 0755 0 0
+slink /lib/ld-musl-aarch64.so.1 libc.so 0777 0 0
+file /lib/libgcc_s.so.1 $lib/libgcc_s.so.1 0755 0 0
+LIST
+"$K"/usr/gen_init_cpio files >initrd
+gzip -nf -9 initrd

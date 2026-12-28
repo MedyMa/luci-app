@@ -1,0 +1,33 @@
+name: Check MediaTek status readers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Luci-app/mtk-rate-history/**'
+      - 'Luci-app/luci-app-dpdk/**'
+      - 'Luci-app/luci-app-eip197/**'
+      - '.github/workflows/check-mtk-readers.yml'
+  pull_request:
+    paths:
+      - 'Luci-app/mtk-rate-history/**'
+      - 'Luci-app/luci-app-dpdk/**'
+      - 'Luci-app/luci-app-eip197/**'
+      - '.github/workflows/check-mtk-readers.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  readers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6.0.2
+      - name: Check the ring format and native counter parsers
+        working-directory: Luci-app/mtk-rate-history
+        run: |
+          sudo apt-get -q update
+          sudo apt-get install -y build-essential libjson-c-dev
+          python3 -B tests/test_history.py
+          python3 -B tests/test_native.py
+          python3 -B ../luci-app-dpdk/tests/test-ppe-native.py

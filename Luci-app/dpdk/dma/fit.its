@@ -1,0 +1,37 @@
+/dts-v1/;
+/ {
+    description = "BPI-R4 RAM-only SFP DMA lab";
+    #address-cells = <1>;
+    images {
+        kernel {
+            description = "ARM64 isolated kernel";
+            data = /incbin/("Image");
+            arch = "arm64"; os = "linux"; type = "kernel"; compression = "none";
+            load = <0x46000000>; entry = <0x46000000>;
+            hash-1 { algo = "sha256"; };
+        };
+        fdt {
+            description = "BPI-R4 dual SFP no HNAT/WED/NPU";
+            data = /incbin/("lab.dtb");
+            arch = "arm64"; type = "flat_dt"; compression = "none";
+            load = <0x45f00000>;
+            hash-1 { algo = "sha256"; };
+        };
+        ramdisk {
+            description = "Serial supervisor and DPDK";
+            data = /incbin/("initrd.gz");
+            arch = "arm64"; os = "linux"; type = "ramdisk"; compression = "none";
+            load = <0x48000000>;
+            hash-1 { algo = "sha256"; };
+        };
+    };
+    configurations {
+        default = "config-mt7988a-bananapi-bpi-r4";
+        config-mt7988a-bananapi-bpi-r4 {
+            description = "BPI-R4 experimental RAM boot only";
+            kernel = "kernel";
+            fdt = "fdt";
+            ramdisk = "ramdisk";
+        };
+    };
+};

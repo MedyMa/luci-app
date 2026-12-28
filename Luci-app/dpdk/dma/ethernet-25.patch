@@ -1,0 +1,209 @@
+--- a/drivers/net/ethernet/mediatek/Kconfig
++++ b/drivers/net/ethernet/mediatek/Kconfig
+@@ -66,4 +66,15 @@
+ 	  Use the native PPE flowtable driver as the owner of NPU tunnel actions.
+ 	  Vendor HNAT uses the same PPE tables and cannot be enabled together.
+ 
++config MTK_DPDK_DMA
++	bool "BPI-R4 exclusive MT7988 DMA lab (experimental)"
++	depends on ARM64 && UIO=y && NET_MEDIATEK_SOC=y && MEDIATEK_NETSYS_V3
++	depends on NET_MEDIATEK_HNAT=n && NET_MEDIATEK_NPU_FLOW=n
++	depends on !MODULES && !PCI && SFP=y && I2C_MUX_PCA954x=y
++	default n
++	help
++	  Requires a separate lab DT with the switch and GMAC1 disabled.
++	  Exposes trusted raw DMA descriptors only to the lab process.
++	  Do not select in a router image.
++
+ endif #NET_VENDOR_MEDIATEK
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1717,6 +1717,8 @@
+ 		u8 gdm_tx_hang_count[3];
+ 		u8 gdm_rx_hang_count[3];
+ 	} reset;
++	bool zc_only;
++	struct mtk_zc *zc;
+ };
+ 
+ /* struct mtk_mac -	the structure that holds the info about the MACs of the
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2366,6 +2366,11 @@
+ 	bool gso = false;
+ 	int tx_num;
+ 
++	if (eth->zc_only) {
++		dev_kfree_skb_any(skb);
++		goto dropped;
++	}
++
+ 	if (skb_vlan_tag_present(skb) &&
+ 	    !eth_proto_is_802_3(eth_hdr(skb)->h_proto)) {
+ 		skb = __vlan_hwaccel_push_inside(skb);
+@@ -2682,6 +2687,8 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	int i, nxmit = 0;
+ 
++	if (eth->zc_only)
++		return -EOPNOTSUPP;
+ 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
+ 		return -EINVAL;
+ 
+@@ -4648,6 +4655,11 @@
+ 	return max_mtu;
+ }
+ 
++#ifdef CONFIG_MTK_DPDK_DMA
++static void mtk_stop_dma(struct mtk_eth *eth, u32 glo_cfg);
++#include "mtk_zc.inc"
++#endif
++
+ static int mtk_open(struct net_device *dev)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
+@@ -4657,6 +4669,8 @@
+ 
+ 	if (test_bit(MTK_STOPPING, &eth->state))
+ 		return -ENODEV;
++	if (eth->zc_only)
++		return -EBUSY;
+ 	if (mac->started)
+ 		return 0;
+ 
+@@ -5953,6 +5967,17 @@
+ 	unsigned long flags;
+ 	int i;
+ 
++#ifdef CONFIG_MTK_DPDK_DMA
++	if (eth->zc_only) {
++		rtnl_lock();
++		if (eth->zc) {
++			eth->zc->poisoned = true;
++			z_halt(eth->zc);
++		}
++		rtnl_unlock();
++		return;
++	}
++#endif
+ 	rtnl_lock();
+ 	spin_lock_irqsave(&eth->reset.lock, flags);
+ 	if (test_bit(MTK_STOPPING, &eth->state)) {
+@@ -6603,6 +6628,14 @@
+ 	.set_eee		= mtk_set_eee,
+ };
+ 
++/* No tc/XDP/ethtool control of the exclusive rings. */
++static const struct net_device_ops mtk_zc_ops = {
++	.ndo_open		= mtk_open,
++	.ndo_stop		= mtk_stop,
++	.ndo_start_xmit		= mtk_start_xmit,
++	.ndo_uninit		= mtk_uninit,
++};
++
+ static const struct net_device_ops mtk_netdev_ops = {
+ 	.ndo_uninit		= mtk_uninit,
+ 	.ndo_open		= mtk_open,
+@@ -7035,6 +7068,13 @@
+ 
+ 	SET_NETDEV_DEV(eth->netdev[id], eth->dev);
+ 	eth->netdev[id]->watchdog_timeo = 5 * HZ;
++	if (eth->zc_only) {
++		eth->netdev[id]->netdev_ops = &mtk_zc_ops;
++		eth->netdev[id]->dev.of_node = np;
++		eth->netdev[id]->min_mtu = ETH_DATA_LEN;
++		eth->netdev[id]->max_mtu = ETH_DATA_LEN;
++		return 0;
++	}
+ 	eth->netdev[id]->netdev_ops = &mtk_netdev_ops;
+ 	eth->netdev[id]->base_addr = (unsigned long)eth->base;
+ 
+@@ -7104,6 +7144,9 @@
+ 	struct net_device *dev, *tmp;
+ 	LIST_HEAD(dev_list);
+ 	int i;
++
++	if (eth->zc_only)
++		return;
+ 
+ 	rtnl_lock();
+ 
+@@ -7211,6 +7254,11 @@
+ 
+ 	eth->dev = &pdev->dev;
+ 	eth->dma_dev = &pdev->dev;
++	eth->zc_only = of_property_read_bool(pdev->dev.of_node, "mediatek,exclusive-dpdk");
++	if (eth->zc_only && (!IS_ENABLED(CONFIG_MTK_DPDK_DMA) ||
++	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,mt7988-eth") ||
++	    of_find_property(pdev->dev.of_node, "mediatek,wed", NULL)))
++		return -EINVAL;
+ 	eth->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(eth->base))
+ 		return PTR_ERR(eth->base);
+@@ -7396,7 +7444,7 @@
+ 	if (err)
+ 		goto err_wed_exit;
+ 
+-	eth->hwlro = MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO);
++	eth->hwlro = !eth->zc_only && MTK_HAS_CAPS(eth->soc->caps, MTK_HWLRO);
+ 
+ 	for_each_child_of_node(pdev->dev.of_node, mac_np) {
+ 		if (!of_device_is_compatible(mac_np,
+@@ -7515,7 +7563,7 @@
+ 	}
+ 
+ #if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+-	if (eth->soc->offload_version) {
++	if (!eth->zc_only && eth->soc->offload_version) {
+ 		u8 ppe_num = eth->soc->ppe_num;
+ 
+ 		ppe_num = min_t(u8, ARRAY_SIZE(eth->ppe), ppe_num);
+@@ -7596,6 +7644,17 @@
+ 	}
+ 
+ 
++#ifdef CONFIG_MTK_DPDK_DMA
++	if (eth->zc_only) {
++		err = z_register(eth);
++		if (err) {
++			mtk_quiesce_work(eth);
++			goto err_unreg_netdev;
++		}
++		platform_set_drvdata(pdev, eth);
++		return 0;
++	}
++#endif
+ 	mtketh_debugfs_init(eth);
+ 	debug_proc_init(eth);
+ 
+@@ -7653,10 +7712,15 @@
+ 	int i;
+ #endif
+ 
++#ifdef CONFIG_MTK_DPDK_DMA
++	z_remove(eth);
++#endif
+ 	/* Drain producers before unregistering ports or releasing PCS objects. */
+ 	mtk_quiesce_work(eth);
+-	debug_proc_exit();
+-	mtketh_debugfs_exit(eth);
++	if (!eth->zc_only) {
++		debug_proc_exit();
++		mtketh_debugfs_exit(eth);
++	}
+ 
+ 	/* unregister_netdev() closes each running port under RTNL, while its
+ 	 * NAPI, phylink and PCS dependencies are still alive.
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -1546,7 +1546,9 @@
+ 			tuple.dst_v4.s_addr = htonl(entry->ipv4.orig.dest_ip);
+ 		}
+ 
+-		flow_offload_teardown_by_tuple(&tuple);
++		/* The dedicated RAM image has no kernel flowtable. */
++		if (!IS_ENABLED(CONFIG_MTK_DPDK_DMA) || IS_REACHABLE(CONFIG_NF_FLOW_TABLE))
++			flow_offload_teardown_by_tuple(&tuple);
+ 		count++;
+ 
+ 		pr_info("mtk_ppe: the roamiing entry (%x) has been deleted\n", i);

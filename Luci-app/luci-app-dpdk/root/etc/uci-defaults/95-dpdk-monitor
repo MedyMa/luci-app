@@ -1,0 +1,6 @@
+#!/bin/sh
+# Older releases expressed "off" by omission. Seed it once, never overwrite
+# a saved role on package upgrade or follow a link from a restored archive.
+pref=/etc/dpdk-monitor
+[ ! -e "$pref" ] && [ ! -L "$pref" ] || exit 0
+( umask 077; set -C; echo off > "$pref" )

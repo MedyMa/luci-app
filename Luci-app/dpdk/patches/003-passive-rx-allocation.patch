@@ -1,0 +1,14 @@
+--- a/drivers/net/af_packet/rte_eth_af_packet.c
++++ b/drivers/net/af_packet/rte_eth_af_packet.c
+@@ -66,0 +67 @@
++	uint64_t no_buffer;
+@@ -154 +155,2 @@
+-		if (unlikely(mbuf == NULL))
++		if (unlikely(mbuf == NULL)) {
++			pkt_q->no_buffer++;
+@@ -155,0 +158 @@
++		}
+@@ -422,0 +426 @@
++		igb_stats->rx_nombuf += q->no_buffer;
+@@ -470,0 +475 @@
++		internal->rx_queue[i].no_buffer = 0;

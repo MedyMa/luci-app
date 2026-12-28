@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+#include "mt7988a-bananapi-bpi-r4.dts"
+
+/ {
+	model = "Banana Pi BPI-R4 isolated SFP DMA lab";
+};
+&gmac0 { status = "disabled"; };
+&switch { status = "disabled"; };
+&eth {
+	/delete-property/ mediatek,wed;
+	mediatek,exclusive-dpdk;
+};
+&mtk_npu { status = "disabled"; };
+&pcie0 { status = "disabled"; };
+&pcie1 { status = "disabled"; };
+&pcie2 { status = "disabled"; };
+&pcie3 { status = "disabled"; };
+&{/chosen} {
+	/delete-property/ rootdisk-spim-nand;
+	bootargs = "console=ttyS0,115200n1 rdinit=/init";
+	bootargs-override = "console=ttyS0,115200n1 rdinit=/init";
+};
+&hnat { status = "disabled"; };
+&pce { status = "disabled"; };
+&wed { status = "disabled"; };
+&wed2 { status = "disabled"; };
+&wdma { status = "disabled"; };
+#ifdef LINUX_66
+&wed3 { status = "disabled"; };
+&wed_pcie { status = "disabled"; };
+#else
+&wed1 { status = "disabled"; };
+#endif
