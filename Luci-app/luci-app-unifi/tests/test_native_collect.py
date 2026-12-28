@@ -40,8 +40,6 @@ class NativeCollect(TestCase):
         tmp = TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         source = Path(native.__file__).resolve().parents[1] / "src/be14_collect.c"
-        # Keep r102 fixtures usable when testing an older vendor checkout.
-        cls.legacy = "PKG_RELEASE:=102" in (source.parents[1] / "Makefile").read_text().splitlines()
         lib = Path(tmp.name) / "fixture.so"
         subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-std=gnu11", "-O2", "-shared", "-fPIC",
                         "-Wl,--wrap=open,--wrap=ioctl,--wrap=fopen",
@@ -104,11 +102,6 @@ class NativeCollect(TestCase):
 
         with patch.object(Path, "read_text", return_value=AP.hex(":")):
             info = read()
-            if self.legacy:
-                self.assertIsNone(info)
-                self.assertEqual(self.lib.calls(0x4d3e), 1)
-                self.assertEqual(self.lib.calls(0x4d3f), 0)
-                return
             self.assertEqual(info["wm_build"], "20261209")
             self.assertEqual(info["wa_build"], "20260721")
             self.assertEqual(info["driver_epoch"], 37)
@@ -135,11 +128,6 @@ class NativeCollect(TestCase):
             return native.link_details("rai0")
 
         with patch.object(Path, "read_text", return_value=AP.hex(":")):
-            if self.legacy:
-                self.assertEqual(read(5), [])
-                self.assertEqual(self.lib.calls(0x4d3d), 1)
-                self.assertEqual(self.lib.calls(0x4d40), 0)
-                return
             row, = read(5)
             self.assertEqual(row["emlmr_delay_code"], 2)
             self.assertEqual(row["emlmr_wtbl_band_mask"], 5)
