@@ -4,6 +4,126 @@ msgstr ""
 "Language: zh_Hans\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "VLAN bridge"
+msgstr "VLAN 桥接"
+
+msgid "Reading bridge settings…"
+msgstr "正在读取网桥配置…"
+
+msgid "Reload settings"
+msgstr "重新读取"
+
+msgid "Generate configuration"
+msgstr "生成配置"
+
+msgid "Bridge name"
+msgstr "网桥名称"
+
+msgid "Logical network"
+msgstr "逻辑网络"
+
+msgid "VLAN ID"
+msgstr "VLAN ID"
+
+msgid "Upstream gateway"
+msgstr "上游网关"
+
+msgid "PassWall transparent proxy"
+msgstr "PassWall 透明分流"
+
+msgid "Bridge path"
+msgstr "桥接路径"
+
+msgid "Only the bridge configuration is saved. Networking is not reloaded and the main Wi-Fi stays connected."
+msgstr "仅保存桥接配置，不重载网络或切换主 Wi-Fi。"
+
+msgid "The bridge requests service addresses and keeps the management route. Traffic may go directly upstream while PassWall or its rules are unavailable."
+msgstr "网桥将申请服务地址并保留管理路由。PassWall 或规则未就绪时，流量可能直连上游。"
+
+msgid "Clients connect directly to the upstream gateway for internet access, DHCP and DNS."
+msgstr "终端直连上游网关，由上游提供 DHCP 和 DNS。"
+
+msgid "Unsaved changes"
+msgstr "修改未保存"
+
+msgid "Not enabled"
+msgstr "尚未启用"
+
+msgid "Direct fallback"
+msgstr "已回退直连"
+
+msgid "Policy ready"
+msgstr "策略已就绪"
+
+msgid "Pending activation"
+msgstr "待生效"
+
+msgid "PassWall is not ready. Traffic is going directly to the gateway. Check the bridge log."
+msgstr "PassWall 尚未就绪，流量当前直连上游网关。请检查网桥日志。"
+
+msgid "Profile saved. The running network or policy does not match it yet."
+msgstr "配置已保存，当前网络或分流策略尚未与配置一致。"
+
+msgid "%d main AP ports"
+msgstr "主无线端口 %d 个"
+
+msgid "PassWall policy · IPv4 and IPv6"
+msgstr "PassWall 分流 · IPv4 和 IPv6"
+
+msgid "PassWall policy · IPv4"
+msgstr "PassWall 分流 · IPv4"
+
+msgid "Direct bridge"
+msgstr "直连桥接"
+
+msgid "PPE learning allowed"
+msgstr "已允许 PPE 学习"
+
+msgid "Software bridge"
+msgstr "软件桥接"
+
+msgid "E7 Inform sent %ds ago · %d wireless links · %d IPv4 addresses · %d scores (%d new). Check client assignment in UniFi Network."
+msgstr "E7 在 %d 秒前上报了 %d 条无线链路、%d 个 IPv4 地址和 %d 个评分（其中 %d 个为新测量）。请在 UniFi Network 核对终端归属。"
+
+msgid "Bridge service unavailable or access denied."
+msgstr "桥接服务不可用或权限不足。"
+
+msgid "Use a letter followed by up to 14 letters, digits, underscores or hyphens."
+msgstr "以字母开头，最多 15 个字符，可用字母、数字、下划线和连字符。"
+
+msgid "Use a letter followed by up to 11 letters, digits or underscores."
+msgstr "以字母开头，最多 12 个字符，可用字母、数字和下划线。"
+
+msgid "This name is reserved. Choose another name."
+msgstr "该名称已被系统保留，请更换名称。"
+
+msgid "Enter a VLAN ID from 2 to 4094."
+msgstr "VLAN ID 的范围为 2 到 4094。"
+
+msgid "Enter a valid gateway host address in a /24 subnet."
+msgstr "请输入 /24 子网内有效的网关地址。"
+
+msgid "Saving bridge configuration…"
+msgstr "正在保存网桥配置…"
+
+msgid "The configuration changed. Reload settings before saving."
+msgstr "配置已更改。请重新读取后再保存。"
+
+msgid "Another bridge change is in progress."
+msgstr "另一项网桥操作正在进行。"
+
+msgid "Could not generate configuration. Check for network or port conflicts."
+msgstr "未能生成配置，请检查网络或端口冲突。"
+
+msgid "Check the bridge settings."
+msgstr "请检查网桥设置。"
+
+msgid "Saved. Apply the network during a maintenance window. Then assign the main APs to %s together."
+msgstr "已保存。请在维护时段应用网络配置，再将主无线一起绑定到 %s。"
+
+msgid "Unable to confirm the change. Reload settings to check before retrying."
+msgstr "暂时无法确认保存结果。请重新读取后再决定是否重试。"
+
 msgid "%s / 3 radios up"
 msgstr "%s / 3 个射频已启动"
 
@@ -19,6 +139,15 @@ msgstr "暂无已上报的无线接口。"
 
 msgid "AP PHY rate"
 msgstr "AP 收发链路速率"
+
+msgid "Invalid CCK sample"
+msgstr "CCK 样本无效"
+
+msgid "%s · RU unknown"
+msgstr "%s · RU 未知"
+
+msgid "No data bytes recorded"
+msgstr "尚未记录到数据流量"
 
 msgid "Access point management"
 msgstr "接入点管理"
@@ -64,6 +193,9 @@ msgstr "信道"
 
 msgid "Channel / width"
 msgstr "信道 / 带宽"
+
+msgid "%s MHz total (layout unknown)"
+msgstr "合计 %s MHz（布局未知）"
 
 msgid "Channel width"
 msgstr "信道带宽"
@@ -305,8 +437,8 @@ msgstr "未匹配"
 msgid "Up"
 msgstr "已启动"
 
-msgid "Use three or four numeric components, for example 8.8.14.20179."
-msgstr "请输入三段或四段数字版本号，例如 8.8.14.20179。"
+msgid "Use three or four numeric components, for example 8.8.16.20189."
+msgstr "请输入三段或四段数字版本号，例如 8.8.16.20189。"
 
 msgid "WLAN provisioning"
 msgstr "WLAN 配置下发"
@@ -650,11 +782,11 @@ msgstr "OFDMA 配置"
 msgid "MU-MIMO configuration"
 msgstr "MU-MIMO 配置"
 
-msgid "RX / TX drops"
-msgstr "接收 / 发送丢包数"
+msgid "Interface RX / TX drops"
+msgstr "接口累计丢包（接收 / 发送）"
 
-msgid "Downlink retry frames"
-msgstr "下行重发帧数"
+msgid "Downlink retries (current clients)"
+msgstr "当前关联终端下行重发数"
 
 msgid "Downlink retries"
 msgstr "下行重发"
@@ -670,3 +802,63 @@ msgstr "MLO 已回滚。请在 UniFi Network 更新该 Wi-Fi 的配置后重试�
 
 msgid "MAC filter could not be verified on %s. Update the Wi-Fi settings in UniFi Network to retry."
 msgstr "%s 的 MAC 过滤未能验证，请在 UniFi Network 更新 Wi-Fi 配置后重试。"
+
+msgid "Some associations could not be verified."
+msgstr "部分关联终端暂时无法核实。"
+
+msgid "The running driver or reporting package does not support verified client identities."
+msgstr "运行中的驱动或上报组件不支持核实终端身份。"
+
+msgid "Wireless connections were detected, but their client identities are unverified."
+msgstr "已检测到无线连接，暂时无法核实终端身份。"
+
+msgid "Observed PHY / signal"
+msgstr "实测速率制式 / 信号"
+
+msgid "Associated radio links"
+msgstr "已关联无线链路"
+
+msgid "Radio links"
+msgstr "无线链路数"
+
+msgid "MLO client"
+msgstr "MLO 终端"
+
+msgid "Radio link"
+msgstr "射频链路"
+
+msgid "Conflicting models"
+msgstr "型号有冲突"
+
+msgid "AP traffic / retries"
+msgstr "AP 流量 / 重发"
+
+msgid "Last signal on this link (within 30 seconds)"
+msgstr "本链路 30 秒内的最近信号"
+
+msgid "Radio signal on this link"
+msgstr "本链路射频信号"
+
+msgid "Last successful local snapshot"
+msgstr "上次成功的本机快照"
+
+msgid "Connected"
+msgstr "已连接"
+
+msgid "Local radio observations only; client identity and traffic attribution are unverified."
+msgstr "仅本机射频观测；终端身份及流量归属未核实。"
+
+msgid "Radio data unavailable"
+msgstr "无线数据暂不可用"
+
+msgid "Wi-Fi download / upload"
+msgstr "无线下载 / 上传"
+
+msgid "NPU-assisted traffic statistics"
+msgstr "启用 NPU 辅助统计"
+
+msgid "The R4 uses PPE samples and verified NPU calculations. Traffic identifies applications locally."
+msgstr "R4 使用 PPE 采样和 NPU 辅助计数，Traffic 在本地识别应用。"
+
+msgid "Includes wired clients. Does not send application usage to the UCG or change routing."
+msgstr "包含有线设备。应用用量仅在本机统计，不上传至 UCG，不改变网络路由。"

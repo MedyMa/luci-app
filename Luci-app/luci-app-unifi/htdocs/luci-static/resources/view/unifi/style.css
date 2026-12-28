@@ -208,6 +208,7 @@
 }
 .uf-host { display: flex; align-items: center; gap: 8px; padding-top: 10px; border-top: 1px solid var(--uf-line); }
 .uf-host .uf-icon { width: 16px; height: 16px; color: var(--uf-blue); }
+#uf-settings-advanced > .uf-check-field { margin-block: 2px 12px; }
 .uf-host strong { font-size: var(--uf-meta-size); font-weight: 500; }
 .uf-host small { min-width: 0; margin-inline-start: auto; text-align: end; overflow-wrap: anywhere; }
 .uf-client-mark {
@@ -316,10 +317,31 @@
 .uf-page .uf-table thead th:last-child { border-start-end-radius: 7px; border-end-end-radius: 7px; }
 .uf-page .uf-table tbody tr:nth-child(n) { background: transparent; }
 .uf-page .uf-table tbody tr:hover { background: var(--uf-wash); }
-.uf-page .uf-table tbody tr:last-child > * { border-bottom: 0; }
+.uf-page .uf-table tbody:last-of-type tr:last-child > *,
+.uf-page .uf-table tbody:last-of-type [rowspan] { border-bottom: 0; }
+.uf-page .uf-table tbody tr:not(:last-child) > td:not([rowspan]) { border-bottom-style: dashed; }
 .uf-page .uf-table tbody th strong { color: var(--uf-ink); font-weight: 600; }
 .uf-page .uf-table small { display: block; margin-top: 3px; font-weight: 400; }
 .uf-client > div { min-width: 0; }
+/* Auto-sized tables must not use the changing speed to size the client column. */
+.uf-page .uf-client .uf-live {
+	inline-size: 16.5em; max-inline-size: 100%;
+	container: uf-live / inline-size;
+}
+.uf-live [data-uf-rate] {
+	display: flex; column-gap: 8px;
+	font-variant-numeric: tabular-nums; line-height: 1.5;
+}
+.uf-live bdi { white-space: nowrap; }
+@container uf-live (max-width: 16em) {
+	.uf-live [data-uf-rate] { flex-direction: column; }
+}
+@container uf-live (max-width: 7.8em) {
+	.uf-live [data-uf-rate] { font-size: 12cqi; }
+}
+.uf-client-title, .uf-link-band { display: flex; align-items: baseline; gap: .45em; flex-wrap: wrap; }
+.uf-link-band { align-items: center; font-weight: 600; }
+.uf-link-band i { width: .44rem; height: .44rem; border-radius: 50%; background: var(--band-color); }
 .uf-table .uf-signal-bars { display: inline-flex; align-items: end; gap: 1px; height: 10px; margin-inline-end: 5px; }
 .uf-signal-bars i { width: 3px; background: var(--uf-line); border-radius: 1px; }
 .uf-signal-bars i:nth-child(1) { height: 3px; }.uf-signal-bars i:nth-child(2) { height: 5px; }
@@ -464,22 +486,24 @@
 .uf-help-trigger:focus-visible, .uf-settings-nav button:focus-visible {
 	outline: 2px solid var(--uf-focus); outline-offset: -2px;
 }
-.uf-help-body {
-	display: grid; gap: 4px; min-width: 0; padding: 8px 12px; border: 1px solid var(--uf-line); border-radius: 8px;
-	background: color-mix(in srgb, var(--uf-paper) 90%, transparent); color: var(--uf-ink); overflow-wrap: anywhere;
+.uf-settings .uf-help-body {
+	display:grid; gap:4px; min-width:0;
+	color:var(--text-strong,CanvasText); background:transparent;
+	box-sizing:border-box; padding:10px 13px; border:1px solid color-mix(in srgb,currentColor 18%,transparent); border-radius:13px;
+	box-shadow:0 8px 24px rgba(0,0,0,.14),inset 0 1px 0 rgba(255,255,255,.22);
+	-webkit-backdrop-filter:blur(22px) saturate(135%); backdrop-filter:blur(22px) saturate(135%);
+	font:400 13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC",sans-serif;
+	text-align:start; overflow-wrap:anywhere; white-space:normal;
 }
-.uf-settings-dialog .uf-help-body p { margin: 0; font-size: var(--uf-label-size); font-weight: 400; line-height: 1.6; }
-.uf-help-body code { padding: 0; background: transparent; color: var(--uf-accent-ink); font-size: var(--uf-meta-size); overflow-wrap: anywhere; user-select: all; }
-.uf-help-lines { display: grid; gap: inherit; }.uf-help-lines:empty { display: none; }
+@media (forced-colors:active) {
+	.uf-settings .uf-help-body { border-color:CanvasText; box-shadow:none; }
+}
+.uf-settings-dialog .uf-help-body p { margin:0; color:inherit; font:inherit; }
+.uf-help-body code { padding:0; background:transparent; color:inherit; font-size:inherit; overflow-wrap:anywhere; user-select:all; }
+.uf-help-lines { display:grid; gap:inherit; }.uf-help-lines:empty { display:none; }
 .uf-help-body[data-side] {
-	position: absolute; grid-area: auto; z-index: 3; left: var(--uf-tip-x, 0); top: var(--uf-tip-y, 0);
-	width: max-content; max-width: min(19rem, 100%); box-shadow: 0 3px 12px rgb(0 0 0 / 10%);
-}
-@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-	.uf-help-body { background: color-mix(in srgb, var(--uf-paper) 68%, transparent); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
-}
-@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-	.uf-help-body { background: var(--uf-paper); -webkit-backdrop-filter: none; backdrop-filter: none; }
+	position:absolute; grid-area:auto; z-index:3; left:var(--uf-tip-x,0); top:var(--uf-tip-y,0);
+	width:max-content; max-width:min(19rem,100%);
 }
 .uf-settings-group p, .uf-settings-group .uf-check { font-size: var(--uf-body-size); }
 .uf-settings-group .uf-field {
@@ -590,13 +614,16 @@
 	.uf-page .uf-cmd { height: 40px; }.uf-page .uf-cmd.uf-icon-only { width: 40px; }
 	.uf-graph { --uf-node-size: 44px; }
 	.uf-device strong { font-size: var(--uf-label-size); }
-	.uf-page .uf-table { display: block; }
-	.uf-page .uf-table tbody { display: grid; gap: 10px; }
+	.uf-page .uf-table { display: grid; gap: 10px; }
 	.uf-page .uf-table thead { display: none; }
-	.uf-page .uf-table tbody tr {
-		display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 14px;
-		padding: 14px; border: 1px solid var(--uf-line); border-radius: 10px; background: var(--uf-paper);
+	.uf-page .uf-table tbody {
+		display: grid; gap: 10px; padding: 14px; min-width: 0;
+		border: 1px solid var(--uf-line); border-radius: 10px; background: var(--uf-paper);
 	}
+	.uf-page .uf-table tbody tr {
+		display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 14px;
+	}
+	.uf-page .uf-table tbody tr + tr { padding-top: 10px; border-top: 1px dashed var(--uf-line); }
 	.uf-page .uf-table tbody th, .uf-page .uf-table tbody td { display: block; min-width: 0; padding: 0; border: 0; }
 	.uf-page .uf-table tbody tr > th:first-child { grid-column: 1/-1; padding-bottom: 9px; border-bottom: 1px solid var(--uf-line); }
 	.uf-page .uf-table td::before { display: block; content: attr(data-label); margin-bottom: 2px; color: var(--uf-muted); font-size: var(--uf-caption-size); }
@@ -615,5 +642,106 @@
 	.uf-page .uf-legend-row[aria-pressed=true] { border-color: Highlight; }
 	.uf-tabs::before { border: 2px solid Highlight; }
 	.uf-ring-fill { border: 2px solid CanvasText; -webkit-mask-image: none; mask-image: none; background: Canvas !important; }
-	.uf-signal-bars i.on, .uf-band-meter i { background: CanvasText; forced-color-adjust: none; }
+	.uf-signal-bars i.on, .uf-band-meter i, .uf-link-band i { background: CanvasText; forced-color-adjust: none; }
+}
+
+.uf-vlan, .uf-vlan-fields, .uf-vlan-fields > .uf-field { min-width: 0; }
+.uf-vlan { padding-block: 4px; overflow-wrap: anywhere; }
+.uf-vlan-title, .uf-vlan-policy { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.uf-settings .uf-vlan-title small { font-size: var(--uf-caption-size); text-align: end; }
+.uf-vlan-title small::before {
+	content: ""; display: inline-block; width: 7px; height: 7px; margin-inline-end: 7px;
+	border-radius: 50%; vertical-align: .12em; background: var(--uf-muted);
+}
+.uf-vlan-title .uf-vlan-ready::before { background: #18ab81; }
+.uf-vlan-title .uf-vlan-warn::before { background: #dc861a; }
+.uf-vlan-path {
+	display: flex; align-items: center; gap: 14px; direction: ltr;
+	margin: 10px 0 15px; padding: 10px 14px; border-radius: 10px;
+	color: var(--uf-accent-ink); border: 1px solid color-mix(in srgb, var(--uf-accent) 19%, transparent);
+	background: color-mix(in srgb, var(--uf-accent) 8%, var(--uf-paper));
+}
+.uf-vlan-end { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 600; }
+.uf-vlan-end .uf-icon {
+	width: 36px; height: 36px; padding: 6px; flex: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+	background: var(--uf-paper); border: 1px solid var(--uf-line); border-radius: 10px;
+}
+.uf-vlan-path i {
+	flex: 1 0 26px; height: 2px; position: relative; opacity: .8;
+	background: currentColor;
+}
+.uf-vlan-path i::before, .uf-vlan-path i::after {
+	content: ""; position: absolute; top: -3px; width: 8px; height: 8px;
+	border: solid currentColor; border-width: 2px 2px 0 0; box-sizing: border-box;
+}
+.uf-vlan-path i::before { left: 1px; transform: rotate(-135deg); }
+.uf-vlan-path i::after { right: 1px; transform: rotate(45deg); }
+.uf-vlan > small:not([hidden]):not(:empty) { display: block; margin: 0 0 10px; }
+.uf-vlan-fields {
+	display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px;
+	margin: 0; padding: 0; border: 0; align-items: end;
+}
+.uf-vlan-fields > .uf-field { font-size: var(--uf-label-size); }
+.uf-settings .uf-vlan-fields .uf-field input {
+	box-sizing: border-box; min-width: 0; max-width: none; height: 2.5rem; margin: 0; padding-inline: 11px;
+	border: 1px solid var(--uf-line); border-radius: 7px; background: var(--uf-paper); color: var(--uf-ink);
+}
+.uf-settings .uf-vlan-fields .uf-field input[aria-invalid=true] { border-color: var(--strength-weak-text, #a52c26); }
+.uf-vlan-gateway { position: relative; direction: ltr; min-width: 0; }
+.uf-settings .uf-vlan-gateway input.cbi-input-text { padding-right: 2.5rem; }
+.uf-vlan-gateway span { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--uf-muted); font-size: var(--uf-meta-size); }
+.uf-vlan-policy {
+	grid-column: 1 / -1; margin: 4px 0 0; padding-top: 14px; border-top: 1px solid var(--uf-line);
+	cursor: pointer; font-weight: 600;
+}
+.uf-settings .uf-vlan-policy input[type=checkbox] {
+	appearance: none; display: block; position: relative; inset: auto; flex: none; box-sizing: border-box;
+	cursor: pointer; width: 38px; height: 22px; padding: 3px; margin: 0; border: 0; border-radius: 20px;
+	background: color-mix(in srgb, var(--uf-muted) 58%, var(--uf-paper)); box-shadow: none;
+}
+.uf-settings .uf-vlan-policy input[type=checkbox]:checked { background: var(--uf-accent); }
+.uf-settings .uf-vlan-policy input[type=checkbox]::before { content: none; }
+.uf-settings .uf-vlan-policy input[type=checkbox]::after {
+	content: ""; position: static; display: block; width: 16px; height: 16px; margin: 0;
+	background: white; border: 0; border-radius: 50%; transform: none;
+}
+.uf-settings .uf-vlan-policy input[type=checkbox]:checked::after { margin-inline-start: auto; }
+.uf-settings .uf-vlan-fields input:focus-visible { outline: 2px solid var(--uf-focus); outline-offset: 2px; }
+.uf-vlan-fields:disabled { opacity: .72; }
+.uf-vlan-fields > small { grid-column: 1 / -1; margin: -7px 0 0; }
+.uf-settings .uf-vlan > small.uf-vlan-note:not(:empty) {
+	display: flex; align-items: center; gap: 7px; margin: 14px 0 0; font-size: var(--uf-caption-size);
+}
+.uf-vlan-note::before {
+	content: "i"; flex: none; width: 14px; height: 14px; text-align: center; font: bold 12px/14px Georgia, serif;
+	border: 1px solid; border-radius: 50%;
+}
+.uf-settings .uf-vlan > small[role=status]:not(:empty) { margin: 10px 0 0; }
+.uf-settings .uf-vlan .uf-vlan-result { color: var(--uf-accent-ink); }
+.uf-settings-dialog:has(#uf-settings-vlan:not([hidden])) > .right:has(> .btn) {
+	display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 9px;
+}
+.uf-settings-dialog:has(#uf-settings-vlan:not([hidden])) > .right > .btn { margin: 0; white-space: normal; }
+@media (min-width: 701px) {
+	/* Keep the navigation stationary when switching categories. */
+	#modal_overlay > .uf-category-dialog { aspect-ratio: auto; height: 34rem; }
+}
+@media (max-width: 700px) {
+	.uf-settings-nav button { font-size: var(--uf-meta-size); }
+	.uf-vlan-path { padding-inline: 10px; gap: 10px; }
+	.uf-vlan-end { font-size: var(--uf-label-size); gap: 5px; }
+	.uf-vlan-end .uf-icon { width: 28px; height: 28px; padding: 4px; border-radius: 8px; }
+	.uf-vlan-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 13px 10px; }
+	.uf-settings-dialog:has(#uf-settings-vlan:not([hidden])) > .right > .btn {
+		flex: 1 1 0; padding-inline: 4px; min-width: 0; min-height: 40px; overflow-wrap: anywhere;
+	}
+}
+@media (max-width: 379px) {
+	.uf-vlan-fields { grid-template-columns: minmax(0, 1fr); }
+	.uf-vlan-end .uf-icon { display: none; }
+}
+@media (forced-colors: active) {
+	.uf-settings .uf-vlan-policy input[type=checkbox] { appearance: auto; }
+	.uf-settings .uf-vlan-policy input[type=checkbox]::after { content: none; }
+	.uf-vlan-path i { border-top: 1px solid; }
 }

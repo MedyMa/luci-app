@@ -1,9 +1,33 @@
 #!/usr/bin/python3 -B
 """LuCI RPC boundary. Only return fields intended for the management page."""
 import json
+import sys
+
+METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
+           "vlan_status": {},
+           "vlan_prepare": {"network": "", "bridge": "", "vid": "", "gateway": "", "passwall": "", "revision": ""},
+           "assist": {},
+           "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
+           "set_model": {"mac": "", "previous": "", "model": "", "revision": ""}, "recover_adoption": {"url": "", "mac": ""}}
+
+# rpcd discovery only needs the schema, even if the controller is offline.
+if __name__ == "__main__" and sys.argv[1:] == ["list"]:
+    print(json.dumps(METHODS))
+    sys.exit(0)
+
+# Pass stdin directly to the two bridge operations without loading radio
+# and adoption modules. The helper is private to this RPC boundary.
+if (__name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "call"
+        and sys.argv[2] in ("vlan_status", "vlan_prepare")):
+    import os
+    try:
+        os.execv("/bin/sh", ["sh", "/usr/lib/be14-ucg/luci-vlan-bridge.sh", sys.argv[2]])
+    except OSError:
+        print(json.dumps({"error": "unavailable"}))
+        sys.exit(0)
+
 import re
 import subprocess
-import sys
 import tempfile
 import time
 from ipaddress import IPv6Address
@@ -15,19 +39,34 @@ from agent import (AgentBusy, DEFAULT_VERSION, FACTORY_KEY, LAST_FAILURE, MODEL,
                    recover_pairing, recovery_requested, rejected_pairing, run, state_for)
 import direct_wifi
 from direct_wifi import network_interfaces, provision_uplinks, ubus
-from station_hints import current as station_hints
-from luci_retries import station_retries
+from luci_signal import radio_signals
+from luci_retries import confirm_mlo_samples, station_retries
+from radio_stats import retry_associations
 from telemetry import wireless_report
+from luci_identity_endpoints import load_ports, load_sources, save_ports, save_sources
+try:
+    import mlo_identity
+    StrictIdentity = getattr(mlo_identity, "InformIdentity", None)
+except ModuleNotFoundError as exc:
+    if exc.name != "mlo_identity":
+        raise
+    StrictIdentity = None
 from wired import NET, controller_bridge_error, controller_route, interface, read, wired_uplink
 from wired_host import status as wired_host_status
+import wlan
 from wlan import valid_wlan_id
 
-METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
-           "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
-           "set_model": {"mac": "", "previous": "", "model": ""}, "recover_adoption": {"url": "", "mac": ""}}
-FLAGS = ("enabled", "wired_host", "auto_provision")
+FLAGS = ("enabled", "wired_host", "auto_provision", "npu_assist")
+ASSIST = "/etc/init.d/unifi-assist"
 OPTIONS = ("inform_url", "management_network", "provision_network", "firmware_version", "wlan_id")
 INIT = "/etc/init.d/be14-ucg"
+
+
+def assist():
+    if not settings()["npu_assist"]:
+        return {"enabled": False}
+    import luci_assist
+    return {"enabled": True, **luci_assist.cached()}
 
 
 def settings():
@@ -45,88 +84,92 @@ def station_mode(row):
             return generation
 
 
-def status(radio_details=False, client_details=False):
-    cfg = settings()
-    board = ubus("system", "board")
-    svc = ubus("service", "list", {"name": "be14-ucg"}).get("be14-ucg", {})
-    interfaces = network_interfaces()
-    route = controller_route(cfg["inform_url"])
-    bridges, suggested = provision_uplinks(interfaces, route, cfg["inform_url"])
-    provision = cfg["provision_network"] or (suggested if not cfg["auto_provision"] else None) or cfg["management_network"]
-    out = dict(settings=cfg, networks=sorted(interfaces), model=MODEL, default_version=DEFAULT_VERSION,
-               provision_network=provision, provision_bridges=bridges,
-               board=board.get("model"), hostname=board.get("hostname"), system=(board.get("release") or {}).get("description"),
-               running=any(i.get("running") for name, i in svc.get("instances", {}).items() if name != "wired_host"),
-               wired_host=wired_host_status() if cfg["enabled"] and cfg["wired_host"] else {},
-               paired=False, settings_received=False, radios=[], clients=[], candidates=[],
-               controller_wlans=[], slots=[], upstream_ready=False, provisioned=False)
-    if cfg["enabled"] and cfg["wired_host"] and not out["wired_host"]:
-        worker = svc.get("instances", {}).get("wired_host", {})
-        out["wired_host"] = {"state": "starting" if worker.get("running") else "stopped"}
-    try:
-        state = state_for(cfg["inform_url"]) if cfg["inform_url"] else {}
-    except (OSError, KeyError, ValueError):
-        state = {}
-        out["state_error"] = True
-    out["paired"] = state.get("key") not in (None, FACTORY_KEY)
-    out["settings_received"] = state.get("wlan_model") == MODEL
-    if out["paired"] and out["settings_received"]:
-        out["controller_wlans"] = state.get("automatic_wlans", [])
-    try:
-        snap = local("overview", provision_network=provision, radio_details=radio_details)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        out["radio_error"] = True
-        iface = interfaces.get(cfg["management_network"], {})
-        dev = iface.get("l3_device") or iface.get("device")
-        addresses = iface.get("ipv4-address") or []
-        snap = dict(url=cfg["inform_url"], management_device=dev, ip=addresses[0].get("address") if addresses else None,
-                    mac=read(NET / dev / "address").lower() if interface(dev) else None)
-    out.update(uplink=wired_uplink(snap, route), management_device=snap.get("management_device"), ip=snap.get("ip"), mac=snap.get("mac"))
-    if out["paired"]:
-        receipt = inform_receipt(cfg["inform_url"])
-        try:
-            out["mac"] = inform_mac(snap, state, receipt)
-        except ValueError:
-            out["state_error"] = True
-        if not out.get("state_error") and receipt and receipt["mac"] == out["mac"]:
-            out.update(receipt, inform_age=int(time.time()) - receipt["last_inform"])
-        if (cfg["enabled"] and out["running"] and not out.get("state_error") and "pending" not in state
-                and rejected_pairing(cfg["inform_url"], out["mac"])):
-            out["inform_error"] = 400
-            out["adoption_recovery"] = "requested" if recovery_requested(state, out["mac"]) else "available"
-        elif "inform_age" not in out or out["inform_age"] > 120:
-            failure = contact_record(LAST_FAILURE, cfg["inform_url"])
-            if failure and failure[0] == out["mac"] and time.time() - failure[2] <= 180:
-                out["inform_error"] = failure[1]
-    if out.get("radio_error"):
-        return out
-    try:
-        data = wireless_report(snap, state.get("report_wlans", {}))
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        out["radio_error"] = True
-        return out
+def sampled_rate_issues(station):
+    # Expose only same-direction context for a rate the backend withheld.
+    out = {}
+    for d in ("rx_", "tx_"):
+        issue = station.get(d + "rate_issue")
+        if issue in ("mu_no_ru", "tb_no_ru", "invalid_cck") and not station.get(d + "rate"):
+            out[d + "rate_issue"] = issue
+            if issue != "invalid_cck":
+                for field in ("mcs", "nss"):
+                    if type(station.get(d + field)) is int:
+                        out[d + field] = station[d + field]
+    return out
+
+
+def local_link_samples(stations):
+    """Return only singly observed link rows; never choose among duplicates."""
+    unique, repeated = {}, set()
+    for station in stations:
+        link = station.get("mac")
+        if link in unique:
+            repeated.add(link)
+        unique[link] = station
+    return {link: row for link, row in unique.items() if link not in repeated}
+
+
+def local_raw_rates(station):
+    # Per-link PHY observations only, not owner or traffic evidence.
+    return {field: value for field in ("rx_rate", "tx_rate")
+            if type(value := station.get(field)) is int and 0 < value <= 0x7fffffff}
+
+
+def sampled_widths(station):
+    # These fields describe the observed link in one direction, not its owner or the AP.
+    return {k: station[k] for k in ("rx_width_mhz", "rx_width_layout", "tx_width_mhz", "tx_width_layout",
+                                      "rx_allocation_mhz")
+            if station.get(k) is not None}
+
+
+def can_bracket_new(aps, new_ports, current):
+    # Role 0 is an associated physical link of unknown ownership, not a
+    # verified client. Only exact discovery/census membership justifies the
+    # bounded re-read; neither observation is used as an identity claim.
+    for ap in aps:
+        p = tuple(ap.get(k) for k in ("name", "bssid", "essid", "radio"))
+        stations = ap.get("sta_table")
+        if p not in new_ports or p not in current or not isinstance(stations, list) or not stations:
+            continue
+        records = current[p][1][3]
+        if (len(stations) == len(records) and all(isinstance(s, dict) and isinstance(s.get("mac"), str)
+                and s["mac"] in records for s in stations)
+                and len({s["mac"] for s in stations}) == len(records)
+                and all(r[0] in (0, 1, 2) for r in records.values())):
+            return True
+    return False
+
+
+def _management_status(out, cfg, state, snap, data):
     out.update(total=data.get("num_sta"), candidates=snap.get("candidates") or [])
     out["slots"] = snap.get("slots") or []
     out["upstream_error"] = controller_bridge_error(snap)
     out["upstream_ready"] = out["upstream_error"] is None
     out["upstream_conflicts"] = snap.get("upstream_conflicts") or []
     out["controller_wlans"] = [dict(w, in_use=w["ssid"] in snap["other_ssids"]) for w in out["controller_wlans"]]
+    signature = binding_signature(snap) if cfg["auto_provision"] else None
     failed = state.get("failed_mlo")
     out["mlo_retry_paused"] = bool(cfg["auto_provision"] and isinstance(failed, list) and len(failed) == 2
-                                  and failed[1] == binding_signature(snap) and "pending" not in state)
+                                  and failed[1] == signature and "pending" not in state)
     failed_acl = state.get("failed_acl")
     out["acl_retry_bands"] = []
     if (cfg["auto_provision"] and isinstance(failed_acl, list) and len(failed_acl) == 3
-            and failed_acl[1] == binding_signature(snap) and "pending" not in state and isinstance(failed_acl[2], list)):
+            and failed_acl[1] == signature and "pending" not in state and isinstance(failed_acl[2], list)):
         out["acl_retry_bands"] = [band for band in ("ng", "na", "6e") if band in failed_acl[2] and band in snap["bindings"]]
     inactive = state.get("inactive_bands", [])
     out["provisioned"] = bool(cfg["auto_provision"] and snap["bindings"] and not snap.get("missing_selection") and
-                              state.get("applied_binding") == binding_signature(snap) and "pending" not in state and
+                              state.get("applied_binding") == signature and "pending" not in state and
                               all((not b.get("observed") and (b.get("missing") or b.get("disabled") == "1")) if band in inactive
                                   else b.get("bridge_attached") and b.get("observed") == b.get("ssid") and
                                   b.get("be14_ucg_managed") == "1" for band, b in snap["bindings"].items()))
+    # Older agents lack the joint UCI/netifd/DAT check. Keep the existing
+    # per-band verification for those images during a standalone LuCI update.
+    if out["provisioned"] and hasattr(wlan, "mlo_matches"):
+        out["provisioned"] = wlan.mlo_matches(snap, state, live=True)
     if out["provisioned"] and state.get("mlo_status") == "configured":
         expected = state.get("mlo_bands", [])
+        if not isinstance(expected, list):
+            expected = []
         out["mlo_bands"] = [band for band in ("ng", "na", "6e") if band in expected and band in snap["bindings"]
                             and snap["bindings"][band].get("be14_ucg_mlo") == cfg["wlan_id"]
                             and snap["bindings"][band].get("applied", {}).get("mldgroup") == "1"
@@ -138,42 +181,300 @@ def status(radio_details=False, client_details=False):
     out["scheduled_bands"] = state.get("scheduled_bands", []) if out["provisioned"] else []
     out["withdrawn"] = (out["provisioned"] and not out["restricted_bands"] and not out["scheduled_bands"]
                         and set(inactive) == set(snap["bindings"]))
-    configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
-    retries = station_retries(data["vap_table"]) if radio_details or client_details else {}
-    hints = station_hints()
+
+
+def status(radio_details=False, client_details=False, *, model_edits=None, station_view=False):
+    supported = StrictIdentity is not None and getattr(mlo_identity, "runtime_abi", lambda: None)() == 2
+    if station_view and not supported:
+        return {"clients": []}
+    cfg = settings()
+    # station_hints consumes verified client rows only. Keep the same live
+    # network selection and both driver censuses, skip management-only RPCs.
+    board = {} if station_view else ubus("system", "board")
+    svc = {} if station_view else ubus("service", "list", {"name": "be14-ucg"}).get("be14-ucg", {})
+    interfaces = network_interfaces()
+    route = controller_route(cfg["inform_url"])
+    bridges, suggested = provision_uplinks(interfaces, route, cfg["inform_url"])
+    provision = cfg["provision_network"] or (suggested if not cfg["auto_provision"] else None) or cfg["management_network"]
+    out = dict(settings=cfg, networks=sorted(interfaces), model=MODEL, default_version=DEFAULT_VERSION,
+               provision_network=provision, provision_bridges=bridges,
+               board=board.get("model"), hostname=board.get("hostname"), system=(board.get("release") or {}).get("description"),
+               running=any(i.get("running") for name, i in svc.get("instances", {}).items() if name != "wired_host"),
+               wired_host=wired_host_status() if not station_view and cfg["enabled"] and cfg["wired_host"] else {},
+               paired=False, settings_received=False, radios=[], clients=[], candidates=[],
+               controller_wlans=[], slots=[], upstream_ready=False, provisioned=False)
+    if not station_view and cfg["enabled"] and cfg["wired_host"] and not out["wired_host"]:
+        worker = svc.get("instances", {}).get("wired_host", {})
+        out["wired_host"] = {"state": "starting" if worker.get("running") else "stopped"}
+    try:
+        state = state_for(cfg["inform_url"]) if cfg["inform_url"] else {}
+    except (OSError, KeyError, ValueError):
+        state = {}
+        out["state_error"] = True
+    out["paired"] = state.get("key") not in (None, FACTORY_KEY)
+    out["settings_received"] = state.get("wlan_model") == MODEL
+    if out["paired"] and out["settings_received"]:
+        out["controller_wlans"] = state.get("automatic_wlans", [])
+    identity = StrictIdentity() if supported else None
+    if identity is not None:
+        identity.station_view = station_view
+        identity.ports = load_ports()
+        before = identity.before()
+    retry_after = time.monotonic()
+    out["identity_mode"] = "strict" if supported else "driver_unavailable"
+    try:
+        snap = local("overview", provision_network=provision, radio_details=radio_details)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        out["radio_error"] = True
+        iface = interfaces.get(cfg["management_network"], {})
+        dev = iface.get("l3_device") or iface.get("device")
+        addresses = iface.get("ipv4-address") or []
+        snap = dict(url=cfg["inform_url"], management_device=dev, ip=addresses[0].get("address") if addresses else None,
+                    mac=read(NET / dev / "address").lower() if interface(dev) else None)
+    if identity is not None and not out.get("radio_error"):
+        # An expired/empty port hint cannot bracket stations just discovered
+        # by this RPC. Use the first snapshot only to discover those endpoints,
+        # then take one fresh snapshot inside the normal verification window.
+        hinted = identity.ports
+        identity.remember(snap.get("aps", ()))
+        new_ports = {p for p, net in identity.ports.items() if p not in hinted or hinted[p] != net}
+        if new_ports:
+            current = identity.before()
+            if can_bracket_new(snap.get("aps", ()), new_ports, current):
+                start = time.monotonic()
+                try:
+                    fresh = local("overview", provision_network=provision, radio_details=radio_details)
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                    pass  # Keep only what the original snapshot can verify.
+                else:
+                    snap, before, retry_after = fresh, current, start
+                    identity.remember(snap.get("aps", ()))
+    if not station_view:
+        out.update(uplink=wired_uplink(snap, route), management_device=snap.get("management_device"), ip=snap.get("ip"), mac=snap.get("mac"))
+    if not station_view and out["paired"]:
+        receipt = inform_receipt(cfg["inform_url"])
+        try:
+            out["mac"] = inform_mac(snap, state, receipt)
+        except ValueError:
+            out["state_error"] = True
+        if not out.get("state_error") and receipt and receipt["mac"] == out["mac"]:
+            # The wall clock can step after the receipt was read.
+            stamp = receipt.get("last_inform")
+            now = time.time()
+            if type(stamp) is int and 0 < stamp <= now < float("inf"):
+                out.update(receipt, inform_age=int(now) - stamp)
+                if (cfg["enabled"] and out["running"] and state.get("adopted_mac") == out["mac"]
+                        and not state.get("pending") and out["inform_age"] < 120):
+                    import agent
+                    reader = getattr(agent, "report_info", None)
+                    summary = reader(state).get("vlan_report") if reader else None
+                    if isinstance(summary, dict) and type(summary.get("at")) is int:
+                        out["vlan_report"] = {k: summary[k] for k in (
+                            "bridge", "network", "vid", "associated", "addresses", "scored", "fresh")
+                            if type(summary.get(k)) in (int, str)}
+                        out["vlan_report"]["age"] = int(now) - summary["at"]
+        if (cfg["enabled"] and out["running"] and not out.get("state_error") and "pending" not in state
+                and rejected_pairing(cfg["inform_url"], out["mac"])):
+            out["inform_error"] = 400
+            out["adoption_recovery"] = "requested" if recovery_requested(state, out["mac"]) else "available"
+        elif "inform_age" not in out or out["inform_age"] > 120:
+            failure = contact_record(LAST_FAILURE, cfg["inform_url"])
+            if failure and failure[0] == out["mac"] and 0 <= time.time() - failure[2] <= 180:
+                out["inform_error"] = failure[1]
+    if out.get("radio_error"):
+        return out
+    if identity is not None:
+        save_ports(identity.ports)
+    try:
+        data = wireless_report(snap, state.get("report_wlans", {}))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        out["radio_error"] = True
+        return out
+    if not station_view:
+        _management_status(out, cfg, state, snap, data)
+        configured_widths = {r["radio"]: r.get("ht") for r in data["radio_table"]}
+    # These are raw radio observations on either ABI; only requested detail
+    # views collect them. This does not probe the legacy driver for identities.
+    retries, pending = {}, {}
+    if (radio_details or client_details) and not (identity and mlo_identity.has_link_stats()):
+        stamps = retry_associations(data["vap_table"], before if identity is not None else {}, snap["aps"])
+        retries = station_retries(data["vap_table"], not_before=retry_after, associations=stamps,
+                                  before=before if identity is not None else None, pending=pending)
+    raw_rows = {id(s): s["mac"] for v in data["vap_table"] for s in v.get("sta_table", ())}
+    # Read only for the client tab and inside the two identity censuses.
+    signals = radio_signals(snap["aps"], before) if client_details and identity is not None else {}
+    if identity is not None:
+        # Hold references to RAW link rows: finish() may canonicalize station MACs
+        # or remove a whole uncertain VAP. Keep radio metrics indexed by link.
+        networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snap["aps"] if a.get("identity_network")}
+        identity.track_vap_links = True
+        if hasattr(identity, "display_sources"):
+            identity.display_sources = load_sources()
+        identity.finish(data, before, networks)
+        if getattr(identity, "display_sources", None) is not None:
+            save_sources(identity.display_sources)
+        if model_edits is not None:
+            model_edits.update(getattr(identity, "model_edits", {}))
+        if pending:
+            confirmed = {(v["name"], raw_rows[id(s)]) for v in data["vap_table"] for s in v.get("sta_table", ())}
+            confirm_mlo_samples(pending, confirmed)
+    else:
+        # An old or absent driver is not evidence of a legacy station identity.
+        # Keep the legacy clients-array RPC contract for raw radio telemetry.
+        # Every row is explicitly unverified, never given a canonical identity.
+        for vap in data["vap_table"]:
+            vap.pop("num_sta", None)
+        for radio in data["radio_table_stats"]:
+            radio.pop("num_sta", None)
+        data.pop("num_sta", None)
+    out["total"] = data.get("num_sta")
     local_aps = {bss["name"]: bss for bss in snap["aps"]}
     for radio in data["radio_table_stats"]:
         band = radio["radio"]
-        live = snap["radios"][band]
-        row = dict(band=band, up=radio["up"], ifname=live.get("ifname"), channel=radio.get("channel"),
-                   configured=live.get("applied_htmode"), configured_width=configured_widths.get(band),
-                   width=radio.get("bw"), clients=radio.get("num_sta"), aps=[])
+        if not station_view:
+            live = snap["radios"][band]
+            row = dict(band=band, up=radio.get("up"), ifname=live.get("ifname"), channel=radio.get("channel"),
+                       configured=live.get("applied_htmode"), configured_width=configured_widths.get(band),
+                       width=radio.get("bw"), width_layout=getattr(data, "radio_width_layouts", {}).get(band),
+                       clients=radio.get("num_sta"), aps=[])
+            if live.get("incomplete_associations"):
+                row["incomplete_associations"] = True
         for ap in data["vap_table"]:
             if ap["radio"] != band:
                 continue
             local_ap = local_aps[ap["name"]]
-            item = dict(ifname=ap["name"], ssid=ap["essid"], bssid=ap.get("bssid"),
-                        matched=bool(ap.get("id")), clients=ap.get("num_sta"), rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
-            if radio_details:
-                stations = ap.get("sta_table")
-                total = None
-                if stations is not None and all((ap["name"], s["mac"]) in retries for s in stations):
-                    total = sum(retries[ap["name"], s["mac"]] for s in stations)
-                item.update(mlo_enabled=local_ap.get("mlo_enabled") is True,
-                            multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
-                            rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
-            row["aps"].append(item)
-            for sta in local_ap.get("sta_table", []):
-                out["clients"].append(dict(mac=sta["mac"], name=sta.get("hostname"), model=sta.get("device_name"),
-                    model_source=sta.get("model_source"),
-                    ip=sta.get("ip") or next(iter(hints.get(sta["mac"].upper(), {}).get("ipaddrs", [])), None),
-                    ipv6=sta.get("ipv6") or [], wifi=station_mode(sta), signal=sta.get("signal"),
-                    rx_rate=sta.get("rx_rate"), tx_rate=sta.get("tx_rate"),
-                    rx=sta.get("rx_bytes"), tx=sta.get("tx_bytes"), band=band, ssid=ap["essid"], ifname=ap["name"]))
+            counts = getattr(identity, "vap_link_counts", None)
+            link_count = counts.get(ap["name"]) if isinstance(counts, dict) else None
+            if not station_view:
+                item = dict(ifname=ap["name"], ssid=ap["essid"], bssid=ap.get("bssid"),
+                            matched=bool(ap.get("id")), clients=len(ap["sta_table"]) if identity and "sta_table" in ap and
+                            ap["name"] not in identity.incomplete_vaps else None, rx=ap.get("rx_bytes"), tx=ap.get("tx_bytes"))
+                if isinstance(counts, dict):
+                    item["links"] = link_count
+                if radio_details:
+                    stations = ap.get("sta_table")
+                    total = None
+                    if stations is not None and (identity is None or item["clients"] is not None):
+                        values = [s.get("tx_retries", retries.get((ap["name"], raw_rows[id(s)]))) for s in stations]
+                        if all(value is not None for value in values):
+                            total = sum(values)
+                    item.update(mlo_enabled=local_ap.get("mlo_enabled") is True,
+                                multi_user=local_ap.get("multi_user"), sta_tx_retries=total,
+                                rx_dropped=ap.get("rx_dropped"), tx_dropped=ap.get("tx_dropped"))
+                row["aps"].append(item)
+            raw_stations = local_ap.get("sta_table", [])
+            live_stations = local_link_samples(raw_stations)
+            # A stable driver census can confirm physical links without owner proof.
+            # Keep these samples separate from identities and traffic hints.
+            reported_links = {raw_rows[id(s)] for s in ap.get("sta_table", ())} if identity is not None else set()
+            if link_count == len(raw_stations) == len(live_stations):
+                for link, sta in live_stations.items():
+                    if link in reported_links:
+                        continue
+                    if station_view:
+                        # Preserve ambiguity when another VAP also claims this link.
+                        out["clients"].append(dict(raw_link=True, mac=link))
+                        continue
+                    out["clients"].append(dict(raw_link=True, raw_verified=True, mac=link, band=band, ssid=ap["essid"],
+                        ifname=ap["name"], rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"),
+                        signal=sta.get("signal"), **local_raw_rates(sta), **sampled_widths(sta)))
+            for reported in ap.get("sta_table", []):
+                link = raw_rows[id(reported)]
+                sta = live_stations.get(link)
+                if sta is None:
+                    # No stable sample: never choose a duplicate by traversal order.
+                    continue
+                if identity is None:
+                    # Preserve old diagnostic RPC fields as explicitly unverified.
+                    # The overview does not display them as current verified links.
+                    sample = dict(raw_link=True, raw_verified=False, mac=link, band=band,
+                                  ssid=ap["essid"], ifname=ap["name"],
+                                  rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"),
+                                  signal=sta.get("signal"), **sampled_widths(sta))
+                    if radio_details or client_details:
+                        sample["tx_retries"] = reported.get("tx_retries", retries.get((ap["name"], link)))
+                    out["clients"].append(sample)
+                    continue
+                identity_key = reported["mac"]
+                edit = getattr(identity, "model_edits", {}).get(identity_key)
+                client = dict(mac=link, name=reported.get("hostname"), model=reported.get("device_name"),
+                              model_conflict=bool(edit and edit[3]), ssid=ap["essid"], ifname=ap["name"],
+                              ip=reported.get("ip"), ip_hint=reported.get("ip_hint"),
+                              uplink_ip=reported.get("uplink_ip"), ipv6=reported.get("ipv6") or [])
+                if identity_key != link or (ap["name"], link) in identity.mld_links:
+                    client["mld_mac"] = identity_key
+                out["clients"].append(client)
+                if station_view:
+                    continue
+                client.update(model_source=reported.get("model_source"),
+                    model_revision=edit[1] if edit else None, manual_model=edit[2] if edit else "",
+                    wifi=station_mode(sta), band=band,
+                    rx_wifi=sta.get("rx_wifi"), tx_wifi=sta.get("tx_wifi"), signal=sta.get("signal"),
+                    rx_rate=reported.get("rx_rate"), tx_rate=reported.get("tx_rate"),
+                    **sampled_rate_issues(sta),
+                    rx=reported.get("rx_bytes"), tx=reported.get("tx_bytes"), **sampled_widths(sta))
+                # Never carry a rate across reassociation or an incomplete census.
+                if (client_details and edit and item["clients"] is not None
+                        and type(sta.get("uptime")) is int and sta["uptime"] >= 0):
+                    client["association_s"] = sta["uptime"]
+                if edit and sta.get("signal") is None and (ap["name"], link) in signals:
+                    client["radio_signal"] = signals[ap["name"], link]
                 if radio_details or client_details:
-                    out["clients"][-1]["tx_retries"] = retries.get((ap["name"], sta["mac"]))
+                    client["tx_retries"] = reported.get("tx_retries", retries.get((ap["name"], sta["mac"])))
+        if station_view:
+            continue
+        if (identity is not None and not live.get("incomplete_associations")
+                and (row["aps"] or row["clients"] == 0)
+                and all(a.get("links") is not None for a in row["aps"])):
+            row["links"] = sum(a["links"] for a in row["aps"])
         out["radios"].append(row)
     return out
+
+
+def station_hints():
+    # Project the same live identity as the UniFi tab. A link address alone
+    # cannot identify an MLD, and a raw census is not proof of ownership.
+    groups = {}
+    seen, ambiguous = set(), set()
+    for sta in status(station_view=True).get("clients", ()):
+        link = sta["mac"].upper()
+        if link in seen:
+            ambiguous.add(link)
+        seen.add(link)
+        if sta.get("raw_link") or not sta.get("ifname") or not sta.get("ssid"):
+            continue
+        owner = (sta.get("mld_mac") or link).upper()
+        groups.setdefault((owner, sta["ssid"]), []).append(sta)
+
+    hints = {}
+    for (owner, ssid), group in groups.items():
+        if any(sta["mac"].upper() in ambiguous for sta in group):
+            continue
+        hint = {"source_mac": owner, "ssid": ssid}
+        models = {sta["model"] for sta in group if sta.get("model")}
+        names = {sta["name"] for sta in group if sta.get("name")}
+        if len(models) == 1 and not any(sta.get("model_conflict") for sta in group):
+            hint["name"] = next(iter(models))
+        elif len(names) == 1:
+            hint["name"] = next(iter(names))
+
+        addresses = {sta["ip"] for sta in group if sta.get("ip")}
+        observed = {ip for sta in group for ip in (sta.get("uplink_ip"), sta.get("ip_hint")) if ip}
+        if len(addresses) == 1:
+            hint["ipaddrs"] = list(addresses)
+        elif not addresses and len(observed) == 1:
+            hint["ip_hint"] = next(iter(observed))
+        # A neighbor may be confirmed on just one affiliated port. Only
+        # verified members of this owner and SSID share its addresses.
+        ipv6 = sorted({ip for sta in group for ip in sta.get("ipv6") or ()})
+        if ipv6:
+            hint["ip6addrs"] = ipv6
+        for sta in group:
+            row = dict(hint, ifname=sta["ifname"])
+            if sta.get("mld_mac"):
+                row["mlo"] = True
+            hints[sta["mac"].upper()] = row
+    return hints
 
 
 def check(cfg, before):
@@ -287,6 +588,8 @@ def configure(args):
     with locked(blocking=False):
         old = settings()
         previous = json.loads(args["previous"])
+        if isinstance(previous, dict) and "npu_assist" not in previous and "npu_assist" not in change:
+            previous["npu_assist"] = change["npu_assist"] = old["npu_assist"]
         # An open tab from the previous release has no dedicated uplink field.
         if isinstance(previous, dict) and "provision_network" not in previous and "provision_network" not in change:
             previous["provision_network"] = change["provision_network"] = old["provision_network"]
@@ -299,7 +602,9 @@ def configure(args):
             def uci(*cmd):
                 run(["/sbin/uci", "-t", delta, *cmd])
             for key in OPTIONS + FLAGS:
-                if change[key] != old[key]:
+                if key == "npu_assist" and old[key] and change[key] is False:
+                    uci("delete", "be14_ucg.main.npu_assist")
+                elif change[key] != old[key]:
                     value = str(int(change[key])) if key in FLAGS else change[key]
                     uci("set", "be14_ucg.main." + key + "=" + value)
             if old["sections"] != change["sections"]:
@@ -311,8 +616,14 @@ def configure(args):
                 uci("commit", "be14_ucg")
     # procd reconciles instances from the current UCI config, even if a later save won the race.
     try:
-        run([INIT, "enable"])
-        run([INIT, "reload"])
+        if change["npu_assist"] != old["npu_assist"] or change == old:
+            # apk upgrades can skip registration of a newly added init script.
+            if change["npu_assist"]:
+                run([ASSIST, "enable"])
+            run([ASSIST, "reload"])
+        if any(change[k] != old[k] for k in old if k != "npu_assist") or change == old:
+            run([INIT, "enable"])
+            run([INIT, "reload"])
     except (OSError, subprocess.SubprocessError):
         return {"error": "service", "saved": True, "inform_url": change["inform_url"]}
     return {"saved": True, "inform_url": change["inform_url"]}
@@ -324,20 +635,26 @@ def set_model(args):
             or int(mac[:2], 16) & 1 or len(value.encode()) > 96 or
             any(not c.isprintable() or c in "<>" for c in value)):
         return {"error": "model"}
-    name = "be14_ucg.client_" + mac.replace(":", "")
     with locked(blocking=False), tempfile.TemporaryDirectory(prefix="unifi-model-") as delta:
         if run(["/sbin/uci", "-q", "changes", "be14_ucg"]).strip():
             return {"error": "conflict"}
-        rows = (s for ap in local("overview")["aps"] for s in ap.get("sta_table", []))
-        station = next((s for s in rows if s["mac"] == mac), None)
-        if not station:
+        edits = {}
+        status(model_edits=edits)
+        if mac not in edits:
             return {"error": "disconnected"}
-        previous = station["device_name"] if station.get("model_source") == "manual" else ""
-        if previous != args["previous"] and previous != value:
+        section, revision, previous, _ = edits[mac]
+        if revision != args.get("revision") or previous != args["previous"]:
             return {"error": "conflict"}
-        if previous != value:
+        name = "be14_ucg." + section
+        mlo = section.startswith("mld_")
+        if mlo or previous != value:
             cmd = ["/sbin/uci", "-t", delta]
-            if value:
+            if mlo:
+                run(cmd + ["set", name + "=mld"])
+                run(cmd + ["set", name + ".discover=" + ("0" if value else "1")])
+                if value:
+                    run(cmd + ["set", name + ".model=" + value])
+            elif value:
                 run(cmd + ["set", name + "=client"])
                 run(cmd + ["set", name + ".model=" + value])
             else:
@@ -347,15 +664,15 @@ def set_model(args):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["list"]:
-        print(json.dumps(METHODS))
-    elif len(sys.argv) == 3 and sys.argv[1] == "call" and sys.argv[2] in METHODS:
+    if len(sys.argv) == 3 and sys.argv[1] == "call" and sys.argv[2] in METHODS:
         try:
             request = json.load(sys.stdin)
             if sys.argv[2] == "status":
                 result = status(request.get("radio_details") is True, request.get("client_details") is True)
             elif sys.argv[2] == "station_hints":
                 result = station_hints()
+            elif sys.argv[2] == "assist":
+                result = assist()
             elif sys.argv[2] == "direct_info":
                 result = direct_wifi.info()
             elif sys.argv[2] == "direct_apply":
@@ -367,8 +684,10 @@ if __name__ == "__main__":
                 result = set_model(request)
             elif sys.argv[2] == "recover_adoption":
                 result = recover_pairing(request["url"], request["mac"])
-            else:
+            elif sys.argv[2] == "configure":
                 result = configure(request)
+            else:
+                result = {"error": "unavailable"}
         except AgentBusy:
             result = {"error": "busy"}
         except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
