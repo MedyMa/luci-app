@@ -58,6 +58,40 @@ class NativeCollect(TestCase):
     def feed(self, flag, data):
         self.assertEqual(self.lib.feed(flag, data, len(data)), 0)
 
+    def test_radio_policy_is_read_only_and_scoped(self):
+        def read(data):
+            self.lib.reset()
+            self.feed(0x4d3e, data)
+            return native.radio_policy("rax0")
+
+        def wire(*, ap=AP, phase=3, device=1, expiry=123, code=0, limits=b""):
+            return struct.pack("<4s6s6BHI92s", b"BWP1", ap, 37, 2, 1, 1,
+                               device, phase, code, expiry, limits)
+
+        with patch.object(Path, "read_text", return_value=AP.hex(":")):
+            self.assertIsNone(native.radio_policy("rax0"))
+            self.assertIsNone(read(wire(ap=A)))
+            self.assertIsNone(read(wire()[:-1]))
+            self.assertIsNone(read(wire(phase=4)))
+            self.assertIsNone(read(wire(phase=2, limits=b"xy")))
+            self.assertIsNone(read(wire(code=2, limits=b"xy")))
+            self.assertEqual(read(wire(phase=2))["afc_state"], "hold")
+            for data in (wire(), wire(expiry=0), wire(limits=bytes([5, 127])),
+                         wire(limits=bytes([80, 55]))):
+                self.assertEqual(read(data)["table_state"], "invalid")
+            info = read(wire(device=2, limits=bytes([8, 48]) + bytes(56) + bytes([18, 40])))
+            self.assertEqual(info["he_power_mode"], "LPI+SP")
+            self.assertEqual(info["eml_config"], "emlmr")
+            self.assertIsNone(info["emlmr_operational"])
+            self.assertFalse(info["auto_sp"] or info["grant_verified"])
+            self.assertEqual(info["limits_20mhz"], [
+                dict(center_mhz=5955, limit_dbm=17), dict(center_mhz=6535, limit_dbm=20)])
+            basic = struct.pack("<4s6s3B101x", b"BWP1", AP, 37, 1, 1)
+            self.assertEqual(read(basic)["afc_state"], "not_built")
+            self.assertNotIn("afc_state", read(struct.pack("<4s6s3B101x", b"BWP1", AP, 40, 1, 0)))
+            self.assertIsNone(native.radio_policy("../rax0"))
+            self.assertEqual(self.lib.calls(0x4d3e), 1)
+
     def test_link_details_are_opt_in_and_preserve_protocol_ids(self):
         peer_row = struct.pack("<6s6s6sBQQBBBBHHHBB", AP, A, OWNER, 2, 31, 24,
                                1, 2, 2, 13, 5, 5, 1, 0xf0, 0x0f)

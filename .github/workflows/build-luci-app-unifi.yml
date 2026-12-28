@@ -24,13 +24,13 @@ jobs:
         include:
           - release: '24.10.6'
             vendor: MedyMa/immortalwrt-mt798x-6.6
-            revision: e9f807049ad6d9f3020d57c9b90b4612e751dc9c
+            revision: bd2e98a5fad7cf332126ae32e769b3861c624d2c
             gcc: '13.3.0'
             format: ipk
             sha256: bf9821b98fe810e2cc3ab53b8faa13bc919b9d98d703cba5e53906c17bd23864
           - release: '25.12.0'
             vendor: MedyMa/immortalwrt-mt798x-25.12
-            revision: 9c23ee4a3a39bf2b52ef5121bb743fd845f88703
+            revision: 2170043efa57e89c7f69b7309df0f8137b77f8fd
             gcc: '14.3.0'
             format: apk
             sha256: 7e45a85b4af8af53ff17ca610ad6a7df312568cb52b730f93a21a91899f33139
@@ -171,12 +171,13 @@ jobs:
           fi
           agent_lib="$agent_dest/usr/lib/be14-ucg"
           test -s "$agent_lib/native_collect.py"
+          test -s "$agent_lib/afc_review.py"
           test -s "$agent_lib/system_stats.py"
           export LC_ALL=C
           readelf -h "$agent_lib/be14_collect.so" | grep -E 'Machine:[[:space:]]+AArch64'
           # OpenWrt sstrip removes section headers. Read the loader's dynamic symbol table.
           symbols=$(readelf --symbols --use-dynamic --wide "$agent_lib/be14_collect.so")
-          for symbol in be14_{peers,survey,signals,counters,devices,device_table,free_devices,system,loadavg,sensors,free_sensors,nl80211,airtime,activity_batch,radio_totals,link_details}; do
+          for symbol in be14_{peers,survey,signals,counters,devices,device_table,free_devices,system,loadavg,sensors,free_sensors,nl80211,airtime,activity_batch,radio_totals,link_details,policy}; do
             grep -Eq "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+$symbol$" <<<"$symbols"
           done
           # Check the shipped stylesheet after LuCI's packaging filters run.
