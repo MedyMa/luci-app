@@ -1,6 +1,8 @@
 #!/bin/sh
 
-/usr/libexec/fan-control init
+# rc.common starts the service after defaults. Leave hardware alone here,
+# including when sysupgrade restored a disabled service.
+uci -q export luci-fan >/dev/null 2>&1 || exit 1
 
 if ! uci -q get 'luci-fan.@luci-fan[0]' >/dev/null 2>&1; then
 	uci -q add luci-fan luci-fan >/dev/null 2>&1
@@ -12,25 +14,25 @@ uci -q get 'luci-fan.@luci-fan[0].max_rpm' >/dev/null 2>&1 || uci -q set 'luci-f
 current_on=$(uci -q get 'luci-fan.@luci-fan[0].on_temp' 2>/dev/null)
 current_off=$(uci -q get 'luci-fan.@luci-fan[0].off_temp' 2>/dev/null)
 
-if [ -z "$current_on" ] || [ "$current_on" = '55' ]; then
+if [ -z "$current_on" ]; then
 	uci -q set 'luci-fan.@luci-fan[0].on_temp=60'
 fi
 
-if [ -z "$current_off" ] || [ "$current_off" = '50' ]; then
+if [ -z "$current_off" ]; then
 	uci -q set 'luci-fan.@luci-fan[0].off_temp=30'
 fi
 
 current_poll=$(uci -q get 'luci-fan.@luci-fan[0].poll_interval' 2>/dev/null)
 
-if [ -z "$current_poll" ] || [ "$current_poll" = '3' ]; then
+if [ -z "$current_poll" ]; then
 	uci -q set 'luci-fan.@luci-fan[0].poll_interval=5'
 fi
 uci -q commit luci-fan >/dev/null 2>&1
 
-uci -q delete ucitrack.@luci-fan[-1]
-uci -q commit ucitrack >/dev/null 2>&1
-
-/etc/init.d/luci-fan enable 2>/dev/null
-/etc/init.d/luci-fan start 2>/dev/null || true
+# ucitrack is optional on recent LuCI installations.
+if [ -f /etc/config/ucitrack ]; then
+	uci -q delete ucitrack.@luci-fan[-1]
+	uci -q commit ucitrack >/dev/null 2>&1
+fi
 
 exit 0

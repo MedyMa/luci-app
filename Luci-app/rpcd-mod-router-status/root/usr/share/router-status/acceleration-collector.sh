@@ -32,9 +32,16 @@ sample_once() {
         wed_loaded=1
     fi
     coverage=missing
+    read -r now rest < "${ACCEL_UPTIME:-/proc/uptime}" || return 1
+    now=${now%%.*}
+    case "$now" in ''|*[!0-9]*) return 1 ;; esac
+    epoch=$(date +%s)
+    # Publish a complete PPE snapshot before entering the optional NPU RPC.
+    # Both publications refer to the same PPE sample, including its time.
+    publish_snapshot || return 1
     # Reuse the bounded, validated read-only RPC contract. Only the collector
     # requests utilization; overview refreshes consume the cached result.
-    if [ "$npu_loaded" -eq 1 ] && [ -x "$RPCD" ]; then
+    if [ "$npu_loaded" -eq 1 ] && [ -x "$RPCD" ] && command -v timeout >/dev/null 2>&1; then
         raw=$(timeout -s KILL 5 "$RPCD" call getNpuUsage 2>/dev/null)
         if [ "$?" -eq 0 ] && [ "${#raw}" -le 1024 ] && json_load "$raw" 2>/dev/null; then
             json_get_var npu available
@@ -48,10 +55,11 @@ sample_once() {
             npu=0
         fi
     fi
-    read -r now rest < "${ACCEL_UPTIME:-/proc/uptime}" || return 1
-    now=${now%%.*}
-    case "$now" in ''|*[!0-9]*) return 1 ;; esac
-    epoch=$(date +%s)
+    [ "$npu" != 1 ] || publish_snapshot
+}
+
+# Called only by sample_once, using that sample's local counters and timestamps.
+publish_snapshot() {
     json_init
     json_add_int schema 1
     json_add_boolean available 1
@@ -81,8 +89,9 @@ sample_once() {
         json_add_int core_count 5
     fi
     json_close_object
-    json_dump > "$next" && mv "$next" "$STATE_DIR/acceleration.json"
+    json_dump > "$next" && mv -f "$next" "$STATE_DIR/acceleration.json" && return 0
     rm -f "$next"
+    return 1
 }
 
 is_watched() {
