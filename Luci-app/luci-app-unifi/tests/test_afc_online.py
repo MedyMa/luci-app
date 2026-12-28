@@ -64,12 +64,16 @@ class OnlineAfc(TestCase):
              patch.object(afc, "read_config", return_value=self.cfg), \
              patch.object(afc.os.path, "exists", return_value=True), \
              patch.object(afc.time, "time", return_value=self.now), \
-             patch.object(afc.time, "monotonic", return_value=10), \
+             patch.object(afc, "elapsed", return_value=10), \
              patch.object(afc.os, "urandom", return_value=b"\x01" * 16), \
              patch.object(afc, "post", return_value=self.body):
             data = afc.inquire(self.cfg)
             self.assertTrue(data["primary_20mhz_listed"])
             self.assertEqual(afc.checked(data)["state"], "response_received")
+            for changed in (dict(driver_epoch=42), dict(wa_build="20261209"), dict(afc_stop="pending")):
+                binding.return_value = dict(self.radio, **changed)
+                self.assertEqual(afc.checked(data), afc.inactive("radio_changed"))
+            binding.return_value = self.radio
             with patch.object(afc, "revision", return_value=[2, 3, 4]):
                 self.assertEqual(afc.checked(data), afc.inactive("configuration_changed"))
             self.assertFalse(data["auto_sp_requested"])

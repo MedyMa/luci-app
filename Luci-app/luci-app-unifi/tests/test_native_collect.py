@@ -92,6 +92,54 @@ class NativeCollect(TestCase):
             self.assertIsNone(native.radio_policy("../rax0"))
             self.assertEqual(self.lib.calls(0x4d3e), 1)
 
+    def test_firmware_date_and_stop_ack_are_not_authority(self):
+        def read(wm=b"20261209", stop=2, control=0, epoch=37):
+            self.lib.reset()
+            self.feed(0x4d3e, b"legacy")
+            self.feed(0x4d3f, struct.pack("<4s6s6B98x8s8sBBQ", b"BWP2", AP,
+                      37, 0, 1, 1, 0, 2, wm, b"20260721", stop, control, epoch))
+            return native.radio_policy("rax0")
+
+        with patch.object(Path, "read_text", return_value=AP.hex(":")):
+            info = read()
+            self.assertEqual(info["wm_build"], "20261209")
+            self.assertEqual(info["wa_build"], "20260721")
+            self.assertEqual(info["driver_epoch"], 37)
+            self.assertEqual(info["afc_stop"], "command_ack")
+            self.assertFalse(info["firmware_lease"] or info["auto_sp"] or info["emlmr_control"])
+            self.assertIsNone(info["emlmr_operational"])
+            self.assertEqual(read(stop=1)["afc_stop"], "pending")
+            self.assertIsNone(read(wm=b"")["wm_build"])
+            self.assertIsNone(read(wm=b"garbage"))
+            self.assertIsNone(read(stop=3))
+            self.assertIsNone(read(control=1))
+            self.assertIsNone(read(epoch=0))
+            self.assertEqual(self.lib.calls(0x4d3e), 0)
+
+    def test_read_only_mr_snapshot_is_not_mode_confirmation(self):
+        def read(mask, reserved=0, flags=3):
+            self.lib.reset()
+            self.feed(0x4d3d, b"legacy")
+            self.feed(0x4d3f, b"supported")
+            peer = struct.pack("<6s6s6sBQQBBBBHHHBBBBB", AP, A, OWNER, 2, 31, 24,
+                               1, 2, 2, flags, 5, 5, 1, 0xf0, 0x0f, 2, mask, reserved)
+            ordinary = struct.pack("<6s6s6sBQQ15x", AP, B, B, 1, 32, 0)
+            self.feed(0x4d40, struct.pack("<4sQ", b"BMLA", 37) + ordinary + peer)
+            return native.link_details("rai0")
+
+        with patch.object(Path, "read_text", return_value=AP.hex(":")):
+            row, = read(5)
+            self.assertEqual(row["emlmr_delay_code"], 2)
+            self.assertEqual(row["emlmr_wtbl_band_mask"], 5)
+            self.assertIsNone(row["emlmr_operational"])
+            self.assertFalse(row["emlmr_control"])
+            self.assertIsNone(read(255)[0]["emlmr_wtbl_band_mask"])
+            self.assertEqual(read(0)[0]["emlmr_wtbl_band_mask"], 0)
+            self.assertEqual(read(8), [])
+            self.assertEqual(read(1, reserved=1), [])
+            self.assertEqual(read(1, flags=1), [])
+            self.assertEqual(self.lib.calls(0x4d3d), 0)
+
     def test_link_details_are_opt_in_and_preserve_protocol_ids(self):
         peer_row = struct.pack("<6s6s6sBQQBBBBHHHBB", AP, A, OWNER, 2, 31, 24,
                                1, 2, 2, 13, 5, 5, 1, 0xf0, 0x0f)
