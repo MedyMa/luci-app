@@ -40,21 +40,6 @@ static unsigned metadata;
 static char *selves, *veto[2];
 static struct network { unsigned char addr[16]; int bits, v6; } nets[256];
 static int networks;
-/* Verified hosts on an unnumbered bridge arrive as /128s. Keep them
- * out of the linear prefix scan performed for every conntrack endpoint. */
-static unsigned char hosts6[512][16];
-static bool used6[512];
-static unsigned n6;
-
-static unsigned host6_slot(const unsigned char *addr)
-{
-    unsigned hash = 2166136261u;
-    for (int i = 0; i < 16; ++i) hash = (hash ^ addr[i]) * 16777619u;
-    unsigned slot = hash & 511;
-    while (used6[slot] && memcmp(hosts6[slot], addr, 16))
-        slot = (slot + 1) & 511;
-    return slot;
-}
 
 static U number(const char *s)
 {
@@ -142,16 +127,6 @@ static void prefixes(char *list, int v6)
         net->bits = width;
         net->v6 = v6;
         REQUIRE(inet_pton(v6 ? AF_INET6 : AF_INET, token, net->addr) == 1);
-        if (v6 && width == 128) {
-            REQUIRE(n6 < 256);
-            unsigned slot = host6_slot(net->addr);
-            if (!used6[slot]) {
-                memcpy(hosts6[slot], net->addr, 16);
-                used6[slot] = true;
-                ++n6;
-            }
-            --networks;
-        }
     }
 }
 
@@ -161,7 +136,6 @@ static bool lan(const char *ip)
     unsigned char addr[16];
     int v6 = strchr(ip, ':') != NULL;
     REQUIRE(inet_pton(v6 ? AF_INET6 : AF_INET, ip, addr) == 1);
-    if (v6 && n6 && used6[host6_slot(addr)]) return true;
     for (int i = 0; i < networks; i++) {
         struct network *net = &nets[i];
         int n = net->bits/8, rem = net->bits%8;

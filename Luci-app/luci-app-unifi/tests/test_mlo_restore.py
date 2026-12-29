@@ -9,7 +9,7 @@ import wlan
 
 
 def pair():
-    snap = dict(automatic=True, wlan_id="42", provision_network="vlan_ap", mlo_busy=False,
+    snap = dict(automatic=True, wlan_id="42", provision_network="lan", mlo_busy=False,
                 bindings={band: dict(device="dev_" + band, section="be14_ucg_auto_" + band, eligible=True,
                                      mlo_capable=True, missing=True) for band in ("na", "6e")})
     rows = [dict(id="42", radio=b, essid="Example", security="owe", mld="mld1") for b in snap["bindings"]]
@@ -18,7 +18,7 @@ def pair():
         settings = changes[band]["after"]
         binding.update(deepcopy(settings), missing=False, managed_secondary=True, bridge_attached=True,
                        profile_group="1", observed="Example", applied=deepcopy(settings))
-    pending = dict(changes=changes, expected=expected, version="v2", wlan_id="42", network="vlan_ap",
+    pending = dict(changes=changes, expected=expected, version="v2", wlan_id="42", network="lan",
                    automatic=True, policy_fields=True, group_fields=True, started_boot="previous")
     return snap, dict(pending=pending, cfgversion="v1", applied_binding=["old"]), rows
 

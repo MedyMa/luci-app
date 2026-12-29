@@ -5,8 +5,6 @@ import json
 import os
 import re
 import socket
-import select
-from contextlib import ExitStack
 import struct
 import sys
 import time
@@ -314,18 +312,11 @@ def monitor(directory):
                 request = json.load(f)
             dev, mode, token = request
             obs = Observer(mode)
-            with ExitStack() as stack:
-                ports = dev.split(',')
-                if not 1 <= len(ports) <= 4 or len(set(ports)) != len(ports):
-                    raise ValueError('interfaces')
-                indices = [socket.if_nametoindex(port) for port in ports]
-                sockets = []
-                for port in ports:
-                    sock = stack.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0))
-                    attach(sock, mode != 'adguard')
-                    sock.bind((port, 3))
-                    sock.setblocking(False)
-                    sockets.append(sock)
+            with socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0) as sock:
+                attach(sock, mode != 'adguard')
+                ifindex = socket.if_nametoindex(dev)
+                sock.bind((dev, 3))  # ETH_P_ALL only after filter installation
+                sock.settimeout(1)
                 deadline = 0
                 count = 0
                 while True:
@@ -334,7 +325,7 @@ def monitor(directory):
                         with open(control) as f:
                             if json.load(f) != request:
                                 break
-                        if [socket.if_nametoindex(port) for port in ports] != indices:
+                        if socket.if_nametoindex(dev) != ifindex:
                             break
                         save(directory + '/observed.json', [token, time.time(), obs.snapshot(time.time())])
                         deadline = now + 1
@@ -342,15 +333,12 @@ def monitor(directory):
                     if count >= 1024:
                         time.sleep(max(0, deadline - time.monotonic()))
                         continue
-                    for sock in select.select(sockets, [], [], max(0, deadline - now))[0]:
-                        if count >= 1024:
-                            break
-                        try:
-                            data = sock.recv(4096)
-                            count += 1
-                            obs.packet(data, time.time())
-                        except (BlockingIOError, ValueError, struct.error, IndexError):
-                            continue
+                    try:
+                        data = sock.recv(4096)
+                        count += 1
+                        obs.packet(data, time.time())
+                    except (socket.timeout, ValueError, struct.error, IndexError):
+                        continue
         except (OSError, ValueError):
             time.sleep(2)
 

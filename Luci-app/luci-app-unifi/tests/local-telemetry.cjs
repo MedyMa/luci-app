@@ -40,11 +40,6 @@ async function wait() { await new Promise(r=>setImmediate(r)); }
   const form = new EventTarget();
   ctx.showSaveDialog('settings',true,form,error,()=>{submitted++;},ctx.reload,{valid:ctx.reload.capture(true)});
   const apply=captured.pop()[1].children[2];
-  // VLAN settings own their save action. Restore the shared button on return.
-  for (const [detail, hidden] of [['vlan', true], ['basic', false]]) {
-    form.dispatchEvent(Object.assign(new Event('uf-category'), {detail}));
-    assert.equal(apply.hidden, hidden);
-  }
   await apply.attrs.click();assert.equal(submitted,1);
   pollStep();rpcPending.shift().resolve({});await wait();rpcPending.shift().resolve({});await wait();
   assert.equal(ctx.reload.hasSettings(),false);

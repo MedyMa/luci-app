@@ -217,62 +217,6 @@ EOF
     ROUND_OPTIONS=$header
 }
 
-# Pending UCI edits and detached bridges are not accounting domains.
-vlan_scope() {
-    local run=/var/run/vlan-bridge root=/sys/class/net b vid idx pw six filter extra
-    local key id alias f port gw prefix raw n pb pv pi pm pg rest cached stamp hosts
-    VLAN_DEV= VLAN4= VLAN6= VLAN_GW= VLAN_KEY=
-    [ -s "$run" ] && [ ! -e "$run.changing" ] && [ ! -e "$run.stopped" ] || return 0
-    read -r b vid idx pw six filter extra <"$run" || return 0
-    case "$b" in ''|*[!a-zA-Z0-9_-]*|"$1"|br-wan) return 0 ;; esac
-    case "$vid:$idx" in *[!0-9:]*|:*|*:) return 0 ;; esac
-    [ "$vid" -ge 2 ] && [ "$vid" -le 4094 ] && [ "$filter" = 1 ] && [ -z "$extra" ] || return 0
-    key="$b $vid $idx"
-    [ -d "$root/$b/brif/br-wan.$vid" ] &&
-    read -r id <"$root/$b/ifindex" && [ "$id" = "$idx" ] &&
-    read -r alias <"$root/$b/ifalias" && [ "$alias" = "vlan-bridge:$vid" ] &&
-    read -r f <"$root/$b/bridge/vlan_filtering" && [ "$f" = 0 ] || return 0
-    for port in ra0 rai0 rax0; do [ ! -d "$root/$b/brif/$port" ] || break; done
-    [ -d "$root/$b/brif/$port" ] || return 0
-    [ -s "$run.policy" ] && read -r n pb pv pi pm pg rest <"$run.policy" &&
-        [ "$pb $pv $pi" = "$key" ] || return 0
-    if [ -s "$run.scope" ]; then
-        read -r pb pv pi gw prefix raw extra <"$run.scope" &&
-        [ "$pb $pv $pi $raw" = "$key $pw" ] && [ -z "$extra" ] || return 0
-    elif [ "$pw" = 1 ]; then
-        gw=$pg
-        prefix=${rest##* }
-    else
-        return 0
-    fi
-    case "$six:$prefix" in
-        0:-|1:*:*/64) ;;
-        *) return 0 ;;
-    esac
-    case "$pw:$pm" in
-        0:bridge) [ "$prefix" = - ] || return 0 ;;
-        1:*:*) [ "$gw" = "$pg" ] && [ "$prefix" = "${rest##* }" ] || return 0 ;;
-        *) return 0 ;;
-    esac
-    case "$gw" in ''|*[!0-9.]*) return 0 ;; esac
-    case "$prefix" in *[!a-fA-F0-9:/-]*) return 0 ;; esac
-    VLAN_KEY="$b:$vid:$idx:$gw:$pw:$prefix"
-    VLAN_DEV=$b
-    VLAN_GW=$gw
-    [ -n "$LAN4_OVERRIDE" ] || VLAN4="${gw%.*}.0/24"
-    if [ -z "$LAN6_OVERRIDE" ]; then
-        if [ "$six" = 1 ] && [ "$prefix" != - ]; then
-            VLAN6=$prefix
-        elif [ -s "$STATE_DIR/vlan6.hosts" ] && read -r cached stamp hosts <"$STATE_DIR/vlan6.hosts" &&
-             [ "$cached" = "$b:$vid:$idx:$gw" ] && read -r raw rest </proc/uptime; then
-            # An unnumbered bridge cannot prove a whole IPv6 prefix.
-            case "$stamp" in ''|*[!0-9]*) return 0 ;; esac
-            raw=${raw%%.*}
-            if [ "$raw" -ge "$stamp" ] && [ "$((raw - stamp))" -le 30 ]; then VLAN6=$hosts; fi
-        fi
-    fi
-}
-
 # Refresh both the network and its owners. Using the first address as a
 # permanent /24 misses secondary subnets and charges siblings on smaller LANs.
 refresh_lan4() {
@@ -297,7 +241,6 @@ refresh_lan4() {
         END { flush4(); print v4list "|" own }
     ') || parsed="|"
     CFG_LAN4=${LAN4_OVERRIDE:-${parsed%%|*}}
-    [ -z "$VLAN4" ] || CFG_LAN4="${CFG_LAN4:+$CFG_LAN4 }$VLAN4"
     SELF4=${parsed#*|}
     # One ARP read for both the veto list and optional nft candidates.
     # A missing neighbour on a routed LAN is not proof of a conflict.
@@ -305,15 +248,14 @@ refresh_lan4() {
     CFG_VETO4=$error
     [ -n "$CFG_LAN4" ] || return 0
     CFG_VETO4=all
-    parsed=$(awk -v dev="$br" -v tagged="$VLAN_DEV" -v gateway="$VLAN_GW" -v lan4="$CFG_LAN4" -v own=" ${SELF_OVERRIDE:-$SELF4} " "$LAN6_AWK"'
+    parsed=$(awk -v dev="$br" -v lan4="$CFG_LAN4" -v own=" ${SELF_OVERRIDE:-$SELF4} " "$LAN6_AWK"'
         $3 ~ /^0x[0-9a-fA-F]*[2367abABefEF]$/ && $6!="" {
             ip=$1; hw=tolower($4)
             if (number4(ip)<0 || !lan(ip) || index(own," " ip " ") ||
                 length(hw)!=17 || hw!~/^[0-9a-f][02468ace]:/ || hw=="00:00:00:00:00:00" ||
                 split(hw,oct,":")!=6) next
             for (j=1;j<=6;j++) if (oct[j]!~/^[0-9a-f][0-9a-f]$/) next
-            if (($6!=dev && !($6==tagged && int(number4(ip)/256)==int(number4(gateway)/256))) ||
-                ((ip in seen) && seen[ip]!=hw)) bad[ip]=1
+            if ($6!=dev || ((ip in seen) && seen[ip]!=hw)) bad[ip]=1
             seen[ip]=hw
         }
         END {
@@ -334,7 +276,6 @@ refresh_lan6() {
     local br snapshot parsed local_addrs
     br=$(detect_lan_dev)
     ROUND_LAN_DEV=$br
-    vlan_scope "$br"
     refresh_lan4 "$br"
     snapshot=$(ip -6 addr show dev "$br" 2>/dev/null) || snapshot=
     parsed=$(printf '%s\n' "$snapshot" | awk -v lan6="$LAN6_OVERRIDE" "$LAN6_AWK"'
@@ -357,7 +298,6 @@ refresh_lan6() {
         END { flush6(); print v6list "|" own }
     ')
     CFG_LAN6=${parsed%%|*}
-    [ -z "$VLAN6" ] || CFG_LAN6="${CFG_LAN6:+$CFG_LAN6 }$VLAN6"
     CFG_SELF=$SELF_OVERRIDE
     if [ -z "$CFG_SELF" ]; then
         # Include local WAN sources. Never infer ownership from a prefix miss.
@@ -374,8 +314,6 @@ refresh_lan6() {
             /valid_lft[ \t]+0(sec)?([ \t]|$)/ { addr="" }
             END { emit() }')
     fi
-    # Exclude the upstream gateway and reserved addresses from subscribers.
-    [ -z "$VLAN_GW" ] || CFG_SELF="$CFG_SELF $VLAN_GW ${VLAN_GW%.*}.0 ${VLAN_GW%.*}.255"
     # Conflicting live neighbours veto a prefix match. Absence alone
     # cannot rule out a routed client. Bound the list passed to exec.
     # Only a successful dump can clear a conflict. Discard even nonempty
@@ -385,11 +323,11 @@ refresh_lan6() {
         CFG_VETO6=all
         return 0
     fi
-    CFG_VETO6=$(printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="$br" -v tagged="$VLAN_DEV" -v lan6="$CFG_LAN6" "$LAN6_AWK"'
+    CFG_VETO6=$(printf '%s\n' "$NEIGH6_SNAPSHOT" | awk -v dev="$br" -v lan6="$CFG_LAN6" "$LAN6_AWK"'
         $2=="dev" && $4=="lladdr" && !/FAILED|INCOMPLETE/ {
             a=full6($1)
             if (!lan(a)) next
-            if (($3!=dev && $3!=tagged) || ((a in seen) && seen[a]!=$5)) bad[a]=1
+            if ($3!=dev || ((a in seen) && seen[a]!=$5)) bad[a]=1
             seen[a]=$5
         }
         END {
@@ -760,7 +698,6 @@ identify() {
         [ -n "$CFG_DNSLOG" ] || CFG_DNSLOG=$(detect_dnslog)
     fi
     dev=${ROUND_LAN_DEV:-$(detect_lan_dev)}
-    [ -z "$VLAN_KEY" ] || dev="$dev,$VLAN_KEY"
     # Reuse the dump that produced the veto list. Keep large dumps out
     # of execve and let the helper request a device-only view instead.
     if [ -n "${ROUND_LAN_DEV:-}" ] && [ "$CFG_VETO6" != all ] && [ "${#NEIGH6_SNAPSHOT}" -le 32768 ]; then
@@ -1575,8 +1512,8 @@ read_client_counters() {
     # accounting still records it.  That is also why the totals looked wrong on a
     # router whose firewall has offloading on, which is the common default.
     #
-    # Auto follows the firewall and active PPE accounting. Explicit
-    # nft accounting applies only while it can cover every client bridge.
+    # Auto follows the firewall and active PPE accounting. An explicit
+    # accounting setting always wins.
     off=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading' 2>/dev/null)
     offh=
     [ "$off" = "1" ] || offh=$("$UCI" -q get 'firewall.@defaults[0].flow_offloading_hw' 2>/dev/null)
@@ -1588,9 +1525,6 @@ read_client_counters() {
         1) CFG_ACCT=1 ;;
         *) if [ "$ACCT_OFFLOAD" = "1" ]; then CFG_ACCT=0; else CFG_ACCT=1; fi ;;
     esac
-    # nft counters only see the primary bridge. Use one CT ledger for
-    # both, including hardware bytes already credited by the driver.
-    [ -z "$VLAN_DEV" ] || CFG_ACCT=0
     if [ "$CFG_ACCT" != "1" ]; then
         [ ! -e "$STATE_DIR/acct.off" ] || rm -f "$STATE_DIR/acct.off"
         return 0

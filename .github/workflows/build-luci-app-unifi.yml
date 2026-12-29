@@ -47,7 +47,6 @@ jobs:
           path: vendor
           sparse-checkout: |
             package/mtk/applications/be14-ucg
-            package/mtk/applications/vlan-bridge
             package/mtk/applications/datconf
             package/mtk/applications/mtwifi-cfg
             package/mtk/applications/mtwifi-dot1x
@@ -75,7 +74,7 @@ jobs:
           ./scripts/feeds install -a -p packages
           ./scripts/feeds install -a -p luci
           mkdir -p package/local
-          cp -a ../vendor/package/mtk/applications/{be14-ucg,vlan-bridge,datconf,mtwifi-cfg,mtwifi-dot1x} package/local/
+          cp -a ../vendor/package/mtk/applications/{be14-ucg,datconf,mtwifi-cfg,mtwifi-dot1x} package/local/
           cp -a ../vendor/package/mtk/drivers/wifi-profile ../Luci-app/luci-app-unifi package/local/
           cat >> .config <<'CONFIG'
           # CONFIG_ALL is not set
@@ -83,13 +82,12 @@ jobs:
           # CONFIG_ALL_NONSHARED is not set
           CONFIG_PACKAGE_be14-ucg=m
           CONFIG_PACKAGE_luci-app-unifi=m
-          CONFIG_PACKAGE_vlan-bridge=m
           CONFIG_LUCI_LANG_zh_Hans=y
           CONFIG_PACKAGE_luci-i18n-unifi-zh-cn=m
           CONFIG
           make defconfig
           grep -Eq '^CONFIG_PACKAGE_python3-ctypes=[ym]$' .config
-          for pkg in be14-ucg vlan-bridge luci-app-unifi luci-i18n-unifi-zh-cn; do
+          for pkg in be14-ucg luci-app-unifi luci-i18n-unifi-zh-cn; do
             grep -Eq "^CONFIG_PACKAGE_${pkg}=[ym]$" .config
           done
 
@@ -102,7 +100,6 @@ jobs:
           make -j2 package/toolchain/compile V=s
           export PATH="$PWD/staging_dir/hostpkg/bin:$PWD/staging_dir/host/bin:$PATH"
           make -C package/local/be14-ucg TOPDIR="$PWD" compile V=s
-          make -C package/local/vlan-bridge TOPDIR="$PWD" compile V=s
           make -C package/local/luci-app-unifi TOPDIR="$PWD" compile V=s
 
       - name: Collect packages
@@ -119,7 +116,7 @@ jobs:
             exit 1
           }
           printf 'vendor=%s\nsource=%s\nluci=%s\n' "$VENDOR" "$vendor_sha" "$luci_sha" > artifacts/BUILD-INFO
-          for pkg in be14-ucg vlan-bridge luci-app-unifi luci-i18n-unifi-zh-cn; do
+          for pkg in be14-ucg luci-app-unifi luci-i18n-unifi-zh-cn; do
             mapfile -t files < <(find sdk/bin/packages -type f \( -name "${pkg}_*.$FORMAT" -o -name "${pkg}-[0-9]*.$FORMAT" \))
             test "${#files[@]}" -eq 1
             cp "${files[0]}" artifacts/
@@ -153,7 +150,6 @@ jobs:
           else
             sdk/staging_dir/host/bin/apk extract --allow-untrusted --no-chown --destination "$dest" artifacts/luci-app-unifi-*.apk
           fi
-          test -s "$dest/usr/lib/be14-ucg/luci-vlan-bridge.sh"
           test -x "$dest/usr/libexec/rpcd/luci.unifi"
           test -s "$dest/usr/share/rpcd/acl.d/luci-app-unifi.json"
           test -s "$dest/www/luci-static/resources/view/unifi/overview.js"

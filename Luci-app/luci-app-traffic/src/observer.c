@@ -17,9 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_DEVS 4
 struct control {
-    char dev[MAX_DEVS * IF_NAMESIZE], mode[16], token[33];
+    char dev[IF_NAMESIZE], mode[16], token[33];
 };
 
 static bool request(struct control *ctl)
@@ -156,64 +155,42 @@ static bool publish(const char *token)
     return true;
 }
 
-// Only the primary LAN and the AP ports of the applied bridge. Do not
-// tap the trunk as well: it would deliver duplicate DNS and TCP segments.
-static bool monitor(struct pollfd *fds, const struct control *ctl)
+static bool monitor(int fd, const struct control *ctl)
 {
-    char names[sizeof(ctl->dev)], *list = names, *name[MAX_DEVS];
-    unsigned index[MAX_DEVS], n = 0;
+    unsigned index = if_nametoindex(ctl->dev);
     bool dns = strcmp(ctl->mode, "adguard") != 0;
-    memcpy(names, ctl->dev, sizeof(names));
-    while (list) {
-        if (n == MAX_DEVS) return false;
-        name[n] = strsep(&list, ",");
-        if (!*name[n] || strlen(name[n]) >= IF_NAMESIZE) return false;
-        index[n] = if_nametoindex(name[n]);
-        for (unsigned i = 0; i < n; ++i)
-            if (index[i] == index[n]) return false;
-        struct sockaddr_ll ll = {
-            .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL), .sll_ifindex = (int)index[n]
-        };
-        int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        fds[n] = (struct pollfd){.fd = fd, .events = POLLIN};
-        if (!index[n] || fd < 0 || !attach(fd, dns) ||
-            bind(fd, (struct sockaddr *)&ll, sizeof(ll))) return false;
-        ++n;
-    }
+    struct sockaddr_ll ll = {
+        .sll_family = AF_PACKET, .sll_protocol = htons(ETH_P_ALL), .sll_ifindex = (int)index
+    };
+    if (!index || !attach(fd, dns) || bind(fd, (struct sockaddr *)&ll, sizeof(ll))) return false;
     double deadline = 0;
-    unsigned count = 0, first = 0;
+    unsigned count = 0;
+    struct pollfd socket = {.fd = fd, .events = POLLIN};
     for (;;) {
         double now = seconds(CLOCK_MONOTONIC);
         if (now >= deadline) {
             struct control next = {0};
-            if (!request(&next) || memcmp(&next, ctl, sizeof(next))) return true;
-            for (unsigned i = 0; i < n; ++i)
-                if (if_nametoindex(name[i]) != index[i]) return true;
+            if (!request(&next) || memcmp(&next, ctl, sizeof(next)) || if_nametoindex(ctl->dev) != index)
+                return true;
             if (!publish(ctl->token)) return false;
             deadline = now + 1;
             count = 0;
             continue;
         }
         int wait = (int)((deadline - now) * 1000) + 1;
-        int ready = poll(fds, count < 1024 ? n : 0, wait);
+        int ready = poll(&socket, count < 1024 ? 1 : 0, wait);
         if (!ready || (ready < 0 && errno == EINTR)) continue;
-        if (ready < 0) return false;
-        // Share one budget and one parser across radios. Bound bursts so
-        // a busy band cannot starve the others or delay a topology change.
-        for (unsigned j = 0; j < n && count < 1024; ++j) {
-            struct pollfd *p = &fds[(first + j) % n];
-            if (p->revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
-            if (!(p->revents & POLLIN)) continue;
-            for (unsigned k = 0; k < 32 && count < 1024; ++k) {
-                unsigned char raw[CAPTURE];
-                ssize_t len = recv(p->fd, raw, sizeof(raw), MSG_DONTWAIT);
-                if (len < 0 && (errno == EINTR || errno == EAGAIN)) break;
-                if (len <= 0) return false;
-                ++count;
-                observe_packet(raw, (size_t)len, seconds(CLOCK_REALTIME), dns);
-            }
-        }
-        first = (first + 1) % n;
+        if (ready < 0 || !(socket.revents & POLLIN)) return false;
+        // Drain a burst after one wakeup. Keep the per-second budget,
+        // timestamps and control checks even on a continuously busy link.
+        do {
+            unsigned char raw[CAPTURE];
+            ssize_t len = recv(fd, raw, sizeof(raw), MSG_DONTWAIT);
+            if (len < 0 && (errno == EINTR || errno == EAGAIN)) break;
+            if (len <= 0) return false;
+            count++;
+            observe_packet(raw, (size_t)len, seconds(CLOCK_REALTIME), dns);
+        } while (count < 1024 && seconds(CLOCK_MONOTONIC) < deadline);
     }
 }
 
@@ -224,11 +201,10 @@ int main(int argc, char **argv)
     for (;;) {
         struct control ctl = {0};
         if (chdir(argv[1]) || !request(&ctl)) { sleep(2); continue; }
-        struct pollfd fds[MAX_DEVS];
-        for (unsigned i = 0; i < MAX_DEVS; ++i) fds[i].fd = -1;
-        bool changed = monitor(fds, &ctl);
-        for (unsigned i = 0; i < MAX_DEVS; ++i)
-            if (fds[i].fd >= 0) close(fds[i].fd);
+        int fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) { sleep(2); continue; }
+        bool changed = monitor(fd, &ctl);
+        close(fd);
         observe_reset();
         if (!changed) sleep(2);
     }

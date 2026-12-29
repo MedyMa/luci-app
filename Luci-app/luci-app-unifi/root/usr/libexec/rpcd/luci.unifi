@@ -4,12 +4,6 @@ import json
 import sys
 
 METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_details": False}, "configure": {"previous": "", "settings": ""},
-           "vlan_status": {}, "vlan_progress": {"request": ""},
-           "vlan_apply": {"network": "", "bridge": "", "vid": "", "gateway": "", "passwall": "",
-                          "revision": "", "request": ""},
-           "vlan_restore": {"revision": "", "request": ""},
-           "vlan_switch": {"previous": "", "revision": "", "request": ""},
-           "vlan_prepare": {"network": "", "bridge": "", "vid": "", "gateway": "", "passwall": "", "revision": ""},
            "assist": {},
            "direct_info": {}, "direct_apply": {"change": ""}, "direct_progress": {"request": ""},
            "set_model": {"mac": "", "previous": "", "model": "", "revision": ""}, "recover_adoption": {"url": "", "mac": ""}}
@@ -17,30 +11,6 @@ METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_detai
 # rpcd discovery only needs the schema, even if the controller is offline.
 if __name__ == "__main__" and sys.argv[1:] == ["list"]:
     print(json.dumps(METHODS))
-    sys.exit(0)
-
-# Pass stdin directly to the two bridge operations without loading radio
-# and adoption modules. The helper is private to this RPC boundary.
-if (__name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "call"
-        and sys.argv[2] in ("vlan_status", "vlan_prepare")):
-    import os
-    try:
-        os.execv("/bin/sh", ["sh", "/usr/lib/be14-ucg/luci-vlan-bridge.sh", sys.argv[2]])
-    except OSError:
-        print(json.dumps({"error": "unavailable"}))
-        sys.exit(0)
-
-if (__name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "call"
-        and sys.argv[2] in ("vlan_apply", "vlan_switch", "vlan_restore", "vlan_progress")):
-    sys.path.insert(0, "/usr/lib/be14-ucg")
-    try:
-        import vlan_apply
-        reply = vlan_apply.rpc(sys.argv[2], json.loads(sys.stdin.buffer.read(4097)))
-    except BlockingIOError:
-        reply = {"error": "busy"}
-    except (ImportError, OSError, ValueError, TypeError, KeyError):
-        reply = {"error": "unavailable"}
-    print(json.dumps(reply))
     sys.exit(0)
 
 import re

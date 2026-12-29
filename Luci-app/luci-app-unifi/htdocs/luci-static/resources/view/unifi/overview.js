@@ -18,7 +18,7 @@ const firstPaintLimit = 3000;
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r93' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r97' });
 		stylesheetReady = new Promise(resolve => {
 			const timer = setTimeout(() => {
 				link.onload = link.onerror = null;
@@ -154,15 +154,6 @@ const clientShapes = [
 
 // Keep the glyphs in the view so they are ready for the first styled frame.
 const iconSymbols = new DOMParser().parseFromString(`<svg xmlns="http://www.w3.org/2000/svg">
-  <symbol id="vlan-port" viewBox="0 0 24 24">
-    <path d="M4 4.5h16a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-4V20H8v-2.5H4A1.5 1.5 0 0 1 2.5 16V6A1.5 1.5 0 0 1 4 4.5Z"/>
-    <path d="M7.5 8v3m3-3v3m3-3v3m3-3v3"/>
-  </symbol>
-  <symbol id="vlan-ap" viewBox="0 0 24 24">
-    <path d="M3 7.5a14 14 0 0 1 18 0M6.5 11a9 9 0 0 1 11 0M10 14.3a4 4 0 0 1 4 0"/>
-    <rect x="3" y="17" width="18" height="4.5" rx="2.25"/>
-    <path d="M17 19.25h.1"/>
-  </symbol>
   <symbol id="ubiquiti" viewBox="48 52 160 160">
     <g fill="#006fff" stroke="none">
       <path d="M187.998 67h-7.999v7.999h7.999V67Z"/>
@@ -642,7 +633,6 @@ function settingsCategories(items, error) {
 		if (current === key) return;
 		closeSettingsHelp(form);
 		current = key;
-		form.dispatchEvent(new CustomEvent('uf-category', { detail: key }));
 		error.textContent = '';
 		items.forEach((item, i) => {
 			const active = item.key === key;
@@ -769,11 +759,11 @@ function invalidField(control, message) {
 	return false;
 }
 
-function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.hideModal, minWait = 1, layout, vlan, valid = reload.capture() } = {}) {
+function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.hideModal, minWait = 1, layout, valid = reload.capture() } = {}) {
 	const cancel = btn(_('Cancel'), 'btn cbi-button', back);
 	const save = btn(apply ? _('Save and apply') : _('Save'),
 		apply ? 'btn cbi-button cbi-button-apply important' : 'btn cbi-button cbi-button-save', async () => {
-		if (save.disabled || save.hidden || form.disabled) return;
+		if (save.disabled || form.disabled) return;
 		if (!valid()) {
 			error.textContent = _('Client or settings changed. Close and refresh before retrying.');
 			return;
@@ -838,14 +828,7 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 			form.disabled = cancel.disabled = save.disabled = false;
 		}
 	});
-	const actions = vlan ? vlan.actions : [];
-	if (vlan) vlan.bind(form, cancel, openForm);
-	const buttons = div('right', [cancel, t(' '), save, ...actions]);
-	form.addEventListener('uf-category', ev => {
-		// Bridge changes use a separate transaction and explicit Wi-Fi confirmation.
-		save.hidden = ev.detail === 'vlan';
-		actions.forEach(button => { button.hidden = !save.hidden; });
-	});
+	const buttons = div('right', [cancel, t(' '), save]);
 	function openForm() {
 		if (layout) {
 			const modal = ui.showModal(title, [form, buttons], 'uf-settings-dialog', layout);
@@ -1459,299 +1442,6 @@ async function showDirectWifi(back, reload) {
 	}, reload, { back, minWait: 90, layout: 'uf-direct-dialog', valid });
 }
 
-function vlanBridgeSettings(valid) {
-	const panel = div('uf-vlan', []);
-	const refresh = btn(_('Reload settings'), 'btn cbi-button', () => read());
-	const generate = btn(_('Generate configuration'), 'btn cbi-button cbi-button-apply important', () => submit());
-	const writable = L.hasViewPermission() !== false;
-	const restore = btn(_('Restore LAN'), 'btn cbi-button uf-restore-lan', restoreLan);
-	restore.hidden = restore.disabled = true;
-	const actions = writable ? [refresh, generate] : [refresh];
-	const fields = {};
-	const badge = E('small', { role: 'status' });
-	const upstream = E('span'), target = E('span');
-	const hint = E('p');
-	const feedback = E('small', { role: 'status' });
-	const form = E('fieldset', { 'class': 'uf-vlan-fields' });
-	const passwall = E('input', { type: 'checkbox', role: 'switch', id: 'uf-vlan-passwall' });
-	let saved, container, cancel, reopen, started = false, busy = false;
-	const status = rpc.declare({ object: 'luci.unifi', method: 'vlan_status', nobatch: true, expect: { '': {} } });
-	const prepare = rpc.declare({ object: 'luci.unifi', method: 'vlan_prepare', nobatch: true, expect: { '': {} },
-		params: ['network', 'bridge', 'vid', 'gateway', 'passwall', 'revision'] });
-
-	function field(key, label, length, inputmode = 'text') {
-		const id = 'uf-vlan-' + key;
-		const input = fields[key] = E('input', { id, type: 'text', maxlength: length, inputmode, dir: 'ltr',
-			'class': 'cbi-input-text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
-		const control = key === 'gateway' ? div('uf-vlan-gateway', [input, E('span', { id: 'uf-vlan-mask' }, t('/24'))]) : input;
-		if (key === 'gateway') input.setAttribute('aria-describedby', 'uf-vlan-mask');
-		form.appendChild(div('uf-field', [E('label', { 'for': id }, t(label)), control]));
-		return input;
-	}
-	const bridge = field('bridge', _('Bridge name'), 15);
-	const network = field('network', _('Logical network'), 12);
-	const vid = field('vid', _('VLAN ID'), 4, 'numeric');
-	const gateway = field('gateway', _('Upstream gateway'), 15, 'decimal');
-	panel.appendChild(div('uf-group-head uf-vlan-title', [E('h5', {}, t(_('Bridge path'))), badge]));
-	panel.appendChild(div('uf-vlan-path', [
-		div('uf-vlan-end', [icon('vlan-port'), upstream]), E('i', { 'aria-hidden': 'true' }),
-		div('uf-vlan-end', [icon('vlan-ap'), target])
-	]));
-	panel.appendChild(form);
-	panel.appendChild(settingsCheck('vlan-passwall', _('PassWall transparent proxy'), passwall, [
-		hint, helpLine(_('The bridge is applied and checked automatically. Moving the main Wi-Fi requires separate confirmation.'))
-	]));
-	if (writable) panel.appendChild(restore);
-	panel.appendChild(feedback);
-	actions.forEach(button => { button.hidden = true; });
-	function lock(value, writing = false) {
-		busy = refresh.disabled = value;
-		form.disabled = passwall.disabled = generate.disabled = value || !writable || !saved;
-		if (writing) container.disabled = cancel.disabled = value;
-		updateRestore();
-	}
-	function message(text, failed = false) {
-		feedback.textContent = text;
-		feedback.className = failed ? 'uf-error' : 'uf-vlan-result';
-		if (text && feedback.isConnected) feedback.scrollIntoView({ block: 'nearest' });
-	}
-	function validTag() {
-		return /^[1-9]\d{0,3}$/.test(vid.value) && +vid.value >= 2 && +vid.value <= 4094;
-	}
-	function validGateway() {
-		const parts = gateway.value.split('.');
-		if (parts.length !== 4 || !parts.every(p => /^(0|[1-9]\d{0,2})$/.test(p) && +p < 256)) return false;
-		const [a, b, , host] = parts.map(Number);
-		return a > 0 && a < 224 && a !== 127 && !(a === 169 && b === 254) && host > 0 && host < 255;
-	}
-	function editedFields() {
-		return saved && (Object.keys(fields).some(k => fields[k].value !== saved[k]) || passwall.checked !== saved.passwall);
-	}
-	function updateRestore() {
-		restore.hidden = !(writable && saved?.enabled && saved.can_restore);
-		restore.disabled = restore.hidden || busy || !!editedFields();
-	}
-	function preview() {
-		updateRestore();
-		upstream.textContent = validTag() ? 'br-wan.' + vid.value : '—';
-		target.textContent = bridge.value || '—';
-		hint.textContent = passwall.checked
-			? _('The bridge requests service addresses and keeps the management route. Traffic may go directly upstream while PassWall or its rules are unavailable.')
-			: _('Clients connect directly to the upstream gateway for internet access, DHCP and DNS.');
-		const edited = editedFields();
-		const live = saved && !edited && saved.enabled;
-		badge.textContent = !saved ? _('Unavailable') : edited ? _('Unsaved changes') : !live ? _('Not enabled') :
-			saved.fallback ? _('Direct fallback') : saved.ready ? _('Policy ready') : _('Pending activation');
-		badge.className = live && saved.fallback ? 'uf-vlan-warn' : live && saved.ready ? 'uf-vlan-ready' : '';
-	}
-	function display(data) {
-		if (!data || data.error || !data.revision || Object.keys(fields).some(k => typeof data[k] !== 'string') ||
-			typeof data.passwall !== 'boolean' || typeof data.enabled !== 'boolean') throw new Error();
-		saved = data;
-		for (const key of Object.keys(fields)) {
-			fields[key].value = data[key];
-			fields[key].removeAttribute('aria-invalid');
-		}
-		passwall.checked = data.passwall;
-		preview();
-	}
-	async function read() {
-		if (busy || refresh.hidden || container.disabled) return;
-		lock(true);
-		message('');
-		badge.className = '';
-		badge.textContent = _('Reading bridge settings…');
-		try { display(await status()); }
-		catch (err) {
-			saved = null;
-			preview();
-			message(_('Bridge service unavailable or access denied.'), true);
-		} finally { lock(false); }
-	}
-	function invalid(input, error) {
-		input.setAttribute('aria-invalid', 'true');
-		message(error, true);
-		input.focus();
-	}
-	function confirmSwitch(name, returning = false) {
-		// LuCI owns a single modal. Restore the same form, including unsaved
-		// settings on the other tabs, before resuming the transaction.
-		return new Promise(resolve => {
-			let finished = false;
-			function finish(approved) {
-				if (finished || !stay.isConnected) return;
-				finished = true;
-				reopen();
-				resolve(approved);
-			}
-			const stay = btn(_('Cancel'), 'btn cbi-button', () => finish(false));
-			const move = btn(returning ? _('Restore LAN') : _('Switch Wi-Fi'),
-				'btn cbi-button cbi-button-apply important', () => finish(true));
-			ui.showModal(settingsTitle(returning ? _('Switch to normal mode (restore LAN)') : _('Switch main Wi-Fi')), [
-				helpLine(returning
-					? _('Restore all three main Wi-Fi bands to LAN and disable VLAN proxying? Only unused interfaces and bridges created by the plugin will be removed. Wi-Fi may disconnect for several minutes.')
-					: _('Move all three main Wi-Fi bands from LAN to %s now? Wi-Fi and this session may disconnect for several minutes. Clients will need a new IP address. Cancel keeps the bridge active and Wi-Fi on LAN.').format(name)),
-				div('right', [stay, t(' '), move])
-			]);
-			function onKey(ev) {
-				if (ev.key === 'Escape') {
-					ev.preventDefault();
-					ev.stopPropagation();
-					finish(false);
-				}
-			}
-			for (const action of [stay, move]) action.addEventListener('keydown', onKey);
-			stay.focus();
-		});
-	}
-	async function restoreLan() {
-		if (!writable || !saved?.enabled || !saved.can_restore || busy || restore.hidden || restore.disabled ||
-			generate.hidden || container.disabled || editedFields()) return;
-		if (!valid()) return message(_('Client or settings changed. Close and refresh before retrying.'), true);
-		const revision = saved.revision;
-		lock(true, true);
-		try {
-			if (!await confirmSwitch(saved.network, true)) return;
-			if (!panel.isConnected || generate.hidden) return;
-			if (!valid() || saved?.revision !== revision || editedFields())
-				return message(_('The configuration changed. Reload settings before saving.'), true);
-			await activate(true);
-		} catch (err) {
-			saved = null;
-			preview();
-			message(_('Unable to confirm the change. Reload settings to check before retrying.'), true);
-		} finally { lock(false, true); }
-	}
-	async function activate(returning = false) {
-		const call = (method, params) => rpc.declare({
-			object: 'luci.unifi', method, params, nobatch: true, expect: { '': {} }
-		});
-		const progress = call('vlan_progress', ['request']);
-		const errors = {
-			conflict: _('The configuration changed. Reload settings before saving.'),
-			busy: _('Another bridge change is in progress.'),
-			rejected: _('Could not generate configuration. Check for network or port conflicts.'),
-			management: _('The LAN address or default route could not be verified.'),
-			bridge: _('The tagged uplink or bridge did not become ready.'),
-			probe: _('The isolated VLAN check could not run.'),
-			dhcp: _('Check the VLAN tag, DHCP range and upstream gateway.'),
-			gateway: _('The VLAN gateway did not respond.'),
-			dns: _('The DNS servers supplied by DHCP did not respond.'),
-			policy: _('Check PassWall, its nftables rules and the bridge service address.'),
-			mlo: _('The bridge is ready. A managed MLO group prevents automatic Wi-Fi switching.'),
-			wireless: _('The three main APs or their client connections could not be verified.'),
-			readback: _('The running network did not match the requested configuration.'),
-			restore: _('Rollback could not be verified. Check the network and bridge logs.'),
-			unavailable: _('Bridge service unavailable or access denied.')
-		};
-		async function transaction(method, params, args) {
-			const request = Array.from(window.crypto.getRandomValues(new Uint8Array(12)),
-				b => b.toString(16).padStart(2, '0')).join('');
-			const deadline = Date.now() + (method === 'vlan_apply' ? 190000 : 510000);
-			// A lost HTTP reply may mean netifd has already applied the change.
-			// Poll the same request, never submit another write on timeout.
-			let reply = await call(method, params.concat('request'))(...args, request).catch(() => null);
-			while ((!reply || reply.state === 'working') && Date.now() < deadline) {
-				await new Promise(resolve => window.setTimeout(resolve, 2000));
-				reply = await progress(request).catch(() => null);
-			}
-			if (!reply || reply.state === 'working') throw new Error();
-			if (reply.state !== 'done') {
-				try { display(await status()); }
-				catch (_) { saved = null; preview(); }
-				const detail = errors[reply.error] || _('Unable to confirm the change. Reload settings to check before retrying.');
-				message(reply.restored ? _('Rolled back. %s').format(detail) : detail, true);
-				return null;
-			}
-			display(await status());
-			if (saved.revision !== reply.revision || reply.action !== method) throw new Error();
-			if (method === 'vlan_restore') {
-				if (saved.enabled || saved.passwall || saved.ap_ports !== 0 || reply.ap_ports !== 0) throw new Error();
-			} else if (!saved.ready || saved.fallback) throw new Error();
-			return request;
-		}
-
-		if (returning) {
-			message(_('Restoring LAN and checking Wi-Fi…'));
-			if (await transaction('vlan_restore', ['revision'], [saved.revision]))
-				message(_('All three main Wi-Fi bands are back on LAN.'));
-			return;
-		}
-		message(_('Applying the bridge and checking DHCP, gateway and DNS…'));
-		const previous = await transaction('vlan_apply', ['network', 'bridge', 'vid', 'gateway', 'passwall', 'revision'],
-			[network.value, bridge.value, vid.value, gateway.value, passwall.checked ? '1' : '0', saved.revision]);
-		if (!previous) return;
-		message(_('Bridge ready. Wi-Fi bindings were left unchanged.'));
-		if (saved.ap_ports !== 0 || !valid() || !panel.isConnected || generate.hidden) return;
-		message('');
-		if (!await confirmSwitch(saved.network)) return;
-		if (!valid() || !panel.isConnected || generate.hidden) return;
-		message(_('Switching the main Wi-Fi bands and verifying reconnection…'));
-		if (await transaction('vlan_switch', ['previous', 'revision'], [previous, saved.revision]))
-			message(_('All three main Wi-Fi bands are now on %s.').format(saved.network));
-	}
-	async function submit() {
-		if (busy || !saved || !writable || generate.hidden || container.disabled) return;
-		if (!valid()) return message(_('Client or settings changed. Close and refresh before retrying.'), true);
-		if (!/^[A-Za-z][A-Za-z0-9_-]{0,14}$/.test(bridge.value))
-			return invalid(bridge, _('Use a letter followed by up to 14 letters, digits, underscores or hyphens.'));
-		if (!/^[A-Za-z][A-Za-z0-9_]{0,11}$/.test(network.value))
-			return invalid(network, _('Use a letter followed by up to 11 letters, digits or underscores.'));
-		for (const input of [bridge, network]) {
-			if (/^(?:lo|loopback|lan|wan|wan_6|br-lan|br-wan|docker0|globals)$|^(?:eth|pppoe-|ifb|(?:lan|wan|ra[ix]?|wlan|phy)\d)/.test(input.value))
-				return invalid(input, _('This name is reserved. Choose another name.'));
-		}
-		if (!validTag()) return invalid(vid, _('Enter a VLAN ID from 2 to 4094.'));
-		if (!validGateway()) return invalid(gateway, _('Enter a valid gateway host address in a /24 subnet.'));
-		lock(true, true);
-		try {
-			if (saved.auto_apply) {
-				await activate();
-				return;
-			}
-			// Older adapters support only the original save operation.
-			message(_('Saving bridge configuration…'));
-			const data = await prepare(network.value, bridge.value, vid.value, gateway.value,
-				passwall.checked ? '1' : '0', saved.revision);
-			if (data.error) {
-				const messages = {
-					conflict: _('The configuration changed. Reload settings before saving.'),
-					busy: _('Another bridge change is in progress.'),
-					rejected: _('Could not generate configuration. Check for network or port conflicts.'),
-					unavailable: _('Bridge service unavailable or access denied.')
-				};
-				if (data.error === 'conflict' || data.error === 'unavailable') {
-					saved = null;
-					preview();
-				}
-				message((messages[data.error] || _('Check the bridge settings.')) + (data.detail ? ' ' + data.detail : ''), true);
-				return;
-			}
-			display(data);
-			message(_('Saved. Apply the network during a maintenance window. Then assign the main APs to %s together.').format(saved.network));
-		} catch (err) {
-			saved = null;
-			preview();
-			message(_('Unable to confirm the change. Reload settings to check before retrying.'), true);
-		} finally { lock(false, true); }
-	}
-	function edit(ev) {
-		ev.target.removeAttribute('aria-invalid');
-		message('');
-		preview();
-	}
-	form.addEventListener('input', edit);
-	passwall.addEventListener('input', edit);
-	return { key: 'vlan', label: _('VLAN bridge'), sections: [panel], actions,
-		bind(parent, close, open) { container = parent; cancel = close; reopen = open; },
-		onShow() {
-			if (started) { if (!busy) preview(); return; }
-			started = true;
-			read();
-		}
-	};
-}
-
 function showSettings(d, reload) {
 	const basicOnly = !!d.radio_error;
 	const old = d.settings;
@@ -1946,12 +1636,10 @@ function showSettings(d, reload) {
 		settingsField('firmware', _('Reported E7 firmware'), version, _('Leave empty to report %s to the controller.').format(d.default_version))]);
 	const provisioning = settingsGroup(_('WLAN provisioning'), [settingsField('mode', _('Provisioning mode'), mode, [modeHelp]), bridgeField]);
 	const valid = reload.capture(true);
-	const vlan = vlanBridgeSettings(valid);
 	const categories = settingsCategories([
 		{ key: 'basic', label: _('Basic settings'), sections: [connection, identity] },
-		...(basicOnly ? [vlan] : [
+		...(basicOnly ? [] : [
 			{ key: 'wifi', label: _('Wi-Fi provisioning'), sections: [provisioning, quick, manual] },
-			vlan,
 			localWifiSettings(reload, () => reopen(), assist)
 		])
 	], err);
@@ -2006,7 +1694,7 @@ function showSettings(d, reload) {
 			throw new Error(errors[reply.error] || _('Could not apply settings.'));
 		}
 		return true;
-	}, reload, { layout: 'uf-category-dialog', valid, vlan });
+	}, reload, { layout: 'uf-category-dialog', valid });
 }
 
 return view.extend({
