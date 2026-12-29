@@ -1464,6 +1464,8 @@ function vlanBridgeSettings(valid) {
 	const refresh = btn(_('Reload settings'), 'btn cbi-button', () => read());
 	const generate = btn(_('Generate configuration'), 'btn cbi-button cbi-button-apply important', () => submit());
 	const writable = L.hasViewPermission() !== false;
+	const restore = btn(_('Switch to normal mode (restore LAN)'), 'btn cbi-button uf-restore-lan', restoreLan);
+	restore.hidden = restore.disabled = true;
 	const actions = writable ? [refresh, generate] : [refresh];
 	const fields = {};
 	const badge = E('small', { role: 'status' });
@@ -1499,12 +1501,14 @@ function vlanBridgeSettings(valid) {
 	panel.appendChild(settingsCheck('vlan-passwall', _('PassWall transparent proxy'), passwall, [
 		hint, helpLine(_('The bridge is applied and checked automatically. Moving the main Wi-Fi requires separate confirmation.'))
 	]));
+	if (writable) panel.appendChild(restore);
 	panel.appendChild(feedback);
 	actions.forEach(button => { button.hidden = true; });
 	function lock(value, writing = false) {
 		busy = refresh.disabled = value;
 		form.disabled = passwall.disabled = generate.disabled = value || !writable || !saved;
 		if (writing) container.disabled = cancel.disabled = value;
+		updateRestore();
 	}
 	function message(text, failed = false) {
 		feedback.textContent = text;
@@ -1520,13 +1524,21 @@ function vlanBridgeSettings(valid) {
 		const [a, b, , host] = parts.map(Number);
 		return a > 0 && a < 224 && a !== 127 && !(a === 169 && b === 254) && host > 0 && host < 255;
 	}
+	function editedFields() {
+		return saved && (Object.keys(fields).some(k => fields[k].value !== saved[k]) || passwall.checked !== saved.passwall);
+	}
+	function updateRestore() {
+		restore.hidden = !(writable && saved?.enabled && saved.can_restore);
+		restore.disabled = restore.hidden || busy || !!editedFields();
+	}
 	function preview() {
+		updateRestore();
 		upstream.textContent = validTag() ? 'br-wan.' + vid.value : '—';
 		target.textContent = bridge.value || '—';
 		hint.textContent = passwall.checked
 			? _('The bridge requests service addresses and keeps the management route. Traffic may go directly upstream while PassWall or its rules are unavailable.')
 			: _('Clients connect directly to the upstream gateway for internet access, DHCP and DNS.');
-		const edited = saved && (Object.keys(fields).some(k => fields[k].value !== saved[k]) || passwall.checked !== saved.passwall);
+		const edited = editedFields();
 		const live = saved && !edited && saved.enabled;
 		badge.textContent = !saved ? _('Unavailable') : edited ? _('Unsaved changes') : !live ? _('Not enabled') :
 			saved.fallback ? _('Direct fallback') : saved.ready ? _('Policy ready') : _('Pending activation');
@@ -1561,7 +1573,7 @@ function vlanBridgeSettings(valid) {
 		message(error, true);
 		input.focus();
 	}
-	function confirmSwitch(name) {
+	function confirmSwitch(name, returning = false) {
 		// LuCI owns a single modal. Restore the same form, including unsaved
 		// settings on the other tabs, before resuming the transaction.
 		return new Promise(resolve => {
@@ -1573,9 +1585,12 @@ function vlanBridgeSettings(valid) {
 				resolve(approved);
 			}
 			const stay = btn(_('Cancel'), 'btn cbi-button', () => finish(false));
-			const move = btn(_('Switch Wi-Fi'), 'btn cbi-button cbi-button-apply important', () => finish(true));
-			ui.showModal(settingsTitle(_('Switch main Wi-Fi')), [
-				helpLine(_('Move all three main Wi-Fi bands from LAN to %s now? Wi-Fi and this session may disconnect for several minutes. Clients will need a new IP address. Cancel keeps the bridge active and Wi-Fi on LAN.').format(name)),
+			const move = btn(returning ? _('Restore LAN') : _('Switch Wi-Fi'),
+				'btn cbi-button cbi-button-apply important', () => finish(true));
+			ui.showModal(settingsTitle(returning ? _('Switch to normal mode (restore LAN)') : _('Switch main Wi-Fi')), [
+				helpLine(returning
+					? _('Restore all three main Wi-Fi bands to LAN and disable VLAN proxying? Only unused interfaces and bridges created by the plugin will be removed. Wi-Fi may disconnect for several minutes.')
+					: _('Move all three main Wi-Fi bands from LAN to %s now? Wi-Fi and this session may disconnect for several minutes. Clients will need a new IP address. Cancel keeps the bridge active and Wi-Fi on LAN.').format(name)),
 				div('right', [stay, t(' '), move])
 			]);
 			function onKey(ev) {
@@ -1589,7 +1604,25 @@ function vlanBridgeSettings(valid) {
 			stay.focus();
 		});
 	}
-	async function activate() {
+	async function restoreLan() {
+		if (!writable || !saved?.enabled || !saved.can_restore || busy || restore.hidden || restore.disabled ||
+			generate.hidden || container.disabled || editedFields()) return;
+		if (!valid()) return message(_('Client or settings changed. Close and refresh before retrying.'), true);
+		const revision = saved.revision;
+		lock(true, true);
+		try {
+			if (!await confirmSwitch(saved.network, true)) return;
+			if (!panel.isConnected || generate.hidden) return;
+			if (!valid() || saved?.revision !== revision || editedFields())
+				return message(_('The configuration changed. Reload settings before saving.'), true);
+			await activate(true);
+		} catch (err) {
+			saved = null;
+			preview();
+			message(_('Unable to confirm the change. Reload settings to check before retrying.'), true);
+		} finally { lock(false, true); }
+	}
+	async function activate(returning = false) {
 		const call = (method, params) => rpc.declare({
 			object: 'luci.unifi', method, params, nobatch: true, expect: { '': {} }
 		});
@@ -1614,7 +1647,7 @@ function vlanBridgeSettings(valid) {
 		async function transaction(method, params, args) {
 			const request = Array.from(window.crypto.getRandomValues(new Uint8Array(12)),
 				b => b.toString(16).padStart(2, '0')).join('');
-			const deadline = Date.now() + (method === 'vlan_switch' ? 365000 : 190000);
+			const deadline = Date.now() + (method === 'vlan_apply' ? 190000 : 510000);
 			// A lost HTTP reply may mean netifd has already applied the change.
 			// Poll the same request, never submit another write on timeout.
 			let reply = await call(method, params.concat('request'))(...args, request).catch(() => null);
@@ -1631,10 +1664,19 @@ function vlanBridgeSettings(valid) {
 				return null;
 			}
 			display(await status());
-			if (!saved.ready || saved.fallback || saved.revision !== reply.revision) throw new Error();
+			if (saved.revision !== reply.revision || reply.action !== method) throw new Error();
+			if (method === 'vlan_restore') {
+				if (saved.enabled || saved.passwall || saved.ap_ports !== 0 || reply.ap_ports !== 0) throw new Error();
+			} else if (!saved.ready || saved.fallback) throw new Error();
 			return request;
 		}
 
+		if (returning) {
+			message(_('Restoring LAN and checking Wi-Fi…'));
+			if (await transaction('vlan_restore', ['revision'], [saved.revision]))
+				message(_('All three main Wi-Fi bands are back on LAN.'));
+			return;
+		}
 		message(_('Applying the bridge and checking DHCP, gateway and DNS…'));
 		const previous = await transaction('vlan_apply', ['network', 'bridge', 'vid', 'gateway', 'passwall', 'revision'],
 			[network.value, bridge.value, vid.value, gateway.value, passwall.checked ? '1' : '0', saved.revision]);

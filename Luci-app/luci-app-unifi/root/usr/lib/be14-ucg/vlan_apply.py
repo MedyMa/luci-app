@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -IB
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Two independent, timed rpcd transactions. No browser-held rollback timer."""
+"""Timed bridge, Wi-Fi and LAN recovery transactions owned by the router."""
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -16,6 +17,9 @@ import sys
 import tempfile
 import time
 
+PENDING = Path("/etc/unifi-vlan.pending")
+CONFIG = Path("/etc/config")
+PACKAGES = ("wireless", "network", "vlan_bridge")
 JOB = Path("/var/run/be14-vlan-apply.json")
 NET = Path("/sys/class/net")
 PORTS = ("ra0", "rai0", "rax0")
@@ -75,6 +79,89 @@ def snapshot(packages, **session):
                         {k: v for k, v in row.items() if k not in (".name", ".index")})
                        for key, row in rows.items()]
     return result
+
+
+def digest(rows):
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def durable(path, data):
+    # Same-directory rename and fsync keep the previous file intact on ENOSPC.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f.name)
+    sync_dir(path.parent)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def disarm():
+    PENDING.unlink()
+    sync_dir(PENDING.parent)
+
+
+def arm(original, expected):
+    # rpcd's rollback timer is volatile. Only changed packages go into this
+    # root-only preimage. Never expose its contents through RPC or job logs.
+    record = {}
+    for pkg, rows in original.items():
+        if expected[pkg] == rows:
+            continue
+        path = CONFIG / pkg
+        if path.is_symlink() or not path.is_file():
+            raise Failure("conflict")
+        raw = path.read_bytes()
+        record[pkg] = dict(before=digest(rows), after=digest(expected[pkg]),
+                           checksum=hashlib.sha256(raw).hexdigest(), data=base64.b64encode(raw).decode())
+    if not record:
+        return False
+    if PENDING.exists() or PENDING.is_symlink():
+        raise Failure("busy")
+    durable(PENDING, json.dumps(record).encode())
+    return True
+
+
+def interrupted(boot=False):
+    # A backup can span two UCI commits. Each package must still be on
+    # one side of our transaction. Never overwrite a newer manual edit.
+    if not PENDING.exists():
+        return
+    meta = PENDING.lstat()
+    if PENDING.is_symlink() or not PENDING.is_file() or meta.st_uid or meta.st_mode & 0o077:
+        raise Failure("restore")
+    record = json.loads(PENDING.read_bytes())
+    if not isinstance(record, dict) or not record or not set(record).issubset(PACKAGES):
+        raise Failure("restore")
+    current = snapshot(record)
+    restore = {}
+    for pkg, row in record.items():
+        stamp = digest(current[pkg])
+        if stamp == row["before"]:
+            continue
+        if not boot or stamp != row["after"] or (CONFIG / pkg).is_symlink():
+            raise Failure("restore")
+        data = base64.b64decode(row["data"], validate=True)
+        if hashlib.sha256(data).hexdigest() != row["checksum"]:
+            raise Failure("restore")
+        restore[pkg] = data
+    for pkg, data in restore.items():
+        durable(CONFIG / pkg, data)
+    if restore and any(digest(rows) != record[k]["before"] for k, rows in snapshot(record).items()):
+        raise Failure("restore")
+    disarm()
 
 
 def management():
@@ -315,6 +402,93 @@ def wireless(target, bridge):
     return found
 
 
+def rebind(sid, aps, source, target):
+    # Carry the scalar/list representation through both directions. No
+    # SSID, encryption, key, guest, radio or controller settings are copied.
+    rows = bus("uci", "get", config="wireless", **sid)["values"]
+    for section in aps.values():
+        old = rows[section]["network"]
+        if old not in (source, [source]):
+            raise Failure("conflict")
+        bus("uci", "set", config="wireless", section=section, **sid,
+            values={"network": [target] if isinstance(old, list) else target})
+
+
+def check_lan():
+    iface = present("lan")
+    return (iface.get("up") and not iface.get("pending") and iface.get("ipv4-address")
+            and iface.get("l3_device") == "br-lan" and iface.get("device") in (None, "br-lan"))
+
+
+def stage_lan(sid, fields, aps, moving):
+    net, bridge, vid, gw = fields[:4]
+    network = bus("uci", "get", config="network", **sid)["values"]
+    policy = bus("uci", "get", config="vlan_bridge", **sid)["values"]["policy"]
+    if (policy.get("enabled") != "1" or network.get(net, {}).get("device") != bridge
+            or network.get("lan", {}).get("device") != "br-lan"
+            or sum(r.get(".type") == "device" and r.get("name") == bridge
+                   for r in network.values()) != 1):
+        raise Failure("conflict")
+    # Reuse the generator's topology checks and managed DHCP/IPv6/MAC
+    # inverse. This also supports older deployments without creation IDs.
+    stage_bridge(sid, [net, bridge, vid, gw, "0"])
+    rows = bus("uci", "get", config="network", **sid)["values"]
+    dev = next(k for k, row in rows.items()
+               if row.get(".type") == "device" and row.get("name") == bridge)
+    if net + "_6" in rows or rows[net].get("proto") != "none":
+        raise Failure("conflict")
+
+    def created(section, kind, shape):
+        token = policy.get("created_" + kind)
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", token):
+            return False
+        options = {k: v for k, v in rows[section].items() if not k.startswith(".")}
+        return options == dict(shape, vlan_bridge_owner=token)
+
+    # Keep manually created, replaced or extended objects. Do not delete
+    # a bridge beneath a retained interface, route, zone or DHCP section.
+    if moving:
+        rebind(sid, aps, net, "lan")
+    companion = {net + "_6", "@" + net + "_6"}
+    refs = {net, "@" + net, bridge, "br-wan." + vid}
+    # A manually enslaved port may not have a matching UCI section.
+    members = NET / bridge / "brif"
+    allowed = {"br-wan." + vid}
+    if moving:
+        allowed.update(PORTS)
+    used = members.is_dir() and any(p.name not in allowed for p in members.iterdir())
+    for pkg in ("network", "wireless", "dhcp", "firewall"):
+        # Only wireless has staged edits here. The transaction session
+        # intentionally has no access to firewall or DHCP.
+        session = sid if pkg == "wireless" else {}
+        configs = rows if pkg == "network" else bus("uci", "get", config=pkg, **session)["values"]
+        for key, row in configs.items():
+            if pkg == "network" and key in (net, dev):
+                continue
+            for opt in ("network", "interface", "device", "ifname", "ports", "in", "out",
+                        "src", "dest", "master", "tunlink", "iif", "oif"):
+                value = row.get(opt, [])
+                names = value.split() if isinstance(value, str) else value
+                if companion.intersection(names):
+                    # The managed DHCPv6 companion cannot be safely retired.
+                    raise Failure("conflict")
+                if refs.intersection(names):
+                    used = True
+    removed = set()
+    if (not used and rows[net].get(".type") == "interface" and not rows[net].get(".anonymous") and
+            created(net, "network", dict(device=bridge, proto="none"))):
+        bus("uci", "delete", **sid, config="network", section=net)
+        removed.add("network")
+        if rows[dev].get(".anonymous") and created(
+                dev, "device", dict(name=bridge, type="bridge", ports=["br-wan." + vid])):
+            bus("uci", "delete", **sid, config="network", section=dev)
+            removed.add("device")
+    for kind in removed:
+        bus("uci", "delete", **sid, config="vlan_bridge", section="policy", option="created_" + kind)
+    bus("uci", "set", **sid, config="vlan_bridge", section="policy", values={"enabled": "0", "passwall": "0"})
+    return removed
+
+
 def clients():
     return {row["mac"].lower() for port in PORTS
             for row in bus("iwinfo", "assoclist", device=port)["results"]}
@@ -399,28 +573,67 @@ def verify_wifi(fields, aps, prior):
         raise Failure("wireless")
 
 
+def verify_lan(fields, aps, prior, removed):
+    net, bridge = fields[:2]
+    # The persistent policy is already disabled. Detach only VLAN hooks
+    # and service addresses. Never stop PassWall or change the LAN zone.
+    run(INIT, "reload", timeout=15)
+    run(BRIDGE, "suspend", timeout=15)
+
+    def ready():
+        if not check_lan() or (prior and not prior.intersection(clients())):
+            return False
+        if wireless("lan", "br-lan") != aps:
+            return False
+        if any(Path("/var/run/vlan-bridge" + suffix).exists()
+               for suffix in ("", ".policy", ".target", ".scope", ".rules")):
+            return False
+        if "device" in removed and (NET / bridge).exists():
+            return False
+        iface = present(net)
+        if ("network" in removed and iface) or present(net + "_6"):
+            return False
+        if iface and (iface.get("pending") or iface.get("proto") != "none"):
+            return False
+        live = status()
+        return not live["enabled"] and not live["passwall"] and not live["ap_ports"]
+
+    wait_for(195, ready, "wireless")
+
+
 def apply(job):
+    restore = job["action"] == "vlan_restore"
     switch = job["action"] == "vlan_switch"
+    radio = switch or restore
+    interrupted()
     old = status()
     if old["revision"] != job["revision"]:
         raise Failure("conflict")
     clean()
     base = management()
     original_ports = ports()
-    if switch:
-        if not old.get("ready") or old.get("fallback") or old.get("ap_ports") != 0:
+    if radio:
+        if not old["enabled"] or not check_lan():
+            raise Failure("management")
+        if switch and (not old.get("ready") or old.get("fallback") or old["ap_ports"] != 0):
             raise Failure("conflict")
         fields = profile(old)
-        aps = wireless("lan", "br-lan")
-        prior = clients()
+        if restore:
+            guard_bindings(fields[0], fields[1], original_ports)
+        # A prepared but unused bridge can also be retired without
+        # restarting the radios. No live VLAN policy is required to exit.
+        moving = restore and old["ap_ports"] == len(PORTS)
+        source = tuple(fields[:2]) if moving else ("lan", "br-lan")
+        aps = wireless(*source)
+        prior = clients() if switch or moving else set()
         state = Path("/etc/mtwifi-cfg/mlo-groups.json")
         # mtwifi_mlo persists a network signature for every managed member.
         # A direct UCI rebind would invalidate its restore journal.
         if state.exists() and json.loads(state.read_text())["groups"] not in ([], {}):
             raise Failure("mlo")
-        if not check_bridge(fields):
+        if switch and not check_bridge(fields):
             raise Failure("policy")
-        packages = ("wireless",)
+        packages = PACKAGES if restore else ("wireless",)
     else:
         fields = [job[k] for k in PROFILE]
         # An active SSID must never be silently moved to a different trunk.
@@ -430,7 +643,9 @@ def apply(job):
         packages = ("network", "vlan_bridge")
     net = fields[0]
     before = present(net)
-    if before.get("pending"):
+    # A VLAN DHCP client may be waiting indefinitely for an upstream
+    # lease. Exiting the VLAN requires a working LAN, not a VLAN lease.
+    if before.get("pending") and not restore:
         raise Failure("busy")
     if before and (before.get("dynamic") or before.get("device") not in (None, fields[1])):
         raise Failure("conflict")
@@ -438,29 +653,36 @@ def apply(job):
     was_stopped = Path("/var/run/vlan-bridge.stopped").exists()
     original = snapshot(packages)
     sid = {"ubus_rpc_session": bus("session", "create", timeout=360)["ubus_rpc_session"]}
-    armed = False
+    armed = journal = False
     started = False
     try:
         bus("session", "grant", **sid, scope="uci",
             objects=[[pkg, mode] for pkg in packages for mode in ("read", "write")])
-        if switch:
-            if wireless("lan", "br-lan") != aps:
+        if radio:
+            if wireless(*source) != aps:
                 raise Failure("conflict")
-            for section in aps.values():
-                bus("uci", "set", **sid, config="wireless", section=section, values={"network": net})
+            if restore:
+                removed = stage_lan(sid, fields, aps, moving)
+            else:
+                rebind(sid, aps, "lan", net)
         else:
             stage_bridge(sid, fields)
         changes = bus("uci", "changes", **sid)["changes"]
         if not set(changes).issubset(packages) or (switch and not changes.get("wireless")):
+            raise Failure("conflict")
+        if restore and (not changes.get("vlan_bridge") or (moving and not changes.get("wireless"))):
             raise Failure("conflict")
         expected = snapshot(packages, **sid)
         clean()
         if status()["revision"] != old["revision"] or management() != base or ports() != original_ports:
             raise Failure("conflict")
         if any(changes.values()):
+            journal = arm(original, expected)
+            if status()["revision"] != old["revision"] or snapshot(packages) != original:
+                raise Failure("conflict")
             armed = True
             try:
-                bus("uci", "apply", **sid, rollback=True, timeout=260 if switch else 130)
+                bus("uci", "apply", **sid, rollback=True, timeout=260 if radio else 130)
             except subprocess.CalledProcessError as exc:
                 if snapshot(packages) == original and expected != original:
                     armed = False
@@ -469,45 +691,66 @@ def apply(job):
         started = True
         if snapshot(packages) != expected:
             raise Failure("readback")
-        if switch:
+        if restore:
+            verify_lan(fields, aps, prior, removed)
+        elif switch:
             verify_wifi(fields, aps, prior)
         else:
             verify_bridge(fields, original_ports, changes)
-        if management() != base or not check_bridge(fields):
+        if management() != base or (not restore and not check_bridge(fields)):
             raise Failure("readback")
         current = status()
         clean()
-        if (not current["ready"] or profile(current) != fields or snapshot(packages) != expected
-                or (switch and current["ap_ports"] != len(PORTS))
-                or (not switch and ports() != original_ports)):
+        if snapshot(packages) != expected:
+            raise Failure("readback")
+        if restore:
+            if (current["enabled"] or current["passwall"] or current["ap_ports"]
+                    or not check_lan() or wireless("lan", "br-lan") != aps):
+                raise Failure("readback")
+        elif (not current["ready"] or profile(current) != fields
+              or (switch and current["ap_ports"] != len(PORTS))
+              or (not switch and ports() != original_ports)):
             raise Failure("readback")
         if armed:
             bus("uci", "confirm", **sid)
             armed = False
+        if journal:
+            disarm()
+            journal = False
         return current["revision"], current["ap_ports"]
     except Exception as problem:
         if not armed and not started:
+            if journal:
+                disarm()
             raise
         try:
             if armed:
-                bus("uci", "rollback", **sid)
+                # The independent timeout may have rolled back already.
+                # Only the configuration and runtime checks establish that.
+                with contextlib.suppress(subprocess.SubprocessError):
+                    bus("uci", "rollback", **sid)
             if snapshot(packages) != original:
                 raise Failure("restore")
+            if journal:
+                disarm()
             # Allow procd's config.change handlers to consume the restore.
             time.sleep(2)
             if not switch:
-                if not was_up and present(net):
+                if not was_up and not before.get("pending") and present(net):
                     with contextlib.suppress(subprocess.CalledProcessError):
                         bus("network.interface." + net, "down")
                 run(INIT, "stop" if was_stopped else "reload", timeout=10)
 
             def restored():
                 iface = present(net)
-                if iface.get("pending") or bool(iface.get("up")) != was_up:
+                if before.get("pending"):
+                    if not (iface.get("pending") or iface.get("up")) or iface.get("proto") != before.get("proto"):
+                        return False
+                elif iface.get("pending") or bool(iface.get("up")) != was_up:
                     return False
                 if was_up and any(iface.get(k) != before.get(k) for k in ("device", "proto", "l3_device")):
                     return False
-                if switch and wireless("lan", "br-lan") != aps:
+                if radio and wireless(*source) != aps:
                     return False
                 previous = status()
                 if old["ready"] and not previous["ready"]:
@@ -517,7 +760,7 @@ def apply(job):
                         and ports() == original_ports
                         and management() == base and snapshot(packages) == original)
 
-            wait_for(90 if switch else 30, restored, "restore")
+            wait_for(195 if radio else 30, restored, "restore")
         except Exception as exc:
             raise Failure("restore") from exc
         raise Failure(str(problem) if isinstance(problem, Failure) else "readback", restored=True) from problem
@@ -572,7 +815,8 @@ def rpc(action, args):
         item = last()
         if token != item.get("request"):
             return {"error": "unconfirmed"}
-        if item["state"] == "working" and time.monotonic() - item["at"] > 365:
+        limit = 510 if item.get("action") in ("vlan_restore", "vlan_switch") else 190
+        if item["state"] == "working" and time.monotonic() - item["at"] > limit:
             return {"error": "unconfirmed"}
         return item
     if not re.fullmatch("[0-9a-f]{64}", args.get("revision", "")):
@@ -589,6 +833,9 @@ def rpc(action, args):
                     or item.get("request") != args.get("previous") or item.get("ap_ports") != 0
                     or item.get("revision") != job["revision"] or time.monotonic() - item["at"] > 300):
                 return {"error": "conflict"}
+        elif action == "vlan_restore":
+            if set(args) - {"revision", "request", "ubus_rpc_session"}:
+                return {"error": "invalid"}
         elif action == "vlan_apply" and all(args.get(k) for k in PROFILE):
             job.update({k: args[k] for k in PROFILE})
         else:
@@ -608,7 +855,15 @@ def rpc(action, args):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    if sys.argv[1] == "worker":
+    if sys.argv[1:] == ["recover"]:
+        try:
+            with open("/var/lock/vlan-bridge-rpc.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                clean()
+                interrupted(boot=True)
+        except Exception:
+            sys.exit(1)
+    elif sys.argv[1] == "worker":
         worker(json.loads(sys.argv[3]), int(sys.argv[2]))
     elif sys.argv[1] == "guest":
         guest(sys.argv[2], sys.argv[3])

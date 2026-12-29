@@ -11,8 +11,10 @@ const rule = acl['luci-app-unifi'];
 assert.ok(rule.read.ubus['luci.unifi'].includes('vlan_status'));
 assert.ok(!rule.read.ubus['luci.unifi'].includes('vlan_prepare'));
 assert.ok(rule.write.ubus['luci.unifi'].includes('vlan_prepare'));
+assert.ok(!rule.read.ubus['luci.unifi'].includes('vlan_restore'));
+assert.ok(rule.write.ubus['luci.unifi'].includes('vlan_restore'));
 for (const [name, entry] of Object.entries(acl))
-    if (name !== 'luci-app-unifi') assert.doesNotMatch(JSON.stringify(entry), /vlan_(status|prepare)/);
+    if (name !== 'luci-app-unifi') assert.doesNotMatch(JSON.stringify(entry), /vlan_(status|prepare|restore)/);
 
 // Test the adapter's policy reader only. The runtime status and generator
 // entry points are never sourced. Simulate the bridge MAC without sysfs.
@@ -45,12 +47,13 @@ for (const bad of [proxied.replace('2001:db8:7::/64', '-'), proxied.replace('off
 const next = () => new Promise(resolve => setImmediate(resolve));
 const original = { network: 'office', bridge: 'East-AP', vid: '407', gateway: '10.24.7.1',
     revision: 'first', enabled: true, passwall: false, ready: true, ap_ports: 1 };
-const report = { ...original, vid: 407, age: 10, associated: 1, addresses: 1, scored: 1, fresh: 1 };
+let current = original, outcome = 'success', request;
+const restores = [];
 String.prototype.format = function(...values) { return String(this).replace(/%[sd]/g, () => values.shift()); };
 const fields = {};
 const E = (tag, attrs, children = []) => {
     const events = {};
-    const el = { tag, ...attrs, children, appendChild(c) { children.push(c); },
+    const el = { tag, ...attrs, children, isConnected: true, scrollIntoView() {}, appendChild(c) { children.push(c); },
         addEventListener(k, cb) { (events[k] ||= []).push(cb); },
         dispatchEvent(e) { for (const cb of events[e.type] || []) cb(e); },
         setAttribute(k, v) { this[k] = v; }, removeAttribute(k) { delete this[k]; }, focus() {} };
@@ -65,7 +68,25 @@ const rpc = { declare({ object, method, params }) {
     if (method === 'vlan_status') return async () => {
         reads++;
         if (failRead) throw Error('offline');
-        return { ...original };
+        return { ...current };
+    };
+    if (method === 'vlan_restore') {
+        assert.deepEqual(params, ['revision', 'request']);
+        return async (revision, token) => {
+            assert.equal(revision, current.revision);
+            assert.match(token, /^[0-9a-f]{24}$/);
+            restores.push(revision);
+            request = token;
+            if (outcome === 'lost') throw Error('offline');
+            return { state: 'working' };
+        };
+    }
+    if (method === 'vlan_progress') return async token => {
+        assert.equal(token, request);
+        if (outcome === 'rollback') return { state: 'failed', restored: true, error: 'wireless' };
+        if (outcome !== 'inconsistent') current = { ...current, revision: 'lan', enabled: false,
+            passwall: false, ready: false, can_restore: false, ap_ports: 0 };
+        return { state: 'done', action: 'vlan_restore', revision: current.revision, ap_ports: 0 };
     };
     assert.equal(method, 'vlan_prepare');
     assert.deepEqual(params, ['network', 'bridge', 'vid', 'gateway', 'passwall', 'revision']);
@@ -78,24 +99,30 @@ function section(from, to) {
     assert.ok(start >= 0 && end > start);
     return source.slice(start, end);
 }
-const open = new Function('L', 'rpc', 'ui', 'E', 'document', '_', 'icon', 'CustomEvent', 'closeSettingsHelp',
-    section('t', 'metric') + section('settingsCategories', 'assistSetting') +
+const open = new Function('L', 'rpc', 'ui', 'E', 'document', '_', 'icon', 'CustomEvent', 'closeSettingsHelp', 'window',
+    section('t', 'metric') + section('settingsTitle', 'closeSettingsHelp') +
+    section('settingsCategories', 'assistSetting') +
     section('showSaveDialog', 'editModel') + section('vlanBridgeSettings', 'showSettings') + `
-    return (report, valid) => {
-        const error = E('p'), vlan = vlanBridgeSettings(report, valid);
+    return valid => {
+        const error = E('p'), vlan = vlanBridgeSettings(valid);
         const categories = settingsCategories([{ key: 'basic', label: 'Basic', sections: [] }, vlan], error);
         showSaveDialog('Settings', true, categories.form, error, () => { throw Error('unexpected apply'); },
             null, { valid, vlan });
         return { ...categories, vlan, error };
     };`)({ hasViewPermission: () => writable }, rpc, ui, E, { createTextNode: String },
-        s => s, s => s, CategoryEvent, () => {});
+        s => s, s => s, CategoryEvent, () => {}, {
+            crypto: require('node:crypto').webcrypto, setTimeout: cb => queueMicrotask(cb)
+        });
 const field = name => fields['uf-vlan-' + name];
 
 async function main() {
-    const { select, form, vlan, error } = open(report, () => valid);
+    const { select, form, vlan, error } = open(() => valid);
     const [cancel, , save, refresh, generate] = footer;
     const panel = vlan.sections[0];
-    const [, path, , receipt, inputs, , message] = panel.children;
+    const [, path, inputs, check, restore, message] = panel.children;
+    assert.equal(check.class, 'uf-check-field');
+    assert.equal(check.children[1].hidden, true);
+    assert.match(restore.class, /uf-restore-lan/);
     assert.equal(reads, 0);
     assert.ok(generate.hidden && refresh.hidden);
     select('vlan');
@@ -104,10 +131,9 @@ async function main() {
     assert.equal(error.textContent, '');
     await next();
     assert.equal(field('bridge').value, 'East-AP');
-    assert.equal(receipt.hidden, false);
+    assert.equal(restore.hidden, true); // Legacy adapter, no restore operation.
     field('bridge').value = 'New-AP';
     inputs.dispatchEvent({ type: 'input', target: field('bridge') });
-    assert.equal(receipt.hidden, true);
     assert.equal(path.children[2].children[1].textContent, 'New-AP');
     select('basic');
     assert.ok(!save.hidden && generate.hidden && refresh.hidden);
@@ -131,7 +157,6 @@ async function main() {
     await Promise.all([saving, generate.click(), refresh.click()]);
     assert.ok(!form.disabled && !cancel.disabled && !generate.disabled);
     assert.deepEqual(writes, [['office', 'East-AP', '407', '10.24.7.1', '1', 'first']]);
-    assert.equal(receipt.hidden, true);
     assert.equal(reads, 1);
     reply = { error: 'conflict' };
     field('passwall').checked = false;
@@ -151,12 +176,62 @@ async function main() {
     await generate.click();
     assert.equal(writes.length, 2);
     valid = true;
+    current = { ...original, can_restore: true, auto_apply: true, ap_ports: 3, passwall: true,
+        ready: false, fallback: true };
+    await refresh.click();
+    assert.ok(!restore.hidden && !restore.disabled);
+    field('passwall').checked = false;
+    field('passwall').dispatchEvent({ type: 'input', target: field('passwall') });
+    assert.ok(restore.disabled);
+    await restore.click();
+    await refresh.click();
+    const buttons = footer;
+    const decline = restore.click();
+    assert.ok(form.disabled && restore.disabled && generate.disabled);
+    assert.equal(footer[2].children, 'Restore LAN');
+    footer[0].click();
+    await decline;
+    assert.equal(footer, buttons);
+    assert.ok(!form.disabled && !restore.disabled);
+    const stale = restore.click();
+    valid = false;
+    footer[2].click();
+    await stale;
+    valid = true;
+    assert.deepEqual(restores, []);
+
+    async function confirm(mode) {
+        outcome = mode;
+        const pending = restore.click();
+        assert.notEqual(footer, buttons);
+        footer[2].click();
+        await Promise.all([pending, restore.click(), generate.click()]);
+        assert.equal(footer, buttons);
+        assert.ok(!form.disabled && !cancel.disabled);
+    }
+    await confirm('rollback');
+    assert.match(message.textContent, /Rolled back/);
+    assert.ok(!restore.disabled && !restore.hidden);
+    await confirm('inconsistent');
+    assert.match(message.textContent, /Unable to confirm/);
+    assert.ok(generate.disabled && restore.hidden);
+    await refresh.click();
+    await confirm('lost');
+    assert.match(message.textContent, /back on LAN/);
+    assert.ok(restore.hidden && !field('passwall').checked);
+    await restore.click();
+    assert.deepEqual(restores, ['first', 'first', 'first']);
+    assert.equal(writes.length, 2);
+
+    current = { ...original, can_restore: true };
     writable = false;
-    const readOnly = open({ ...report, age: 120 }, () => valid);
+    const readOnly = open(() => valid);
     readOnly.select('vlan');
     await next();
     assert.equal(footer.length, 4);
-    assert.equal(readOnly.vlan.sections[0].children[3].hidden, true);
-    assert.equal(readOnly.vlan.sections[0].children[4].disabled, true);
+    const readPanel = readOnly.vlan.sections[0];
+    assert.equal(readPanel.children[2].disabled, true);
+    assert.equal(field('passwall').disabled, true);
+    assert.ok(!readPanel.children.some(el => el.class?.includes('uf-restore-lan')));
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

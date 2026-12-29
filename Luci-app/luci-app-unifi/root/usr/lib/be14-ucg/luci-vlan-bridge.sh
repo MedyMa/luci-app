@@ -14,7 +14,9 @@ failure() {
 }
 
 revision() {
-	sha256sum /etc/config/network /etc/config/vlan_bridge /etc/config/wireless 2>/dev/null | sha256sum | cut -d ' ' -f 1
+	# A new DHCP or firewall reference also invalidates a pending removal.
+	sha256sum /etc/config/network /etc/config/vlan_bridge /etc/config/wireless \
+		/etc/config/dhcp /etc/config/firewall 2>/dev/null | sha256sum | cut -d ' ' -f 1
 }
 
 # Existing manually created 802.1Q bridges are suggestions only. Never
@@ -110,6 +112,7 @@ status() {
 	json_init
 	json_add_string revision "$stamp"
 	json_add_boolean auto_apply 1
+	json_add_boolean can_restore "$enabled"
 	json_add_string network "$network"
 	json_add_string bridge "$bridge"
 	json_add_string vid "$vid"

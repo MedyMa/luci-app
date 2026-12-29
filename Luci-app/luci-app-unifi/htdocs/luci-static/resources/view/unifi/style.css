@@ -695,6 +695,8 @@
 }
 .uf-settings .uf-vlan-fields input:focus-visible { outline: 2px solid var(--uf-focus); outline-offset: 2px; }
 .uf-vlan-fields:disabled { opacity: .72; }
+.uf-settings .uf-vlan > .uf-restore-lan { margin: 14px 0 0; max-width: 100%; white-space: normal; }
+.uf-settings .uf-vlan > .uf-restore-lan[hidden] { display: none; }
 .uf-settings .uf-vlan > small[role=status]:not(:empty) { margin: 10px 0 0; }
 .uf-settings .uf-vlan .uf-vlan-result { color: var(--uf-accent-ink); }
 .uf-settings-dialog:has(#uf-settings-vlan:not([hidden])) > .right:has(> .btn) {

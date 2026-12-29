@@ -82,6 +82,21 @@ msgstr "正在应用网桥并检查 DHCP、网关和 DNS…"
 msgid "Bridge ready. Wi-Fi bindings were left unchanged."
 msgstr "网桥已就绪，主 Wi-Fi 仍连接原网络。"
 
+msgid "Switch to normal mode (restore LAN)"
+msgstr "切回普通模式（恢复 LAN）"
+
+msgid "Restore LAN"
+msgstr "恢复 LAN"
+
+msgid "Restore all three main Wi-Fi bands to LAN and disable VLAN proxying? Only unused interfaces and bridges created by the plugin will be removed. Wi-Fi may disconnect for several minutes."
+msgstr "确认将三频主 Wi-Fi 恢复到 LAN 并停用 VLAN 分流？仅清理插件创建且未被其他配置使用的接口和网桥。无线连接可能中断几分钟。"
+
+msgid "Restoring LAN and checking Wi-Fi…"
+msgstr "正在恢复 LAN 并检查无线连接…"
+
+msgid "All three main Wi-Fi bands are back on LAN."
+msgstr "三频主 Wi-Fi 已恢复到 LAN。"
+
 msgid "Switch main Wi-Fi"
 msgstr "切换主 Wi-Fi"
 

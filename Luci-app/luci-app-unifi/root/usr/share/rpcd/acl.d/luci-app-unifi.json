@@ -8,6 +8,6 @@
 	"luci-app-unifi": {
 		"description": "View the BE14 topology and configure its UniFi inform agent",
 		"read": { "ubus": { "luci.unifi": [ "status", "direct_info", "direct_progress", "assist", "vlan_status", "vlan_progress" ] } },
-		"write": { "ubus": { "luci.unifi": [ "configure", "set_model", "direct_apply", "recover_adoption", "vlan_prepare", "vlan_apply", "vlan_switch" ] } }
+		"write": { "ubus": { "luci.unifi": [ "configure", "set_model", "direct_apply", "recover_adoption", "vlan_prepare", "vlan_apply", "vlan_switch", "vlan_restore" ] } }
 	}
 }

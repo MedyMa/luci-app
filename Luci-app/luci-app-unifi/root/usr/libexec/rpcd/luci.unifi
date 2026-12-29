@@ -7,6 +7,7 @@ METHODS = {"station_hints": {}, "status": {"radio_details": False, "client_detai
            "vlan_status": {}, "vlan_progress": {"request": ""},
            "vlan_apply": {"network": "", "bridge": "", "vid": "", "gateway": "", "passwall": "",
                           "revision": "", "request": ""},
+           "vlan_restore": {"revision": "", "request": ""},
            "vlan_switch": {"previous": "", "revision": "", "request": ""},
            "vlan_prepare": {"network": "", "bridge": "", "vid": "", "gateway": "", "passwall": "", "revision": ""},
            "assist": {},
@@ -30,7 +31,7 @@ if (__name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "call"
         sys.exit(0)
 
 if (__name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "call"
-        and sys.argv[2] in ("vlan_apply", "vlan_switch", "vlan_progress")):
+        and sys.argv[2] in ("vlan_apply", "vlan_switch", "vlan_restore", "vlan_progress")):
     sys.path.insert(0, "/usr/lib/be14-ucg")
     try:
         import vlan_apply
