@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-eip197
 PKG_VERSION:=1.0
-PKG_RELEASE:=43
+PKG_RELEASE:=45
 PKG_LICENSE:=GPL-2.0-only
 PKG_BUILD_DEPENDS:=mtk-rate-history
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root $(CURDIR)/src

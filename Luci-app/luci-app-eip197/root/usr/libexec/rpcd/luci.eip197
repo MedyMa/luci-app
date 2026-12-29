@@ -490,9 +490,28 @@ def check_core(family=None):
         return dict(ok=False, error='unavailable')
 
 
-def compatible_core(missing=None):
+def boot_probe():
+    # Share two retries across the whole restore under the 45s restore
+    # watchdog. Retry the read only, never module loading or publication.
+    delays = iter((1, 2))
+
+    def probe(*args):
+        while True:
+            result = check_core(*args)
+            if result.get('ok') or result.get('error') not in (
+                    'absent', 'busy', 'timeout', 'changed', 'unavailable'):
+                return result
+            delay = next(delays, None)
+            if delay is None:
+                return result
+            time.sleep(delay)
+
+    return probe
+
+
+def compatible_core(missing=None, probe=None):
     # Apply the same bounded, race-checked decision as the manual inspection.
-    core = check_core()
+    core = (probe or check_core)()
     if not core.get('ok') or core['hits']['tcp'] != core['total']:
         return False
     if missing is not None:
@@ -508,14 +527,14 @@ def hardware_ready(state, *, tx, rx):
             (not rx or state.get('tls_rx_registered') == '1'))
 
 
-def tx(mode, boot=False, missing=None):
+def tx(mode, boot=False, missing=None, probe=None):
     if mode in ('ktls', 'eip'):
         state = status(diagnostics=mode == 'eip')
         if 'tx_sw' not in state:
             return 'tls'
         if mode == 'eip' and not hardware_ready(state, tx=True, rx=False):
             return 'health'
-    if mode != 'native' and not compatible_core(missing if mode == 'eip' else None):
+    if mode != 'native' and not compatible_core(missing if mode == 'eip' else None, probe):
         return 'core'
     # Scanning installed and running cores can take seconds. Revalidate the
     # same driver lifetime and the required direction before publishing.
@@ -573,12 +592,13 @@ def pair_stats(key='mihomo'):
             for kind, base in zip(('tcp', 'ws', 'grpc', 'vision'), range(0, 256, 64))}
 
 
-def check_rx_policy(mode, family=None):
+def check_rx_policy(mode, family=None, probe=None):
     transmit = 'both' in mode.split()
     state = status()
     if not hardware_ready(state, tx=transmit, rx=True):
         return 'health'
-    core = check_core(family) if family else check_core()
+    inspect_core = probe or check_core
+    core = inspect_core(family) if family else inspect_core()
     if not core.get('ok') or core.get('matched' if family else 'vision') != core['total']:
         return family + '_core' if family else 'core'
     current = status()
@@ -587,12 +607,12 @@ def check_rx_policy(mode, family=None):
     return ''
 
 
-def set_pair(mode, boot=False, key='mihomo'):
+def set_pair(mode, boot=False, key='mihomo', probe=None):
     path = XR_POLICY if key == 'xray' else MI_POLICY
     if mode not in PAIR_MODES:
         return 'invalid'
     if mode != 'off off':
-        error = check_rx_policy(mode, key)
+        error = check_rx_policy(mode, key, probe)
         if error:
             return error
     previous = pair_mode(key)
@@ -606,11 +626,11 @@ def set_pair(mode, boot=False, key='mihomo'):
     return ''
 
 
-def vision(mode, boot=False):
+def vision(mode, boot=False, probe=None):
     if mode not in VISION_MODES:
         return 'invalid'
     if mode != 'off':
-        error = check_rx_policy(mode)
+        error = check_rx_policy(mode, probe=probe)
         if error:
             return error
     previous = vision_mode()
@@ -646,18 +666,19 @@ def restore():
     error = apply(mode, mode == 'auto', boot=True)
     if policy == 'eip' and (error or mode != 'auto'):
         return error
-    tx_error = tx(policy, boot=True)
+    probe = boot_probe()
+    tx_error = tx(policy, boot=True, probe=probe)
     vision_error = ''
     if not error and mode == 'auto':
         selected = vision_preference()
         if selected != 'off':
-            vision_error = vision(selected, boot=True)
+            vision_error = vision(selected, boot=True, probe=probe)
     core_error = ''
     if not error and mode == 'auto':
         for key in ('mihomo', 'xray'):
             selected = vision_preference(key=key)
             if selected != 'off off':
-                result = set_pair(selected, boot=True, key=key)
+                result = set_pair(selected, boot=True, key=key, probe=probe)
                 core_error = core_error or result
     return error or tx_error or vision_error or core_error
 
