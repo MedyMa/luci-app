@@ -647,7 +647,7 @@
 
 .uf-vlan, .uf-vlan-fields, .uf-vlan-fields > .uf-field { min-width: 0; }
 .uf-vlan { padding-block: 4px; overflow-wrap: anywhere; }
-.uf-vlan-title, .uf-vlan-policy { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.uf-vlan-title { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .uf-settings .uf-vlan-title small { font-size: var(--uf-caption-size); text-align: end; }
 .uf-vlan-title small::before {
 	content: ""; display: inline-block; width: 7px; height: 7px; margin-inline-end: 7px;
@@ -690,32 +690,11 @@
 .uf-vlan-gateway { position: relative; direction: ltr; min-width: 0; }
 .uf-settings .uf-vlan-gateway input.cbi-input-text { padding-right: 2.5rem; }
 .uf-vlan-gateway span { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--uf-muted); font-size: var(--uf-meta-size); }
-.uf-vlan-policy {
-	grid-column: 1 / -1; margin: 4px 0 0; padding-top: 14px; border-top: 1px solid var(--uf-line);
-	cursor: pointer; font-weight: 600;
+.uf-vlan > .uf-check-field {
+	margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--uf-line);
 }
-.uf-settings .uf-vlan-policy input[type=checkbox] {
-	appearance: none; display: block; position: relative; inset: auto; flex: none; box-sizing: border-box;
-	cursor: pointer; width: 38px; height: 22px; padding: 3px; margin: 0; border: 0; border-radius: 20px;
-	background: color-mix(in srgb, var(--uf-muted) 58%, var(--uf-paper)); box-shadow: none;
-}
-.uf-settings .uf-vlan-policy input[type=checkbox]:checked { background: var(--uf-accent); }
-.uf-settings .uf-vlan-policy input[type=checkbox]::before { content: none; }
-.uf-settings .uf-vlan-policy input[type=checkbox]::after {
-	content: ""; position: static; display: block; width: 16px; height: 16px; margin: 0;
-	background: white; border: 0; border-radius: 50%; transform: none;
-}
-.uf-settings .uf-vlan-policy input[type=checkbox]:checked::after { margin-inline-start: auto; }
 .uf-settings .uf-vlan-fields input:focus-visible { outline: 2px solid var(--uf-focus); outline-offset: 2px; }
 .uf-vlan-fields:disabled { opacity: .72; }
-.uf-vlan-fields > small { grid-column: 1 / -1; margin: -7px 0 0; }
-.uf-settings .uf-vlan > small.uf-vlan-note:not(:empty) {
-	display: flex; align-items: center; gap: 7px; margin: 14px 0 0; font-size: var(--uf-caption-size);
-}
-.uf-vlan-note::before {
-	content: "i"; flex: none; width: 14px; height: 14px; text-align: center; font: bold 12px/14px Georgia, serif;
-	border: 1px solid; border-radius: 50%;
-}
 .uf-settings .uf-vlan > small[role=status]:not(:empty) { margin: 10px 0 0; }
 .uf-settings .uf-vlan .uf-vlan-result { color: var(--uf-accent-ink); }
 .uf-settings-dialog:has(#uf-settings-vlan:not([hidden])) > .right:has(> .btn) {
@@ -741,7 +720,5 @@
 	.uf-vlan-end .uf-icon { display: none; }
 }
 @media (forced-colors: active) {
-	.uf-settings .uf-vlan-policy input[type=checkbox] { appearance: auto; }
-	.uf-settings .uf-vlan-policy input[type=checkbox]::after { content: none; }
 	.uf-vlan-path i { border-top: 1px solid; }
 }

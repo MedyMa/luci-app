@@ -34,8 +34,8 @@ msgstr "PassWall 透明分流"
 msgid "Bridge path"
 msgstr "桥接路径"
 
-msgid "Only the bridge configuration is saved. Networking is not reloaded and the main Wi-Fi stays connected."
-msgstr "仅保存桥接配置，不重载网络或切换主 Wi-Fi。"
+msgid "The bridge is applied and checked automatically. Moving the main Wi-Fi requires separate confirmation."
+msgstr "自动应用并验证网桥。切换主 Wi-Fi 需要另行确认。"
 
 msgid "The bridge requests service addresses and keeps the management route. Traffic may go directly upstream while PassWall or its rules are unavailable."
 msgstr "网桥将申请服务地址并保留管理路由。PassWall 或规则未就绪时，流量可能直连上游。"
@@ -58,33 +58,6 @@ msgstr "策略已就绪"
 msgid "Pending activation"
 msgstr "待生效"
 
-msgid "PassWall is not ready. Traffic is going directly to the gateway. Check the bridge log."
-msgstr "PassWall 尚未就绪，流量当前直连上游网关。请检查网桥日志。"
-
-msgid "Profile saved. The running network or policy does not match it yet."
-msgstr "配置已保存，当前网络或分流策略尚未与配置一致。"
-
-msgid "%d main AP ports"
-msgstr "主无线端口 %d 个"
-
-msgid "PassWall policy · IPv4 and IPv6"
-msgstr "PassWall 分流 · IPv4 和 IPv6"
-
-msgid "PassWall policy · IPv4"
-msgstr "PassWall 分流 · IPv4"
-
-msgid "Direct bridge"
-msgstr "直连桥接"
-
-msgid "PPE learning allowed"
-msgstr "已允许 PPE 学习"
-
-msgid "Software bridge"
-msgstr "软件桥接"
-
-msgid "E7 Inform sent %ds ago · %d wireless links · %d IPv4 addresses · %d scores (%d new). Check client assignment in UniFi Network."
-msgstr "E7 在 %d 秒前上报了 %d 条无线链路、%d 个 IPv4 地址和 %d 个评分（其中 %d 个为新测量）。请在 UniFi Network 核对终端归属。"
-
 msgid "Bridge service unavailable or access denied."
 msgstr "桥接服务不可用或权限不足。"
 
@@ -102,6 +75,63 @@ msgstr "VLAN ID 的范围为 2 到 4094。"
 
 msgid "Enter a valid gateway host address in a /24 subnet."
 msgstr "请输入 /24 子网内有效的网关地址。"
+
+msgid "Applying the bridge and checking DHCP, gateway and DNS…"
+msgstr "正在应用网桥并检查 DHCP、网关和 DNS…"
+
+msgid "Bridge ready. Wi-Fi bindings were left unchanged."
+msgstr "网桥已就绪，主 Wi-Fi 仍连接原网络。"
+
+msgid "Switch main Wi-Fi"
+msgstr "切换主 Wi-Fi"
+
+msgid "Switch Wi-Fi"
+msgstr "确认切换"
+
+msgid "Move all three main Wi-Fi bands from LAN to %s now? Wi-Fi and this session may disconnect for several minutes. Clients will need a new IP address. Cancel keeps the bridge active and Wi-Fi on LAN."
+msgstr "现在要将三频主 Wi-Fi 从 LAN 切换到 %s 吗？无线和当前管理连接可能中断数分钟，终端需要重新获取 IP 地址。取消将保留已生效的网桥，主 Wi-Fi 继续使用 LAN。"
+
+msgid "Switching the main Wi-Fi bands and verifying reconnection…"
+msgstr "正在切换三频主 Wi-Fi 并检查重连…"
+
+msgid "All three main Wi-Fi bands are now on %s."
+msgstr "三频主 Wi-Fi 已切换到 %s。"
+
+msgid "Rolled back. %s"
+msgstr "已回滚。%s"
+
+msgid "The LAN address or default route could not be verified."
+msgstr "未能确认 LAN 管理地址或默认路由。"
+
+msgid "The tagged uplink or bridge did not become ready."
+msgstr "VLAN 上联或网桥未就绪。"
+
+msgid "The isolated VLAN check could not run."
+msgstr "无法启动隔离的 VLAN 检测。"
+
+msgid "Check the VLAN tag, DHCP range and upstream gateway."
+msgstr "请检查 VLAN 标签、DHCP 地址池和上游网关。"
+
+msgid "The VLAN gateway did not respond."
+msgstr "VLAN 网关未响应。"
+
+msgid "The DNS servers supplied by DHCP did not respond."
+msgstr "DHCP 下发的 DNS 服务器未正常响应。"
+
+msgid "Check PassWall, its nftables rules and the bridge service address."
+msgstr "请检查 PassWall 是否运行、nftables 规则和网桥服务地址。"
+
+msgid "The bridge is ready. A managed MLO group prevents automatic Wi-Fi switching."
+msgstr "网桥已就绪。当前存在受管 MLO 分组，已保留原无线绑定。"
+
+msgid "The three main APs or their client connections could not be verified."
+msgstr "未能确认三频主 Wi-Fi 或终端重连状态。"
+
+msgid "The running network did not match the requested configuration."
+msgstr "实际网络状态与目标配置不符。"
+
+msgid "Rollback could not be verified. Check the network and bridge logs."
+msgstr "未能确认回滚结果，请检查网络和网桥日志。"
 
 msgid "Saving bridge configuration…"
 msgstr "正在保存网桥配置…"

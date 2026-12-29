@@ -13,18 +13,19 @@ const directProgress = rpc.declare({ object: 'luci.unifi', method: 'direct_progr
 const setModel = rpc.declare({ object: 'luci.unifi', method: 'set_model', nobatch: true, params: ['mac', 'previous', 'model', 'revision'], expect: { '': {} } });
 const bands = { ng: '2.4 GHz', na: '5 GHz', '6e': '6 GHz' };
 const unknown = '—';
+const firstPaintLimit = 3000;
 
 let stylesheetReady;
 function loadStylesheet() {
 	if (!stylesheetReady) {
-		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r86' });
+		const link = E('link', { rel: 'stylesheet', href: L.resource('view/unifi/style.css') + '?v=2.0-r93' });
 		stylesheetReady = new Promise(resolve => {
 			const timer = setTimeout(() => {
 				link.onload = link.onerror = null;
 				link.remove();
 				stylesheetReady = null;
 				resolve();
-			}, 3000);
+			}, firstPaintLimit);
 			link.onload = () => { clearTimeout(timer); resolve(); };
 			link.onerror = () => {
 				clearTimeout(timer);
@@ -326,18 +327,17 @@ function summaryCard(reload, openSettings) {
 	const node = E('section', { 'class': 'uf-card uf-hero uf-summary' }, [mast, metrics]);
 
 	return { node, loading() {
-		caption.textContent = _('Loading…');
 		metrics.setAttribute('aria-busy', 'true');
 	}, update(d, stale, sampledAt) {
-		const message = d ? subtitle(d) + (stale ? ' · ' + _('Last successful local snapshot') + ' ' + new Date(sampledAt).toLocaleTimeString() : '') : _('Unable to read the UniFi agent.');
+		const message = d ? subtitle(d) + (stale ? ' · ' + new Date(sampledAt).toLocaleTimeString() : '') : _('Access point management');
+		if (stale) caption.setAttribute('aria-label', _('Last successful local snapshot') + ' ' + message);
+		else caption.removeAttribute('aria-label');
 		if (caption.textContent !== message) caption.textContent = message;
 		metrics.removeAttribute('aria-busy');
 		if (settings) settings.disabled = !reload.hasSettings();
-		if (!d) return;
-		if (d.radio_error) caption.textContent = message + ' · ' + _('Radio data unavailable');
-		const aps = d.radio_error || d.radios.some(r => r.incomplete_associations || r.up == null) ? [] : d.radios.flatMap(r => r.aps);
-		setMetric(total, d.total);
-		setMetric(speed, rate(d.uplink));
+		const aps = !d || d.radio_error || d.radios.some(r => r.incomplete_associations || r.up == null) ? [] : d.radios.flatMap(r => r.aps);
+		setMetric(total, d?.radio_error ? unknown : d?.total);
+		setMetric(speed, rate(d?.uplink));
 		setMetric(rx, traffic(aps, 'rx'));
 		setMetric(tx, traffic(aps, 'tx'));
 	} };
@@ -414,8 +414,12 @@ function confirmRecovery(d, reload) {
 }
 
 function topology(d, stale, reload) {
+	if (!d) return E('section', { 'class': 'uf-card uf-topology' }, [
+		div('uf-card-head', [E('h3', {}, t(_('Network topology')))]),
+		div('uf-graph', [topologyNode('controller', _('Controller')), div('uf-edge'), topologyNode('radio', 'BPI-R4 · BE14')])
+	]);
 	const port = d.uplink?.name;
-	const [status, tone] = stale ? [_('Refresh failed · showing last data'), 'warn'] : connection(d);
+	const [status, tone] = stale ? [unknown, ''] : connection(d);
 	const online = tone === 'ok' && d.uplink?.up !== false;
 	const linkRate = d.uplink?.up === false ? _('Down') : rate(d.uplink);
 	const connectionLabel = port ? [port, linkRate].filter(x => x !== unknown).join(' · ') : _('Inform');
@@ -444,7 +448,8 @@ function topology(d, stale, reload) {
 }
 
 function distribution(d, active, select, current) {
-	const radio = new Map(d.radios.map(r => [r.band, r]));
+	const radios = d?.radios || [];
+	const radio = new Map(radios.map(r => [r.band, r]));
 	const keys = Object.keys(bands);
 	const complete = keys.every(k => Number.isInteger(radio.get(k)?.links) && radio.get(k).links >= 0);
 	const count = complete ? keys.reduce((sum, k) => sum + radio.get(k).links, 0) : null;
@@ -453,7 +458,7 @@ function distribution(d, active, select, current) {
 	const legend = Object.entries(bands).map(([key, title]) => {
 		const r = radio.get(key);
 		const aps = r?.aps || [];
-		const channel = r?.up == null ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
+		const channel = !d ? unknown : r?.up == null ? _('Unavailable') : !r.up ? _('Radio down') : r.channel;
 		const width = r?.up && (operatingWidth(r) || (r.configured && _('Configured %s').format(r.configured)));
 		const share = count ? r.links / count : 0;
 		if (share > 0) {
@@ -461,7 +466,7 @@ function distribution(d, active, select, current) {
 			used += r.links;
 			arcs.push('var(--uf-band-' + key + ') ' + (100 * start / count) + '% ' + (100 * used / count) + '%');
 		}
-		return E('button', { type: 'button', 'class': 'uf-legend-row', 'data-band': key,
+		return E('button', { type: 'button', 'class': 'uf-legend-row', 'data-band': key, ...(!d ? { disabled: 'disabled' } : {}),
 			'aria-pressed': String(active === key), click: () => select(key) }, [
 			E('span', { 'class': 'uf-band-id' }, [
 				E('strong', { 'class': 'uf-band-name' }, [E('i', { 'aria-hidden': 'true' }), t(title)]),
@@ -484,9 +489,9 @@ function distribution(d, active, select, current) {
 			style: arcs.length ? 'background-image:conic-gradient(' + arcs.join(',') + ')' : '' }),
 		div('uf-ring-value', [E('b', {}, t(count)), E('small', {}, t(_('Radio links')))])
 	]);
-	const apCount = d.radios.reduce((n, r) => n + r.aps.length, 0);
-	const caption = !d.radio_error && keys.every(k => typeof radio.get(k)?.up === 'boolean' && !radio.get(k).incomplete_associations)
-		? _('%s / 3 radios up').format(d.radios.filter(r => r.up).length) + ' · ' +
+	const apCount = radios.reduce((n, r) => n + r.aps.length, 0);
+	const caption = !d ? unknown : !d.radio_error && keys.every(k => typeof radio.get(k)?.up === 'boolean' && !radio.get(k).incomplete_associations)
+		? _('%s / 3 radios up').format(radios.filter(r => r.up).length) + ' · ' +
 			N_(apCount, '%d AP interface', '%d AP interfaces').format(apCount)
 		: _('Unavailable');
 	if (current) {
@@ -494,6 +499,7 @@ function distribution(d, active, select, current) {
 		const previous = current.querySelector('.uf-ring');
 		if (!previous.isEqualNode(ring)) previous.replaceWith(ring);
 		current.querySelectorAll('.uf-legend-row').forEach((row, i) => {
+			row.disabled = !d;
 			row.setAttribute('aria-pressed', legend[i].getAttribute('aria-pressed'));
 			if (!row.isEqualNode(legend[i])) row.replaceChildren(...legend[i].childNodes);
 		});
@@ -612,10 +618,6 @@ function settingsTitle(title, device) {
 	]);
 }
 
-function helpLine(message) {
-	return E('p', {}, t(message));
-}
-
 function closeSettingsHelp(scope) {
 	const trigger = scope.querySelector('.uf-help-trigger[aria-expanded="true"]');
 	if (!trigger) return;
@@ -624,6 +626,39 @@ function closeSettingsHelp(scope) {
 	body.hidden = true;
 	delete body.dataset.side;
 	delete body.dataset.preview;
+}
+
+function settingsCategories(items, error) {
+	const buttons = items.map(({ key, label }) => E('button', { type: 'button', id: 'uf-category-' + key,
+		'aria-controls': 'uf-settings-' + key, click: () => select(key) }, t(label)));
+	const nav = E('nav', { 'class': 'uf-settings-nav', 'aria-label': _('Settings categories') }, buttons);
+	const panels = items.map(({ key, sections }) => E('section', { id: 'uf-settings-' + key,
+		'class': 'uf-settings-panel', 'aria-labelledby': 'uf-category-' + key }, sections));
+	const content = div('uf-settings-content', [...panels, error]);
+	const form = E('fieldset', { 'class': 'uf-settings uf-settings-layout' }, [nav, content]);
+	form.addEventListener('input', () => { error.textContent = ''; });
+	let current;
+	function select(key) {
+		if (current === key) return;
+		closeSettingsHelp(form);
+		current = key;
+		form.dispatchEvent(new CustomEvent('uf-category', { detail: key }));
+		error.textContent = '';
+		items.forEach((item, i) => {
+			const active = item.key === key;
+			panels[i].hidden = !active;
+			if (active) buttons[i].setAttribute('aria-current', 'page');
+			else buttons[i].removeAttribute('aria-current');
+			if (active && item.onShow) item.onShow();
+		});
+		content.scrollTop = 0;
+	}
+	select(items[0].key);
+	return { form, select };
+}
+
+function helpLine(message) {
+	return E('p', {}, t(message));
 }
 
 function settingsHelp(id, title, notes) {
@@ -713,6 +748,20 @@ function settingsField(id, title, control, notes) {
 	return div('uf-field', [caption, control, error, ...(help ? [help.body] : [])]);
 }
 
+function settingsCheck(id, title, toggle, notes) {
+	const help = settingsHelp(id, title, notes);
+	toggle.setAttribute('aria-describedby', help.body.id);
+	return div('uf-check-field', [div('uf-form-caption', [
+		E('label', { 'class': 'uf-check' }, [toggle, t(title)]), help.trigger]), help.body]);
+}
+
+function assistSetting(toggle) {
+	return settingsCheck('npu-assist', _('NPU-assisted traffic statistics'), toggle, [
+		helpLine(_('The R4 uses PPE samples and verified NPU calculations. Traffic identifies applications locally.')),
+		helpLine(_('Includes wired clients. Does not send application usage to the UCG or change routing.'))
+	]);
+}
+
 function invalidField(control, message) {
 	control.setAttribute('aria-invalid', 'true');
 	control.closest('.uf-field, .uf-bands').querySelector('.uf-error').textContent = message;
@@ -790,10 +839,10 @@ function showSaveDialog(title, apply, form, error, submit, reload, { back = ui.h
 		}
 	});
 	const actions = vlan ? vlan.actions : [];
-	if (vlan) vlan.bind(form, cancel);
+	if (vlan) vlan.bind(form, cancel, openForm);
 	const buttons = div('right', [cancel, t(' '), save, ...actions]);
 	form.addEventListener('uf-category', ev => {
-		// Bridge configuration has a separate, non-disruptive save operation.
+		// Bridge changes use a separate transaction and explicit Wi-Fi confirmation.
 		save.hidden = ev.detail === 'vlan';
 		actions.forEach(button => { button.hidden = !save.hidden; });
 	});
@@ -1229,6 +1278,7 @@ function detailPanel(change, clear, reload) {
 		strip.style.setProperty('--uf-tab-index', index);
 		buttons.forEach((button, i) => {
 			const active = i === index;
+			button.disabled = !d;
 			button.setAttribute('aria-selected', String(active));
 			button.tabIndex = active ? 0 : -1;
 			bodies[i].hidden = !active;
@@ -1237,6 +1287,7 @@ function detailPanel(change, clear, reload) {
 		filter.hidden = tab !== 'clients' || !band;
 		if (!filter.hidden) filter.textContent = bands[band] + ' ×';
 		const body = bodies[index];
+		if (!d) return;
 		const next = tab === 'device' ? devices(d) : tab === 'radios' ? radiosPanel(d) : clientsPanel(d, band, reload, stale);
 		if (!body.firstElementChild?.isEqualNode(next)) body.replaceChildren(next);
 	} };
@@ -1267,46 +1318,6 @@ function keepReadingPosition(detail, visuals, draw, switching) {
 	draw();
 	const shift = anchor.getBoundingClientRect().top - wanted;
 	if (scrolled && Math.abs(shift) > 1) scroll.scrollTop += shift;
-}
-
-function settingsCategories(items, error) {
-	const buttons = items.map(({ key, label }) => E('button', { type: 'button', id: 'uf-category-' + key,
-		'aria-controls': 'uf-settings-' + key, click: () => select(key) }, t(label)));
-	const nav = E('nav', { 'class': 'uf-settings-nav', 'aria-label': _('Settings categories') }, buttons);
-	const panels = items.map(({ key, sections }) => E('section', { id: 'uf-settings-' + key,
-		'class': 'uf-settings-panel', 'aria-labelledby': 'uf-category-' + key }, sections));
-	const content = div('uf-settings-content', [...panels, error]);
-	const form = E('fieldset', { 'class': 'uf-settings uf-settings-layout' }, [nav, content]);
-	form.addEventListener('input', () => { error.textContent = ''; });
-	let current;
-	function select(key) {
-		if (current === key) return;
-		closeSettingsHelp(form);
-		current = key;
-		form.dispatchEvent(new CustomEvent('uf-category', { detail: key }));
-		error.textContent = '';
-		items.forEach((item, i) => {
-			const active = item.key === key;
-			panels[i].hidden = !active;
-			if (active) buttons[i].setAttribute('aria-current', 'page');
-			else buttons[i].removeAttribute('aria-current');
-			if (active && item.onShow) item.onShow();
-		});
-		content.scrollTop = 0;
-	}
-	select(items[0].key);
-	return { form, select };
-}
-
-function assistSetting(toggle) {
-	const title = _('NPU-assisted traffic statistics');
-	const help = settingsHelp('npu-assist', title, [
-		helpLine(_('The R4 uses PPE samples and verified NPU calculations. Traffic identifies applications locally.')),
-		helpLine(_('Includes wired clients. Does not send application usage to the UCG or change routing.'))
-	]);
-	toggle.setAttribute('aria-describedby', help.body.id);
-	return div('uf-check-field', [div('uf-form-caption', [
-		E('label', { 'class': 'uf-check' }, [toggle, t(title)]), help.trigger]), help.body]);
 }
 
 function localWifiSettings(reload, back, assist) {
@@ -1448,23 +1459,20 @@ async function showDirectWifi(back, reload) {
 	}, reload, { back, minWait: 90, layout: 'uf-direct-dialog', valid });
 }
 
-function vlanBridgeSettings(report, valid) {
+function vlanBridgeSettings(valid) {
 	const panel = div('uf-vlan', []);
 	const refresh = btn(_('Reload settings'), 'btn cbi-button', () => read());
 	const generate = btn(_('Generate configuration'), 'btn cbi-button cbi-button-apply important', () => submit());
 	const writable = L.hasViewPermission() !== false;
 	const actions = writable ? [refresh, generate] : [refresh];
-	const opened = Date.now();
 	const fields = {};
 	const badge = E('small', { role: 'status' });
 	const upstream = E('span'), target = E('span');
-	const info = E('small'), receipt = E('small');
-	const hint = E('small', { id: 'uf-vlan-hint' });
+	const hint = E('p');
 	const feedback = E('small', { role: 'status' });
 	const form = E('fieldset', { 'class': 'uf-vlan-fields' });
-	const passwall = E('input', { type: 'checkbox', role: 'switch', id: 'uf-vlan-passwall',
-		'aria-describedby': 'uf-vlan-hint' });
-	let saved, container, cancel, started = false, busy = false;
+	const passwall = E('input', { type: 'checkbox', role: 'switch', id: 'uf-vlan-passwall' });
+	let saved, container, cancel, reopen, started = false, busy = false;
 	const status = rpc.declare({ object: 'luci.unifi', method: 'vlan_status', nobatch: true, expect: { '': {} } });
 	const prepare = rpc.declare({ object: 'luci.unifi', method: 'vlan_prepare', nobatch: true, expect: { '': {} },
 		params: ['network', 'bridge', 'vid', 'gateway', 'passwall', 'revision'] });
@@ -1482,23 +1490,20 @@ function vlanBridgeSettings(report, valid) {
 	const network = field('network', _('Logical network'), 12);
 	const vid = field('vid', _('VLAN ID'), 4, 'numeric');
 	const gateway = field('gateway', _('Upstream gateway'), 15, 'decimal');
-	form.appendChild(E('label', { 'class': 'uf-vlan-policy', 'for': 'uf-vlan-passwall' },
-		[t(_('PassWall transparent proxy')), passwall]));
-	form.appendChild(hint);
 	panel.appendChild(div('uf-group-head uf-vlan-title', [E('h5', {}, t(_('Bridge path'))), badge]));
 	panel.appendChild(div('uf-vlan-path', [
 		div('uf-vlan-end', [icon('vlan-port'), upstream]), E('i', { 'aria-hidden': 'true' }),
 		div('uf-vlan-end', [icon('vlan-ap'), target])
 	]));
-	panel.appendChild(info);
-	panel.appendChild(receipt);
 	panel.appendChild(form);
-	panel.appendChild(E('small', { 'class': 'uf-vlan-note' }, t(_('Only the bridge configuration is saved. Networking is not reloaded and the main Wi-Fi stays connected.'))));
+	panel.appendChild(settingsCheck('vlan-passwall', _('PassWall transparent proxy'), passwall, [
+		hint, helpLine(_('The bridge is applied and checked automatically. Moving the main Wi-Fi requires separate confirmation.'))
+	]));
 	panel.appendChild(feedback);
 	actions.forEach(button => { button.hidden = true; });
 	function lock(value, writing = false) {
 		busy = refresh.disabled = value;
-		form.disabled = generate.disabled = value || !writable || !saved;
+		form.disabled = passwall.disabled = generate.disabled = value || !writable || !saved;
 		if (writing) container.disabled = cancel.disabled = value;
 	}
 	function message(text, failed = false) {
@@ -1526,19 +1531,6 @@ function vlanBridgeSettings(report, valid) {
 		badge.textContent = !saved ? _('Unavailable') : edited ? _('Unsaved changes') : !live ? _('Not enabled') :
 			saved.fallback ? _('Direct fallback') : saved.ready ? _('Policy ready') : _('Pending activation');
 		badge.className = live && saved.fallback ? 'uf-vlan-warn' : live && saved.ready ? 'uf-vlan-ready' : '';
-		info.hidden = !live;
-		if (live) info.textContent = saved.fallback ? _('PassWall is not ready. Traffic is going directly to the gateway. Check the bridge log.') :
-			!saved.ready ? _('Profile saved. The running network or policy does not match it yet.') :
-			[_('%d main AP ports').format(saved.ap_ports), saved.passwall ? (saved.proxy6 ? _('PassWall policy · IPv4 and IPv6') :
-				_('PassWall policy · IPv4')) : _('Direct bridge'), saved.offload_enabled ? _('PPE learning allowed') : _('Software bridge')].join(' · ');
-		// An agent receipt only describes the matching local snapshot, never controller adoption.
-		const age = report && report.age + Math.floor((Date.now() - opened) / 1000);
-		receipt.hidden = !(live && saved.ready && report && report.bridge === saved.bridge && report.network === saved.network &&
-			report.vid === +saved.vid && report.age >= 0 && age >= 0 && age < 120 &&
-			['associated', 'addresses', 'scored', 'fresh'].every(k => Number.isInteger(report[k]) && report[k] >= 0));
-		if (!receipt.hidden) receipt.textContent = _(
-			'E7 Inform sent %ds ago · %d wireless links · %d IPv4 addresses · %d scores (%d new). Check client assignment in UniFi Network.'
-		).format(age, report.associated, report.addresses, report.scored, report.fresh);
 	}
 	function display(data) {
 		if (!data || data.error || !data.revision || Object.keys(fields).some(k => typeof data[k] !== 'string') ||
@@ -1569,6 +1561,93 @@ function vlanBridgeSettings(report, valid) {
 		message(error, true);
 		input.focus();
 	}
+	function confirmSwitch(name) {
+		// LuCI owns a single modal. Restore the same form, including unsaved
+		// settings on the other tabs, before resuming the transaction.
+		return new Promise(resolve => {
+			let finished = false;
+			function finish(approved) {
+				if (finished || !stay.isConnected) return;
+				finished = true;
+				reopen();
+				resolve(approved);
+			}
+			const stay = btn(_('Cancel'), 'btn cbi-button', () => finish(false));
+			const move = btn(_('Switch Wi-Fi'), 'btn cbi-button cbi-button-apply important', () => finish(true));
+			ui.showModal(settingsTitle(_('Switch main Wi-Fi')), [
+				helpLine(_('Move all three main Wi-Fi bands from LAN to %s now? Wi-Fi and this session may disconnect for several minutes. Clients will need a new IP address. Cancel keeps the bridge active and Wi-Fi on LAN.').format(name)),
+				div('right', [stay, t(' '), move])
+			]);
+			function onKey(ev) {
+				if (ev.key === 'Escape') {
+					ev.preventDefault();
+					ev.stopPropagation();
+					finish(false);
+				}
+			}
+			for (const action of [stay, move]) action.addEventListener('keydown', onKey);
+			stay.focus();
+		});
+	}
+	async function activate() {
+		const call = (method, params) => rpc.declare({
+			object: 'luci.unifi', method, params, nobatch: true, expect: { '': {} }
+		});
+		const progress = call('vlan_progress', ['request']);
+		const errors = {
+			conflict: _('The configuration changed. Reload settings before saving.'),
+			busy: _('Another bridge change is in progress.'),
+			rejected: _('Could not generate configuration. Check for network or port conflicts.'),
+			management: _('The LAN address or default route could not be verified.'),
+			bridge: _('The tagged uplink or bridge did not become ready.'),
+			probe: _('The isolated VLAN check could not run.'),
+			dhcp: _('Check the VLAN tag, DHCP range and upstream gateway.'),
+			gateway: _('The VLAN gateway did not respond.'),
+			dns: _('The DNS servers supplied by DHCP did not respond.'),
+			policy: _('Check PassWall, its nftables rules and the bridge service address.'),
+			mlo: _('The bridge is ready. A managed MLO group prevents automatic Wi-Fi switching.'),
+			wireless: _('The three main APs or their client connections could not be verified.'),
+			readback: _('The running network did not match the requested configuration.'),
+			restore: _('Rollback could not be verified. Check the network and bridge logs.'),
+			unavailable: _('Bridge service unavailable or access denied.')
+		};
+		async function transaction(method, params, args) {
+			const request = Array.from(window.crypto.getRandomValues(new Uint8Array(12)),
+				b => b.toString(16).padStart(2, '0')).join('');
+			const deadline = Date.now() + (method === 'vlan_switch' ? 365000 : 190000);
+			// A lost HTTP reply may mean netifd has already applied the change.
+			// Poll the same request, never submit another write on timeout.
+			let reply = await call(method, params.concat('request'))(...args, request).catch(() => null);
+			while ((!reply || reply.state === 'working') && Date.now() < deadline) {
+				await new Promise(resolve => window.setTimeout(resolve, 2000));
+				reply = await progress(request).catch(() => null);
+			}
+			if (!reply || reply.state === 'working') throw new Error();
+			if (reply.state !== 'done') {
+				try { display(await status()); }
+				catch (_) { saved = null; preview(); }
+				const detail = errors[reply.error] || _('Unable to confirm the change. Reload settings to check before retrying.');
+				message(reply.restored ? _('Rolled back. %s').format(detail) : detail, true);
+				return null;
+			}
+			display(await status());
+			if (!saved.ready || saved.fallback || saved.revision !== reply.revision) throw new Error();
+			return request;
+		}
+
+		message(_('Applying the bridge and checking DHCP, gateway and DNS…'));
+		const previous = await transaction('vlan_apply', ['network', 'bridge', 'vid', 'gateway', 'passwall', 'revision'],
+			[network.value, bridge.value, vid.value, gateway.value, passwall.checked ? '1' : '0', saved.revision]);
+		if (!previous) return;
+		message(_('Bridge ready. Wi-Fi bindings were left unchanged.'));
+		if (saved.ap_ports !== 0 || !valid() || !panel.isConnected || generate.hidden) return;
+		message('');
+		if (!await confirmSwitch(saved.network)) return;
+		if (!valid() || !panel.isConnected || generate.hidden) return;
+		message(_('Switching the main Wi-Fi bands and verifying reconnection…'));
+		if (await transaction('vlan_switch', ['previous', 'revision'], [previous, saved.revision]))
+			message(_('All three main Wi-Fi bands are now on %s.').format(saved.network));
+	}
 	async function submit() {
 		if (busy || !saved || !writable || generate.hidden || container.disabled) return;
 		if (!valid()) return message(_('Client or settings changed. Close and refresh before retrying.'), true);
@@ -1583,8 +1662,13 @@ function vlanBridgeSettings(report, valid) {
 		if (!validTag()) return invalid(vid, _('Enter a VLAN ID from 2 to 4094.'));
 		if (!validGateway()) return invalid(gateway, _('Enter a valid gateway host address in a /24 subnet.'));
 		lock(true, true);
-		message(_('Saving bridge configuration…'));
 		try {
+			if (saved.auto_apply) {
+				await activate();
+				return;
+			}
+			// Older adapters support only the original save operation.
+			message(_('Saving bridge configuration…'));
 			const data = await prepare(network.value, bridge.value, vid.value, gateway.value,
 				passwall.checked ? '1' : '0', saved.revision);
 			if (data.error) {
@@ -1601,7 +1685,6 @@ function vlanBridgeSettings(report, valid) {
 				message((messages[data.error] || _('Check the bridge settings.')) + (data.detail ? ' ' + data.detail : ''), true);
 				return;
 			}
-			report = null;
 			display(data);
 			message(_('Saved. Apply the network during a maintenance window. Then assign the main APs to %s together.').format(saved.network));
 		} catch (err) {
@@ -1610,13 +1693,15 @@ function vlanBridgeSettings(report, valid) {
 			message(_('Unable to confirm the change. Reload settings to check before retrying.'), true);
 		} finally { lock(false, true); }
 	}
-	form.addEventListener('input', ev => {
+	function edit(ev) {
 		ev.target.removeAttribute('aria-invalid');
 		message('');
 		preview();
-	});
+	}
+	form.addEventListener('input', edit);
+	passwall.addEventListener('input', edit);
 	return { key: 'vlan', label: _('VLAN bridge'), sections: [panel], actions,
-		bind(parent, close) { container = parent; cancel = close; },
+		bind(parent, close, open) { container = parent; cancel = close; reopen = open; },
 		onShow() {
 			if (started) { if (!busy) preview(); return; }
 			started = true;
@@ -1813,15 +1898,13 @@ function showSettings(d, reload) {
 		settingsField('inform', _('Controller inform URL'), url, [
 			helpLine(_('Enter the controller IP to use HTTP port 8080, or paste the full address.')),
 			E('code', { dir: 'ltr' }, t(firstInform))]), managementField]);
-	const wiredTitle = _('Show BPI-R4 as a wired client');
-	const wiredHelp = settingsHelp('wired', wiredTitle, _('BPI-R4 requests its own DHCP address so it appears alongside the E7 in the UCG client list.'));
-	wired.setAttribute('aria-describedby', wiredHelp.body.id);
 	const identity = settingsGroup(_('Device identity'), [
-		div('uf-check-field', [div('uf-form-caption', [E('label', { 'class': 'uf-check' }, [wired, t(wiredTitle)]), wiredHelp.trigger]), wiredHelp.body]),
+		settingsCheck('wired', _('Show BPI-R4 as a wired client'), wired,
+			_('BPI-R4 requests its own DHCP address so it appears alongside the E7 in the UCG client list.')),
 		settingsField('firmware', _('Reported E7 firmware'), version, _('Leave empty to report %s to the controller.').format(d.default_version))]);
 	const provisioning = settingsGroup(_('WLAN provisioning'), [settingsField('mode', _('Provisioning mode'), mode, [modeHelp]), bridgeField]);
 	const valid = reload.capture(true);
-	const vlan = vlanBridgeSettings(d.vlan_report, valid);
+	const vlan = vlanBridgeSettings(valid);
 	const categories = settingsCategories([
 		{ key: 'basic', label: _('Basic settings'), sections: [connection, identity] },
 		...(basicOnly ? [vlan] : [
@@ -1927,7 +2010,7 @@ return view.extend({
 			if (!inFlight && (latestMode !== tab || tab === 'clients')) reload();
 		}
 		function draw() {
-			summary.update(latest, stale, sampledAt);
+			summary.update(latest || management, !!latest && stale, sampledAt);
 			// A failed radio census can still contain a fresh management receipt.
 			const separate = stale && management?.radio_error === true &&
 				typeof management.running === 'boolean' && typeof management.paired === 'boolean';
@@ -1948,7 +2031,8 @@ return view.extend({
 			const received = !data?.error && typeof cfg?.enabled === 'boolean';
 			const rows = list => Array.isArray(list) && list.every(row =>
 				row && typeof row === 'object' && !Array.isArray(row));
-			const ok = received && !data.radio_error && rows(data.radios) && rows(data.clients);
+			const ok = received && !data.radio_error && rows(data.radios) &&
+				data.radios.every(r => rows(r.aps)) && rows(data.clients);
 			if (tab !== requested) return;
 			const configOK = received && (data.radio_error === true || (ok && Array.isArray(data.candidates))) &&
 				Array.isArray(data.networks) && data.networks.every(n => typeof n === 'string') &&
@@ -1967,8 +2051,7 @@ return view.extend({
 				const wasStale = stale;
 				if (!stale) rememberSignals([]);
 				stale = true;
-				if (!latest) { summary.update(management); return; }
-				if (wasStale && !management && !changed) return;
+				if (latest && wasStale && !management && !changed) return;
 			} else {
 				latest = { ...data, clients: rememberSignals(data.clients) };
 				reload.activity.bind(requested === 'clients' ? latest : null);
@@ -2049,11 +2132,21 @@ return view.extend({
 			}
 		}
 		document.addEventListener?.('visibilitychange', visibility);
-		if (document.hidden) suspended = true;
-		else reload();
+		suspended = document.hidden;
+		// LuCI mounts the returned node immediately. Fetch CSS and the first
+		// snapshot in parallel, then mount the complete dashboard in one pass.
+		const initial = reload();
+		// A slow agent must not block navigation for both RPC deadlines.
+		// Keep that same read alive to populate the view when it finishes.
+		let timer;
+		const limit = new Promise(resolve => { timer = setTimeout(resolve, firstPaintLimit); });
 		poll.add(refreshRates, 1);
 		poll.add(refreshPage, 15);
-		return styles.then(() => root);
+		return Promise.all([styles, Promise.race([initial, limit])]).finally(() => clearTimeout(timer)).then(() => {
+			// Background tabs may also skip or cancel the first read.
+			if (!latest && !stale) draw();
+			return root;
+		});
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

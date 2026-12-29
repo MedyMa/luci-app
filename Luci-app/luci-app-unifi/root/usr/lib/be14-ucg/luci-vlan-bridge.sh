@@ -1,7 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# A narrow RPC surface. Neither the browser nor this adapter can run
-# arbitrary commands, apply network changes or edit the wireless config.
+# Read-back and legacy save-only adapter. Timed changes use vlan_apply.py.
 . /lib/functions.sh
 . /usr/share/libubox/jshn.sh
 umask 077
@@ -15,7 +14,7 @@ failure() {
 }
 
 revision() {
-	sha256sum /etc/config/network /etc/config/vlan_bridge 2>/dev/null | sha256sum | cut -d ' ' -f 1
+	sha256sum /etc/config/network /etc/config/vlan_bridge /etc/config/wireless 2>/dev/null | sha256sum | cut -d ' ' -f 1
 }
 
 # Existing manually created 802.1Q bridges are suggestions only. Never
@@ -110,6 +109,7 @@ status() {
 	[ "$stamp" = "$(revision)" ] || failure conflict
 	json_init
 	json_add_string revision "$stamp"
+	json_add_boolean auto_apply 1
 	json_add_string network "$network"
 	json_add_string bridge "$bridge"
 	json_add_string vid "$vid"
