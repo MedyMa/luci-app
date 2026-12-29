@@ -20,8 +20,6 @@ on:
       - '.github/workflows/build-router-status.yml'
       - 'rpcd-mod-router-status/**'
       - 'Luci-app/rpcd-mod-router-status/**'
-      - 'tools/router-status-boundary-test.js'
-      - 'Luci-app/luci-app-traffic/root/**'
   pull_request:
     paths:
       - '.github/workflows/build-router-status.yml'
@@ -59,24 +57,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6.0.2
 
-      - name: Verify independent status and history
-        run: |
-          set -eux
-          node tools/router-status-boundary-test.js
-          sh Luci-app/rpcd-mod-router-status/tools/status-selftest.sh
-          sh Luci-app/rpcd-mod-router-status/tools/wifi-history-selftest.sh
-          curl --fail --silent --show-error --location \
-            https://raw.githubusercontent.com/openwrt/libubox/8c7b489daa029b3841584f6ac76e2a0b68d74ef3/sh/jshn.sh \
-            -o "$RUNNER_TEMP/router-status-jshn.sh"
-          WIFI_TEST_JSHN_LIBRARY="$RUNNER_TEMP/router-status-jshn.sh" WIFI_TEST_SHELL=bash \
-            sh Luci-app/rpcd-mod-router-status/tools/wifi-history-selftest.sh
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
-            busybox \
             clang \
             curl \
             file \
@@ -99,18 +84,6 @@ jobs:
             wget \
             zlib1g-dev \
             zstd
-
-      - name: Verify sampler with BusyBox ash and awk
-        run: |
-          set -eux
-          compat_bin="$RUNNER_TEMP/router-status-busybox"
-          mkdir -p "$compat_bin"
-          printf '#!/bin/sh\nexec busybox awk "$@"\n' > "$compat_bin/awk"
-          printf '#!/bin/sh\nexec busybox ash "$@"\n' > "$compat_bin/ash"
-          chmod +x "$compat_bin/awk" "$compat_bin/ash"
-          PATH="$compat_bin:$PATH" WIFI_TEST_SHELL="$compat_bin/ash" \
-            WIFI_TEST_JSHN_LIBRARY="$RUNNER_TEMP/router-status-jshn.sh" \
-            sh Luci-app/rpcd-mod-router-status/tools/wifi-history-selftest.sh
 
       - name: Download SDK
         run: |

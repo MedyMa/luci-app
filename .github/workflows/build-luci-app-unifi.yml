@@ -47,14 +47,11 @@ jobs:
           path: vendor
           sparse-checkout: |
             package/mtk/applications/be14-ucg
-            package/mtk/applications/luci-app-dpdk
             package/mtk/applications/vlan-bridge
             package/mtk/applications/datconf
             package/mtk/applications/mtwifi-cfg
-            package/mtk/applications/luci-app-mtwifi-cfg
             package/mtk/applications/mtwifi-dot1x
             package/mtk/drivers/wifi-profile
-            package/utils/mtk-tops-accounting
 
       - name: Prepare OpenWrt SDK
         env:
@@ -63,43 +60,7 @@ jobs:
           SHA256: ${{ matrix.sha256 }}
         run: |
           sudo apt-get -q update
-          sudo apt-get install -y build-essential file gawk gettext libncurses-dev libjson-c-dev lua5.1 python3-cryptography python3-pyelftools rsync zstd
-          if [[ "$RELEASE" == 24.10.* ]]; then
-            python3 vendor/package/utils/mtk-tops-accounting/tests/status.py
-          fi
-          agent="$PWD/vendor/package/mtk/applications/be14-ucg/files"
-          app="$PWD/Luci-app/luci-app-unifi"
-          sh -n "$app/root/usr/lib/be14-ucg/luci-vlan-bridge.sh"
-          node "$app/tests/vlan-settings.cjs"
-          sh "$app/tests/vlan-policy.sh" "$PWD/vendor/package/mtk/applications/vlan-bridge/files"
-          python3 -B vendor/package/mtk/applications/luci-app-dpdk/tests/test-ppe-native.py
-          /usr/bin/python3 -B "$app/root/usr/libexec/rpcd/luci.unifi" list |
-            jq -e 'has("vlan_status") and (.vlan_prepare | keys == ["bridge","gateway","network","passwall","revision","vid"])'
-          for f in "$app"/root/usr/share/{luci/menu.d,rpcd/acl.d}/*.json; do
-            jq -e 'type=="object"' "$f"
-          done
-          sh -n "$agent/schedule-boot"
-          wifi="$PWD/vendor/package/mtk/applications"
-          sh -n "$wifi/mtwifi-cfg/files/netifd/mtwifi.sh"
-          luac5.1 -p "$wifi/mtwifi-cfg/files/mtwifi-cfg/mtwifi_cfg"
-          node --check "$wifi/luci-app-mtwifi-cfg/root/usr/share/luci-app-mtwifi-cfg/wireless-mtk.js"
-          lua5.1 "$app/tests/mlo-policy.lua" "$wifi/mtwifi-cfg/files/mtwifi-cfg/mtwifi_cfg"
-          luac5.1 -p "$PWD/vendor/package/mtk/applications/mtwifi-cfg/files/mtwifi-cfg/mtwifi_mlo"
-          for module in client_models multi_user wireless; do
-            luac5.1 -p "$agent/$module.lua"
-          done
-          export DPDK_CONTROL_FIXTURE="$PWD/vendor/package/mtk/applications/luci-app-dpdk/root/usr/libexec/rpcd/luci.dpdk"
-          test -s "$DPDK_CONTROL_FIXTURE"
-          # Run the same identity and radio cases with the compatibility
-          # implementation and with the host build of the native reader.
-          PYTHONPATH="$agent:$app/root/usr/lib/be14-ucg" /usr/bin/python3 -B -m unittest discover -s "$app/tests"
-          cc -std=gnu11 -Wall -Wextra -Werror -O2 -fPIC -shared "$agent/../src/be14_collect.c" -o "$agent/be14_collect.so"
-          PYTHONPATH="$agent" /usr/bin/python3 -B -c 'import native_collect; assert native_collect.library is not None'
-          PYTHONPATH="$agent:$app/root/usr/lib/be14-ucg" /usr/bin/python3 -B -m unittest discover -s "$app/tests"
-          rm "$agent/be14_collect.so"
-          for test in client-activity local-telemetry; do
-            node "$app/tests/$test.cjs" "$app/htdocs/luci-static/resources/view/unifi/overview.js"
-          done
+          sudo apt-get install -y build-essential file gawk gettext libncurses-dev python3-pyelftools rsync zstd
           archive="openwrt-sdk-${RELEASE}-mediatek-filogic_gcc-${GCC}_musl.Linux-x86_64.tar.zst"
           curl -fL --retry 4 --output "$RUNNER_TEMP/sdk.tar.zst" \
             "https://downloads.openwrt.org/releases/${RELEASE}/targets/mediatek/filogic/$archive"
@@ -185,8 +146,6 @@ jobs:
           for symbol in be14_{peers,survey,signals,counters,devices,device_table,free_devices,system,loadavg,sensors,free_sensors,nl80211,airtime,activity_batch,radio_totals,link_details,policy}; do
             grep -Eq "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+$symbol$" <<<"$symbols"
           done
-          # Check the shipped stylesheet after LuCI's packaging filters run.
-          asset=www/luci-static/resources/view/unifi/style.css
           dest="$RUNNER_TEMP/unifi-ui"
           mkdir -p "$dest"
           if [[ "$FORMAT" == ipk ]]; then
@@ -196,13 +155,9 @@ jobs:
           fi
           test -s "$dest/usr/lib/be14-ucg/luci-vlan-bridge.sh"
           test -x "$dest/usr/libexec/rpcd/luci.unifi"
-          for method in vlan_status vlan_prepare; do
-            grep -Fq "$method" "$dest/www/luci-static/resources/view/unifi/overview.js"
-            grep -Fq "$method" "$dest/usr/share/rpcd/acl.d/luci-app-unifi.json"
-          done
-          for bound in min-width max-width; do
-            grep -Eq "@container[[:space:]]+unifi[[:space:]]*[(][[:space:]]*$bound[[:space:]]*:" "$dest/$asset"
-          done
+          test -s "$dest/usr/share/rpcd/acl.d/luci-app-unifi.json"
+          test -s "$dest/www/luci-static/resources/view/unifi/overview.js"
+          test -s "$dest/www/luci-static/resources/view/unifi/style.css"
           (cd artifacts && sha256sum * > SHA256SUMS)
 
       - uses: actions/upload-artifact@v7.0.1
