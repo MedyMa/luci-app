@@ -123,7 +123,108 @@ def affiliates(dev, by_port):
             if owner and result.get(owner, owner) == owner}
 
 
-def devices(dev, now, neighbours=None, dump=''):
+def tagged_scope(key):
+    if not key:
+        return None
+    try:
+        bridge, vid, index, gateway, policy, prefix = key.split(':', 5)
+        if not re.fullmatch('[a-zA-Z][a-zA-Z0-9_-]{0,14}', bridge):
+            return None
+        base = '/sys/class/net/' + bridge
+        ports = tuple(port for port in ('ra0', 'rai0', 'rax0')
+                      if os.path.isdir(base + '/brif/' + port))
+        with open(base + '/ifindex') as i, open(base + '/ifalias') as alias:
+            if (not ports or i.read().strip() != index or alias.read().strip() != 'vlan-bridge:' + vid
+                    or not os.path.isdir(base + '/brif/br-wan.' + vid)):
+                return None
+        subnet = ipaddress.IPv4Interface(gateway + '/24')
+        v6 = None if prefix == '-' else ipaddress.IPv6Network(prefix, strict=False)
+        run = '/var/run/vlan-bridge'
+        if os.path.exists(run + '.changing') or os.path.exists(run + '.stopped'):
+            return None
+        with open(run + '.policy') as stream:
+            fields = stream.read(512).split()
+        if fields[1:4] != [bridge, vid, index]:
+            return None
+        if policy == '0' or os.path.exists(run + '.scope'):
+            with open(run + '.scope') as stream:
+                if stream.read(512).split() != [bridge, vid, index, gateway, prefix, policy]:
+                    return None
+        if policy == '1':
+            if len(fields) != 10 or fields[5] != gateway or fields[9] != prefix:
+                return None
+        elif policy != '0' or fields[4:] != ['bridge']:
+            return None
+        return bridge, vid, index, subnet, ports, v6, key, tuple(fields)
+    except (ValueError, OSError):
+        return None
+
+
+def tagged_address(scope, ip):
+    if not scope:
+        return False
+    addr = ipaddress.ip_address(ip)
+    if addr.version == 6:
+        return addr.packed[0] >> 5 == 1 and (scope[5] is None or addr in scope[5])
+    net = scope[3].network
+    return addr in net and addr not in (net.network_address, net.broadcast_address, scope[3].ip)
+
+
+def bridge_neighbours(scope, claims):
+    # nft updates bounded pairs in kernel space. Read both directions in
+    # one snapshot. A second claimant vetoes even a two-way observation.
+    try:
+        raw = json.loads(command('nft', '-jn', 'list', 'table', 'bridge', 'vlan_bridge'))
+        sides = {name + '_' + scope[2]: set() for name in
+                 ('uplink', 'downlink', 'uplink6', 'downlink6')}
+        for row in raw['nftables']:
+            entry = row.get('set', {})
+            name = entry.get('name')
+            if name not in sides:
+                continue
+            if (entry.get('family') != 'bridge' or entry.get('table') != 'vlan_bridge'
+                    or entry.get('timeout') != 60 or len(entry.get('elem', ())) > 512):
+                return {}
+            for item in entry.get('elem', ()):
+                elem = item['elem']
+                if type(elem.get('expires')) is not int or not 0 < elem['expires'] <= 60:
+                    continue
+                hw, ip = elem['val']['concat']
+                try:
+                    hw, ip = mac(hw), address(ip)
+                except ValueError:
+                    continue
+                if (':' in ip) != ('6_' in name) or not tagged_address(scope, ip):
+                    continue
+                add(claims, ip, hw)
+                sides[name].add((ip, hw))
+        up, down, up6, down6 = sides.values()
+        return {ip: hw for ip, hw in ((up & down) | (up6 & down6)) if claims[ip]}
+    except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
+        return {}
+
+
+def continuous_owners(directory, state, learned, claims):
+    # This never creates a new owner. Keep a proven station only through
+    # adjacent HW windows with the same CT generation and live association.
+    import traffic_native
+    prior = state.pop('offloaded', {})
+    info = read(directory + '/conntrack.json', {})
+    tick, elapsed = info.get('sample_mono_ms'), info.get('interval_ms')
+    if type(tick) is not int or type(elapsed) is not int or not 0 < elapsed <= 60000:
+        return {}
+    if prior.get('tick') != tick - elapsed:
+        prior = {}
+    saved = prior.get('peers', {})
+    ids = traffic_native.hw_ids(directory, tick, learned.keys() | saved.keys())
+    for ip, (hw, lifetime) in saved.items():
+        if (ip not in learned and claims.get(ip, hw) == hw and ids.get(ip) == lifetime):
+            learned[ip] = hw
+    state['offloaded'] = dict(tick=tick, peers={})
+    return ids
+
+
+def devices(dev, now, neighbours=None, dump='', tagged=None, hosts6=None, continuity=None):
     current, leases, names, aliases = {}, {}, {}, {}
     # UCI static hosts are metadata only. Never contact a DNS server.
     static = {}
@@ -139,23 +240,34 @@ def devices(dev, now, neighbours=None, dump=''):
                     add(names, mac(hw), item['name'])
             except ValueError:
                 continue
+    vlan = tagged[0] if tagged else None
+    claims = {}
+    learned = bridge_neighbours(tagged, claims) if tagged else {}
     configured = dict(names)
     names.clear()
     for row in lines(os.getenv('TRAFFIC_ARPFILE', '/proc/net/arp')):
         try:
-            if row[5] == dev and int(row[2], 0) & 2:
-                add(current, address(row[0]), mac(row[3]))
+            if int(row[2], 0) & 2 and row[5] in (dev, vlan):
+                ip, hw = address(row[0]), mac(row[3])
+                if row[5] == dev:
+                    add(current, ip, hw)
+                elif tagged_address(tagged, ip):
+                    add(learned, ip, hw)
         except (IndexError, ValueError):
             continue
     shared = dump.startswith('dump:')
-    ndp = dump[5:] if shared else command('ip', '-6', 'neigh', 'show', 'dev', dev)
+    ndp = dump[5:] if shared else command('ip', '-6', 'neigh', 'show')
     for line in ndp.splitlines():
         row = line.split()
-        if shared and (len(row) < 5 or row[1] != 'dev' or row[2] != dev):
+        if len(row) < 5 or row[1] != 'dev' or row[2] not in (dev, vlan):
             continue
         try:
             if 'lladdr' in row and not {'FAILED', 'INCOMPLETE', 'NOARP'}.intersection(row):
-                add(current, address(row[0]), mac(row[row.index('lladdr')+1]))
+                ip, hw = address(row[0]), mac(row[row.index('lladdr')+1])
+                if row[2] == dev:
+                    add(current, ip, hw)
+                elif tagged_address(tagged, ip):
+                    add(learned, ip, hw)
         except (IndexError, ValueError):
             continue
     if neighbours is not None:
@@ -167,7 +279,7 @@ def devices(dev, now, neighbours=None, dump=''):
             if len(row) < 4 or (int(row[0]) and int(row[0]) <= now):
                 continue
             ip, hw = address(row[2]), mac(row[1])
-            if current.get(ip, hw) != hw:
+            if (tagged and ipaddress.ip_address(ip) in tagged[3].network) or current.get(ip, hw) != hw:
                 continue
             add(leases, ip, hw)
             if row[3] != '*':
@@ -186,7 +298,12 @@ def devices(dev, now, neighbours=None, dump=''):
     stations = set()
     local_stations = set()
     by_port = {}
-    if current:
+    tagged_ports = {}
+    ids = {}
+    if tagged and continuity:
+        directory, state = continuity
+        ids = continuous_owners(directory, state, learned, claims)
+    if current or learned:
         def info(method, request):
             try:
                 obj = json.loads(command('ubus', 'call', 'iwinfo', method, json.dumps(request)))
@@ -194,7 +311,13 @@ def devices(dev, now, neighbours=None, dump=''):
             except ValueError:
                 return {}
         interfaces = info('devices', {}).get('devices')
-        for devname in interfaces[:8] if isinstance(interfaces, list) else []:
+        # Include the live ports even if iwinfo omits a private-driver
+        # VIF from its enumeration. Query each device at most once.
+        devices_seen = list(tagged[4]) if tagged else []
+        for name in interfaces[:8] if isinstance(interfaces, list) else []:
+            if name not in devices_seen:
+                devices_seen.append(name)
+        for devname in devices_seen:
             if not isinstance(devname, str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', devname):
                 continue
             local = os.path.isdir('/sys/class/net/' + dev + '/brif/' + devname)
@@ -203,6 +326,8 @@ def devices(dev, now, neighbours=None, dump=''):
                 try:
                     station = mac(row['mac'])
                     stations.add(station)
+                    if tagged and devname in tagged[4]:
+                        tagged_ports.setdefault(devname, set()).add(station)
                     if local:
                         local_stations.add(station)
                         by_port.setdefault(devname, set()).add(station)
@@ -211,6 +336,33 @@ def devices(dev, now, neighbours=None, dump=''):
     wired = wired_paths(dev, set(current.values())) if current else {}
     links = affiliates(dev, by_port)
     local_stations.update(links.values())
+    if tagged_ports and tagged_scope(tagged[6]) == tagged:
+        group = affiliates(vlan, tagged_ports)
+        active = set().union(*tagged_ports.values(), group.values())
+        ambiguous = active & (local_stations | wired.keys())
+        # A LAN lease and its old ARP entry can both outlive a move.
+        # Do not label them with the station's new radio or carry DNS
+        # hints from its old segment into the tagged connection.
+        for ip, hw in list(current.items()):
+            if hw in active and hw not in ambiguous and ip not in learned:
+                del current[ip]
+                if neighbours is not None:
+                    neighbours.pop(ip, None)
+        for ip, hw in learned.items():
+            if (not hw or hw not in active or hw in ambiguous or group.get(hw) in ambiguous
+                    or claims.get(ip, hw) != hw):
+                continue
+            add(current, ip, hw)
+            if current[ip] and neighbours is not None:
+                neighbours[ip] = hw
+                if ip in ids:
+                    state['offloaded']['peers'][ip] = [hw, ids[ip]]
+                if hosts6 is not None and ':' in ip:
+                    hosts6.append(ip + '/128')
+            elif not current[ip] and neighbours is not None:
+                neighbours.pop(ip, None)
+        local_stations.update(active - ambiguous)
+        links.update((k, v) for k, v in group.items() if k not in ambiguous and v not in ambiguous)
     result = {}
     for ip, hw in current.items():
         if not hw:
@@ -1205,17 +1357,25 @@ def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0, options
     state = _read_identity(path)
     if mode not in ('auto', 'adguard', 'independent'):
         mode = 'independent'
-    scope = [mode, dev, agh, log]
+    dev, _, key = dev.partition(',')
+    tagged = tagged_scope(key)
+    capture = ','.join((dev, *tagged[4])) if tagged else dev
+    scope = [mode, dev, agh, log, key, capture, list(tagged[7]) if tagged else None]
     if not isinstance(state, dict):
         state = {}
     if state.get('scope') != scope:
         state = dict(scope=scope, token=os.urandom(16).hex(), clients=state.get('clients', {}))
     token = state['token']
     control = directory + '/observer.json'
-    if read(control) != [dev, mode, token]:
-        save(control, [dev, mode, token])
+    if read(control) != [capture, mode, token]:
+        save(control, [capture, mode, token])
     neighbours = {}
-    clients = devices(dev, now, neighbours, dump)
+    hosts6 = []
+    clients = devices(dev, now, neighbours, dump, tagged, hosts6, (directory, state))
+    if tagged and tagged[5] is None:
+        marker = ':'.join(key.split(':', 4)[:4])
+        write(directory + '/vlan6.hosts', [(marker, int(time.clock_gettime(time.CLOCK_BOOTTIME)),
+                                           *sorted(hosts6)[:128])])
     old = state.pop('clients', {})
     # Keep previous owners through short gaps in neighbour visibility.
     old = {ip: item for ip, item in old.items() if now < item[1] <= now + 600}
@@ -1247,7 +1407,7 @@ def enrich(directory, mode, dev, agh, log, limit, dump='', scan_until=0, options
     if changed:
         # Discard the old observer epoch when an address changes owner.
         state['token'] = os.urandom(16).hex()
-        save(control, [dev, mode, state['token']])
+        save(control, [capture, mode, state['token']])
     # Reiterate the bounded log cache without retaining another 50k tuples.
     def rows():
         for row in logs:

@@ -15,6 +15,10 @@ if os.getenv('TRAFFIC_NATIVE') != '0':
         _lib.traffic_project.restype = ct.c_int
         _lib.traffic_bind.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_uint, ct.c_char_p, ct.c_size_t]
         _lib.traffic_bind.restype = ct.c_int
+        if hasattr(_lib, 'traffic_hw_ids'):
+            _lib.traffic_hw_ids.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_char_p, ct.c_uint,
+                                            ct.c_char_p, ct.c_size_t]
+            _lib.traffic_hw_ids.restype = ct.c_int
         library = _lib
         if hasattr(_lib, 'traffic_ppe_delta'):
             _lib.traffic_ppe_delta.argtypes = [ct.POINTER(ct.c_uint64), ct.c_size_t,
@@ -35,6 +39,19 @@ if os.getenv('TRAFFIC_NATIVE') != '0':
             _lib.traffic_adguard.restype = ct.c_int
     except (ImportError, AttributeError, OSError):
         pass
+
+
+def hw_ids(directory, tick, addresses):
+    if not hasattr(library, 'traffic_hw_ids') or not 0 < len(addresses) <= 1024:
+        return {}
+    keys = ct.create_string_buffer('\n'.join(addresses).encode('ascii'))
+    result = ct.create_string_buffer(len(addresses) * 24)
+    if not library.traffic_hw_ids(os.fsencode(directory), str(tick).encode('ascii'),
+                                  keys, len(addresses), result, len(result)):
+        return {}
+    raw = result.raw
+    return {ip: raw[i:i+24].split(b'\0', 1)[0].decode('ascii')
+            for i, ip in zip(range(0, len(raw), 24), addresses) if raw[i]}
 
 
 def ppe_delta(previous, current, fields, delta_fields):

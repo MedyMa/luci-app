@@ -397,6 +397,61 @@ end:
     return finish(&flows) && ok;
 }
 
+/* A fully offloaded connection can outlive the bridge's 60s nft
+ * observations. Return one stable CT lifetime per candidate, only on
+ * a real HW credit in this cut. Never use these bytes as another total. */
+TRAFFIC_API int traffic_hw_ids(const char *path, const char *tick, char *keys,
+                               unsigned count, char *ids, size_t size)
+{
+    if (!count || count > 1024 || size != count * 24) return 0;
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return 0;
+    FILE *f = file_at(dir, "flow.sources", false);
+    close(dir);
+    if (!f) return 0;
+    struct table index = {0};
+    int ok = 0;
+    if (!init(&index, count)) goto end;
+    memset(ids, 0, size);
+    for (unsigned i = 0; i < count; ++i) {
+        char *ip = strsep(&keys, "\n");
+        if (!ip || !*ip) goto end;
+        struct entry *item = find(&index, ip, true);
+        if (!item || item->index) goto end;
+        item->index = i + 1;
+    }
+    if (keys) goto end;
+    char line[MAX_LINE];
+    while (fgets(line, sizeof(line), f)) {
+        if (!complete(line)) goto end;
+        line[strlen(line)-1] = 0;
+        char *p = line, *cols[8];
+        for (unsigned i = 0; i < 8; ++i)
+            if (!(cols[i] = strsep(&p, "\t"))) goto end;
+        if (p || strcmp(cols[0], tick)) goto end;
+        if (!strcmp(cols[6], "0") && !strcmp(cols[7], "0")) continue;
+        p = cols[1];
+        char *v[8];
+        for (unsigned i = 0; i < 8; ++i)
+            if (!(v[i] = strsep(&p, "|"))) goto end;
+        if (p || strcmp(v[6], "z:0") || strncmp(v[7], "id:", 3)) continue;
+        char *id = v[7] + 3;
+        size_t n = strlen(id);
+        if (!n || n > 20 || *id == '0' || strspn(id, "0123456789") != n) continue;
+        struct entry *a = find(&index, v[2], false), *b = find(&index, v[4], false);
+        if (!!a == !!b) continue;
+        char *slot = ids + ((a ? a : b)->index - 1) * 24;
+        /* Stable across unordered CT dumps. A new oldest connection
+         * needs a new positive L2 observation before it can be pinned. */
+        if (!*slot || n < strlen(slot) || (n == strlen(slot) && strcmp(id, slot) < 0))
+            memcpy(slot, id, n + 1);
+    }
+    ok = 1;
+end:
+    release(&index);
+    return finish(&f) && ok;
+}
+
 static bool pair_key(char key[80], const char *src, const char *dst)
 {
     if (strlen(src) > 39 || strlen(dst) > 39 ||
