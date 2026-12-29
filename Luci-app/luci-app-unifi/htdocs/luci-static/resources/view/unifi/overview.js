@@ -1464,7 +1464,7 @@ function vlanBridgeSettings(valid) {
 	const refresh = btn(_('Reload settings'), 'btn cbi-button', () => read());
 	const generate = btn(_('Generate configuration'), 'btn cbi-button cbi-button-apply important', () => submit());
 	const writable = L.hasViewPermission() !== false;
-	const restore = btn(_('Switch to normal mode (restore LAN)'), 'btn cbi-button uf-restore-lan', restoreLan);
+	const restore = btn(_('Restore LAN'), 'btn cbi-button uf-restore-lan', restoreLan);
 	restore.hidden = restore.disabled = true;
 	const actions = writable ? [refresh, generate] : [refresh];
 	const fields = {};
