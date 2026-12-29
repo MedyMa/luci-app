@@ -201,16 +201,39 @@ def save_snapshot(end, tick, epoch, current, sample):
         save_encoded('window.state', json.dumps(state, separators=(',', ':')))
 
 
+class SampleClockError(ValueError):
+    """The scan and its publication no longer share a wall-clock window."""
+
+
+def publish_current(mode, interval, catalogue_cache=None):
+    try:
+        publish(mode, interval, catalogue_cache)
+    except SampleClockError:
+        # NTP can step the clock after poll_ct, especially during boot.
+        # Retire only the presentation window. Never replay CT/PPE deltas
+        # or join two different clock epochs in the next round.
+        save('window.json', dict(coverage='unavailable', rows=[]))
+        try:
+            os.unlink('window.state')
+        except FileNotFoundError:
+            pass
+        return 'skipped'
+    return 'published'
+
+
 def publish(mode, interval, catalogue_cache=None):
     status = read('conntrack.json', {})
     now = int(time.time())
-    end = status.get('sampled_at', 0)
+    end = status.get('sampled_at')
     duration = status.get('interval_ms', 0)
     expiry = max(60, 3 * interval)
     tick = status.get('sample_mono_ms')
     if (status.get('available') is not True or type(tick) is not int or tick <= 0 or
-            type(end) is not int or type(duration) is not int or not 0 <= now - end < expiry):
+            type(end) is not int or end < 0 or type(duration) is not int):
         raise ValueError('missing current conntrack scan')
+    # sample_clock uses zero if the system clock cannot be read.
+    if end == 0 or not 0 <= now - end < expiry:
+        raise SampleClockError('conntrack scan outside clock window')
     with open('epoch') as stream:
         epoch = stream.readline().strip()
     if not epoch:
@@ -439,4 +462,4 @@ if __name__ == '__main__':
         print(json.dumps(read_path_totals(sys.argv[1]), separators=(',', ':')))
     else:
         os.chdir(sys.argv[1])
-        publish(sys.argv[2], int(sys.argv[3]))
+        publish_current(sys.argv[2], int(sys.argv[3]))

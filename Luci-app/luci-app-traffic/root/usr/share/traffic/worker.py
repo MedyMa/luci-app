@@ -91,8 +91,7 @@ def handle_request(state, request, op, started, catalogue_cache, identity, windo
         return identity.enrich(state, mode, dev, agh, log, limit, dump, started + 2, options)
     mode, interval = args
     os.chdir(state)
-    window.publish(mode, int(interval), catalogue_cache)
-    return 'published'
+    return window.publish_current(mode, int(interval), catalogue_cache)
 
 
 def serve(state, folder, parent):
@@ -119,7 +118,14 @@ def serve(state, folder, parent):
         try:
             result = handle_request(state, request, op, started, catalogue_cache, identity, window)
         except Exception as exc:
-            print('traffic worker:', op, type(exc).__name__, file=sys.stderr)
+            # Identify the failed check without logging client data or paths
+            # from the request or exception message.
+            tb = exc.__traceback__
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            location = os.path.basename(tb.tb_frame.f_code.co_filename)
+            print('traffic worker:', op, type(exc).__name__,
+                  f'{location}:{tb.tb_lineno}', file=sys.stderr)
             print('failed', flush=True)
             return
         finally:

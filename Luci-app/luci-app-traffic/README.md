@@ -836,7 +836,11 @@ usage into UniFi Network requires a supported controller ingestion API.
 
 ### UniFi catalogue and client paths
 
-The local window can join an exported UniFi DPI application catalogue. Pipe the
+The local window uses the offline application ID and name list shipped by
+`luci-app-unifi` in `/usr/share/unifi/dpi-applications.json` when no local
+override exists. This snapshot contains no client data and needs no login.
+Installing it does not enable reporting. A malformed override blocks matching
+until repaired or removed. To use a controller-specific catalogue, pipe the
 complete JSON array of ordered GET /v1/dpi/applications pages (offset, count,
 totalCount, data) to `python3 -B /usr/share/traffic/unifi.py`. Each data row
 needs an integer id and a name. The importer atomically replaces

@@ -6,6 +6,7 @@ import stat
 import sys
 
 CATALOG = '/etc/traffic/unifi-applications.json'
+BUNDLED = '/usr/share/unifi/dpi-applications.json'
 LIMIT = 32768
 MAX_SIZE = 4 * 1024 * 1024
 
@@ -86,11 +87,20 @@ def _catalogue_bytes(stream, size, cache):
     return stream.read(size + 1)
 
 
-def load(path=CATALOG, cache=None):
+def load(path=None, cache=None):
     try:
         def opener(name, flags):
             return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
 
+        # Only a missing default selects the packaged index. Never mask a
+        # broken override, follow its symlink or substitute an explicit path.
+        if path is None:
+            try:
+                os.lstat(CATALOG)
+            except FileNotFoundError:
+                path = BUNDLED
+            else:
+                path = CATALOG
         with open(path, 'rb', opener=opener) as stream:
             st = os.fstat(stream.fileno())
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SIZE:

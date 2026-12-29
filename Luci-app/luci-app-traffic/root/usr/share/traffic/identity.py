@@ -1334,9 +1334,9 @@ if __name__ == '__main__':
         # was slow. Never retry a partially published window for this tick.
         if time.monotonic() - started < .75:
             try:
-                from window import publish
+                from window import publish_current
                 os.chdir(sys.argv[1])
-                publish(sys.argv[2], int(sys.argv[8]))
+                publish_current(sys.argv[2], int(sys.argv[8]))
             except Exception:
                 prefix = 'failed:'
             else:
