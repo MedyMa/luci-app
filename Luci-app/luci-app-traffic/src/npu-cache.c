@@ -166,12 +166,12 @@ static int64_t age(Json *obj)
 	return start < 0 || now < start ? -1 : now - start;
 }
 
-static Json *fresh(int dir)
+static Json *fresh(int dir, int ttl_ms)
 {
 	Json *obj = snapshot(dir);
 	if (obj) {
 		int64_t elapsed = age(obj);
-		if (elapsed >= 0 && elapsed < TTL_MS)
+		if (elapsed >= 0 && elapsed < ttl_ms)
 			return obj;
 		json_object_put(obj);
 	}
@@ -274,11 +274,11 @@ static bool publish(int dir, Json *obj)
 	return false;
 }
 
-static Json *refresh(int dir, const char *provider, bool reader)
+static Json *refresh(int dir, const char *provider, bool reader, bool watch)
 {
 	Json *obj = NULL;
 	if (reader) {
-		obj = fresh(dir);
+		obj = fresh(dir, TTL_MS);
 		if (obj || access(provider, X_OK))
 			return obj;
 	}
@@ -297,7 +297,9 @@ static Json *refresh(int dir, const char *provider, bool reader)
 			goto done;
 		poll(NULL, 0, 25);
 	}
-	if (reader && (obj = fresh(dir)))
+	/* A reader can populate the cache just before a watched round.
+	 * Coalesce those samples without extending the reader's stale limit. */
+	if ((reader || watch) && (obj = fresh(dir, reader ? TTL_MS : 2000)))
 		goto done;
 	/* Age includes all time spent collecting the snapshot. */
 	int64_t tick = uptime_ms();
@@ -352,13 +354,14 @@ int main(int argc, char **argv)
 		return 2;
 	bool rpc = !strcmp(argv[3], "rpc");
 	bool reader = rpc || !strcmp(argv[3], "read");
-	if (!reader && strcmp(argv[3], "collect"))
+	bool watch = !strcmp(argv[3], "watch");
+	if (!reader && !watch && strcmp(argv[3], "collect"))
 		return 2;
 	signal(SIGCHLD, SIG_DFL);
 	int dir = open(argv[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (dir < 0)
 		return 1;
-	Json *obj = refresh(dir, argv[2], reader);
+	Json *obj = refresh(dir, argv[2], reader, watch);
 	if (rpc) {
 		if (!obj)
 			obj = snapshot(dir);

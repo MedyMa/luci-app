@@ -1242,7 +1242,14 @@ collect_npu() {
     . "$SELF_DIR/live-watch.sh"
     live_watched || return 0
     [ -x /usr/bin/mtk-tops-status ] || return 0
-    "$SELF_DIR/npu-cache" "$STATE_DIR" /usr/bin/mtk-tops-status collect 9>&- 2>/dev/null || :
+    if [ "${1:-}" = async ]; then
+        # npu-cache takes a nonblocking lock and bounds the provider lifetime.
+        # Never let a slow mailbox delay accounting or keep worker pipes open.
+        "$SELF_DIR/npu-cache" "$STATE_DIR" /usr/bin/mtk-tops-status watch \
+            </dev/null 7>&- 8>&- 9>&- >/dev/null 2>&1 &
+    else
+        "$SELF_DIR/npu-cache" "$STATE_DIR" /usr/bin/mtk-tops-status collect 9>&- 2>/dev/null || :
+    fi
 }
 
 # ---------------------------------------------------------------- per-host accounting
@@ -3048,7 +3055,7 @@ collect_rounds() {
         # what the one-second sampler needs: the same counters this round read,
         # and the same decision about which layer is authoritative
         publish_live_env
-        collect_npu
+        collect_npu async
         now=$SAMPLE_AT
         hour=$SAMPLE_HOUR
         [ "$now" = 0 ] || record_sample "$now"
