@@ -33,16 +33,23 @@ local function capture(arguments, limit)
 	return result
 end
 local function mkdir()
-	if not fs.stat(STATE) then assert(fs.mkdir(STATE, 448), "无法创建状态目录") end
-	assert(fs.chmod(STATE, 448), "无法保护状态目录")
+	if not fs.stat(STATE) then assert(fs.mkdir(STATE, "rwx------"), "无法创建状态目录") end
+	assert(fs.chmod(STATE, "rwx------"), "无法保护状态目录")
 end
 local function atomic(path, content)
-	local temporary = path .. "." .. nixio.getpid()
-	local file = assert(io.open(temporary, "w"), "无法写入运行状态")
-	local ok = file:write(content); local closed = file:close()
-	if not ok or not closed then fs.unlink(temporary); fail("无法保存运行状态") end
-	fs.chmod(temporary, 384)
-	assert(fs.rename(temporary, path), "无法发布运行状态")
+	-- All writers hold the HNAT lock. Reuse one staging name after a crash.
+	local temporary = path .. ".tmp"
+	if fs.lstat(temporary) then
+		assert(fs.unlink(temporary), "无法清理临时文件")
+	end
+	local file = assert(io.open(temporary, "w"), "无法写入临时文件")
+	local ok = file:write(content)
+	local closed = file:close()
+	if not ok or not closed or not fs.chmod(temporary, "rw-------") or
+	   not os.rename(temporary, path) then
+		fs.unlink(temporary)
+		fail("无法保存文件：" .. path)
+	end
 end
 local function decode(path) return json.parse(read(path, 1048576) or "") end
 local function save(path, data)
@@ -445,14 +452,42 @@ function M.error(message)
 	if trim(read(STATE .. "/error", 1024)) ~= text then nixio.syslog("err", "mtk-hqos: " .. text:sub(1, 512)) end
 	atomic(STATE .. "/error", text .. "\n")
 end
+local BACKUP = "/etc/config/mtk-hqos.eqos-backup"
+local function cleanup_backups()
+	-- Only remove regular PID files identical to the published backup.
+	local stat = fs.lstat(BACKUP)
+	if not stat or stat.type ~= "reg" then return end
+	local saved = read(BACKUP, 262144)
+	if not saved then return end
+	local entries = fs.dir("/etc/config")
+	if not entries then return end
+	for name in entries do
+		if name:match("^mtk%-hqos%.eqos%-backup%.%d+$") then
+			local path = "/etc/config/" .. name
+			local info = fs.lstat(path)
+			if info and info.type == "reg" and info.size == #saved and
+			   read(path, 262144) == saved then
+				fs.unlink(path)
+			end
+		end
+	end
+end
+
 function M.migrate()
-	if uci:get("mtk-hqos", "global", "migrated") == "1" then return true end
+	if uci:get("mtk-hqos", "global", "migrated") == "1" then
+		cleanup_backups()
+		return true
+	end
 	local existing = false
 	uci:foreach("mtk-hqos", "rule", function() existing = true end)
 	local old = uci:get_all("eqos", "config")
 	if old and not existing then
-		local backup = read("/etc/config/eqos", 262144)
-		if backup and not fs.stat("/etc/config/mtk-hqos.eqos-backup") then atomic("/etc/config/mtk-hqos.eqos-backup", backup) end
+		local info = fs.lstat(BACKUP)
+		if not info then
+			atomic(BACKUP, assert(read("/etc/config/eqos", 262144), "无法读取旧 EQoS 配置"))
+		elseif info.type ~= "reg" or not read(BACKUP, 262144) then
+			fail("请检查已有 EQoS 备份")
+		end
 		-- A live old backend owns its snapshot; never guess at those registers.
 		if fs.access("/var/run/eqos/mode") or fs.access("/var/run/eqos.active") then
 			if not run({ "/etc/init.d/eqos", "stop" }) then fail("请先停止旧 EQoS，再完成配置迁移") end
@@ -471,7 +506,8 @@ function M.migrate()
 		end)
 	end
 	uci:set("mtk-hqos", "global", "migrated", "1")
-	uci:save("mtk-hqos"); assert(uci:commit("mtk-hqos"), "无法保存迁移配置")
+	assert(uci:save("mtk-hqos") and uci:commit("mtk-hqos"), "无法保存迁移配置")
+	cleanup_backups()
 	return true
 end
 M.paths = { hnat = HNAT, state = STATE }
