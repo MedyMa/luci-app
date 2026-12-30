@@ -473,39 +473,52 @@ local function cleanup_backups()
 	end
 end
 
+local function migrate_option(section, key, value)
+	assert(uci:set("mtk-hqos", section, key, value), "无法写入迁移选项 " .. key)
+end
+
 function M.migrate()
 	if uci:get("mtk-hqos", "global", "migrated") == "1" then
 		cleanup_backups()
 		return true
 	end
+	-- Never commit unrelated staged changes or import uncommitted values
+	-- absent from the on-disk backup.
+	if next(uci:changes("mtk-hqos")) then fail("请先处理未提交的 HQoS 配置") end
 	local existing = false
 	uci:foreach("mtk-hqos", "rule", function() existing = true end)
 	local old = uci:get_all("eqos", "config")
 	if old and not existing then
+		if next(uci:changes("eqos")) then fail("请先处理未提交的 EQoS 配置") end
+		-- A retry must not import a different configuration under an old backup.
+		local original = assert(read("/etc/config/eqos", 262144), "无法读取旧 EQoS 配置")
 		local info = fs.lstat(BACKUP)
 		if not info then
-			atomic(BACKUP, assert(read("/etc/config/eqos", 262144), "无法读取旧 EQoS 配置"))
-		elseif info.type ~= "reg" or not read(BACKUP, 262144) then
+			atomic(BACKUP, original)
+		elseif info.type ~= "reg" or read(BACKUP, 262144) ~= original then
 			fail("请检查已有 EQoS 备份")
 		end
+		for _, key in ipairs({ "enabled", "download", "upload" }) do migrate_option("global", key, old[key] or "0") end
+		uci:foreach("eqos", "device", function(source)
+			local section = assert(uci:add("mtk-hqos", "rule"), "无法创建迁移规则")
+			migrate_option(section, "enabled", source.enabled or "1")
+			migrate_option(section, "engine", tonumber(source.queue or source.comment or 0) and tonumber(source.queue or source.comment or 0) > 31 and "software" or "auto")
+			local selector = source.ip6 and source.ip6 ~= "" and "ip6" or
+				(source.mac and source.mac ~= "" and "mac" or "ip")
+			migrate_option(section, "selector", selector)
+			if source.name and source.name ~= "" then migrate_option(section, "name", source.name) end
+			if source[selector] and source[selector] ~= "" then
+				migrate_option(section, selector, source[selector])
+			end
+			for _, key in ipairs({ "download", "upload" }) do migrate_option(section, key, source[key] or "0") end
+		end)
+		if read("/etc/config/eqos", 262144) ~= original then fail("旧 EQoS 配置已变化，请重新迁移") end
 		-- A live old backend owns its snapshot; never guess at those registers.
 		if fs.access("/var/run/eqos/mode") or fs.access("/var/run/eqos.active") then
 			if not run({ "/etc/init.d/eqos", "stop" }) then fail("请先停止旧 EQoS，再完成配置迁移") end
 		end
-		for _, key in ipairs({ "enabled", "download", "upload" }) do uci:set("mtk-hqos", "global", key, old[key] or "0") end
-		uci:foreach("eqos", "device", function(source)
-			local section = uci:add("mtk-hqos", "rule")
-			uci:set("mtk-hqos", section, "enabled", source.enabled or "1")
-			uci:set("mtk-hqos", section, "engine", tonumber(source.queue or source.comment or 0) and tonumber(source.queue or source.comment or 0) > 31 and "software" or "auto")
-			local selector = source.ip6 and source.ip6 ~= "" and "ip6" or
-				(source.mac and source.mac ~= "" and "mac" or "ip")
-			uci:set("mtk-hqos", section, "selector", selector)
-			if source.name and source.name ~= "" then uci:set("mtk-hqos", section, "name", source.name) end
-			uci:set("mtk-hqos", section, selector, source[selector] or "")
-			for _, key in ipairs({ "download", "upload" }) do uci:set("mtk-hqos", section, key, source[key] or "0") end
-		end)
 	end
-	uci:set("mtk-hqos", "global", "migrated", "1")
+	migrate_option("global", "migrated", "1")
 	assert(uci:save("mtk-hqos") and uci:commit("mtk-hqos"), "无法保存迁移配置")
 	cleanup_backups()
 	return true
