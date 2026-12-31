@@ -1,53 +1,54 @@
 BEGIN { OFS = "\t" }
 
-$1 == "P" && NF == 9 {
+function unsigned_counter(value) {
+    return value ~ /^[0-9]+$/ && (length(value) < 20 ||
+        (length(value) == 20 && ("x" value) <= "x18446744073709551615"))
+}
+
+# Keep baselines as decimal strings. Subtract high and low digits separately
+# so even counters beyond awk's exact integer range retain small increments.
+function delta(current, previous, diff) {
+    if (!unsigned_counter(current) || !unsigned_counter(previous)) return -1
+    current = substr("00000000000000000000" current, length(current) + 1)
+    previous = substr("00000000000000000000" previous, length(previous) + 1)
+    # Prefix both halves equally to prevent octal interpretation of padding.
+    diff = (("1" substr(current, 1, 14)) - ("1" substr(previous, 1, 14))) * 1000000
+    diff += ("1" substr(current, 15)) - ("1" substr(previous, 15))
+    return diff < 0 || diff > 9007199254740991 ? -1 : diff
+}
+
+$1 == "P" && NF == 9 && $3 ~ /^[0-9]+$/ {
     name = $2
     previous_time[name] = $3 + 0
-    previous_tx_ok[name] = $4 + 0
-    previous_tx_fail[name] = $5 + 0
-    previous_rx_ok[name] = $6 + 0
-    previous_rx_crc[name] = $7 + 0
-    previous_rx_bytes[name] = $8 + 0
-    previous_tx_bytes[name] = $9 + 0
+    for (i = 4; i <= 9; i++) baseline[name, i] = $i
     seen[name] = 1
     next
 }
 
-$1 == "C" && NF == 9 {
+$1 == "C" && NF == 9 && $3 ~ /^[0-9]+$/ {
+    if (!unsigned_counter($8) || !unsigned_counter($9)) next
     name = $2
     at = $3 + 0
-    tx_ok = $4 + 0
-    tx_fail = $5 + 0
-    rx_ok = $6 + 0
-    rx_crc = $7 + 0
-    rx_bytes = $8 + 0
-    tx_bytes = $9 + 0
-    print "N", name, at, tx_ok, tx_fail, rx_ok, rx_crc, rx_bytes, tx_bytes
+    print "N" substr($0, 2)
 
     if (!seen[name] || at <= previous_time[name]) next
     elapsed = at - previous_time[name]
-    rx_delta = rx_bytes - previous_rx_bytes[name]
-    tx_delta = tx_bytes - previous_tx_bytes[name]
+    rx_delta = delta($8, baseline[name, 8])
+    tx_delta = delta($9, baseline[name, 9])
     if (rx_delta < 0 || tx_delta < 0 || elapsed > 300) next
 
     tx_percent = "-"
-    if (tx_ok >= 0 && tx_fail >= 0 &&
-        previous_tx_ok[name] >= 0 && previous_tx_fail[name] >= 0) {
-        ok_delta = tx_ok - previous_tx_ok[name]
-        fail_delta = tx_fail - previous_tx_fail[name]
-        if (ok_delta >= 0 && fail_delta >= 0 && ok_delta + fail_delta > 0)
-            tx_percent = sprintf("%.1f", 100 * fail_delta / (ok_delta + fail_delta))
-    }
+    ok_delta = delta($4, baseline[name, 4])
+    fail_delta = delta($5, baseline[name, 5])
+    if (ok_delta >= 0 && fail_delta >= 0 && ok_delta + fail_delta > 0)
+        tx_percent = sprintf("%.1f", 100 * fail_delta / (ok_delta + fail_delta))
 
     rx_percent = "-"
-    if (rx_ok >= 0 && rx_crc >= 0 &&
-        previous_rx_ok[name] >= 0 && previous_rx_crc[name] >= 0) {
-        ok_delta = rx_ok - previous_rx_ok[name]
-        crc_delta = rx_crc - previous_rx_crc[name]
-        if (ok_delta >= 0 && crc_delta >= 0 && ok_delta + crc_delta > 0)
-            rx_percent = sprintf("%.1f", 100 * crc_delta / (ok_delta + crc_delta))
-    }
+    ok_delta = delta($6, baseline[name, 6])
+    crc_delta = delta($7, baseline[name, 7])
+    if (ok_delta >= 0 && crc_delta >= 0 && ok_delta + crc_delta > 0)
+        rx_percent = sprintf("%.1f", 100 * crc_delta / (ok_delta + crc_delta))
 
-    print "H", at, name, sprintf("%.0f", rx_delta / elapsed),
+    print "H", sprintf("%.0f", at), name, sprintf("%.0f", rx_delta / elapsed),
         sprintf("%.0f", tx_delta / elapsed), tx_percent, rx_percent
 }

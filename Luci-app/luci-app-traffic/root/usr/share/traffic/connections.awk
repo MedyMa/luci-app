@@ -274,7 +274,12 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         if(!(field in tracked))continue
         if(pos) {
             v=substr(t,pos+1); fields_t=2
-            if(index(v,"=")) { fields_t=split(t,a,"="); v=a[2] }
+            # Never rescue a numeric prefix after the native reader rejected
+            # a torn field. Bad source tags only remove attribution proof.
+            if(index(v,"=")) {
+                fields_t=3
+                if(field!~/^(ct_src|sw_orig|sw_reply|ppe_orig|ppe_reply)$/)malformed=1
+            }
         } else {
             v=""; fields_t=1
         }
@@ -311,7 +316,9 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
         }
         else if(field=="traffic_id") {
             nids+=fields_t==2?1:2
-            if(!uint(v))malformed=1; else id=v
+            # Use the same canonical decimal lifetime as the native reader.
+            # A padded ID or zone would give an existing flow a second key.
+            if(!dec(v) || v=="0")malformed=1; else id=v
             # Both 25.12 views put the two lifetime pairs immediately after
             # the ID. Only consume a complete validated group. Any preceding
             # or following duplicates still reach the normal count checks.
@@ -320,15 +327,15 @@ ring && !descending && $6=="CLOSED" && $(NF-1) ~ /^closed_seq=[1-9][0-9]*$/ && s
                index($(i+3),"packets_total=")==1 && index($(i+4),"bytes_total=")==1) {
                 tp1=substr($(i+1),15); tb1=substr($(i+2),13)
                 tp2=substr($(i+3),15); tb2=substr($(i+4),13)
-                if(uint(tp1) && uint(tb1) && uint(tp2) && uint(tb2)) {
+                if(dec(tp1) && dec(tb1) && dec(tp2) && dec(tb2)) {
                     nt=npt=2; i+=4
                 }
             }
-        } else if(field=="bytes_total") { if(!uint(v))malformed=1; if(++nt==1)tb1=v; else tb2=v }
-        else if(field=="packets_total") { if(!uint(v))malformed=1; if(++npt==1)tp1=v; else tp2=v }
+        } else if(field=="bytes_total") { if(!dec(v))malformed=1; if(++nt==1)tb1=v; else tb2=v }
+        else if(field=="packets_total") { if(!dec(v))malformed=1; if(++npt==1)tp1=v; else tp2=v }
         else if(field=="zone" || field=="zone-orig") {
             nzones+=fields_t==2?1:2
-            if(v!~/^[0-9]+$/||v+0>65535)malformed=1
+            if(!dec(v)||v+0>65535)malformed=1
             else { zone=v; dirzone=field=="zone-orig" }
         } else if(field=="closed_seq") {
             if(++nseq!=1 || fields_t!=2 || !dec(v) || v=="0")bad=1

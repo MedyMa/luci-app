@@ -69,36 +69,74 @@ local function hnat_hook_enabled()
 	end
 end
 
+-- Parse one passive snapshot. A missing engine invalidates the aggregate,
+-- but does not turn the other engines into zeroes.
 local function ppe_stats(fd)
+	local raw = fd:read(16385)
+	if not raw or #raw > 16384 or raw:sub(-1) ~= "\n" or raw:find("%z") then
+		return { COVERAGE="incomplete" }
+	end
+	local fields = { BIND=true, ALL=true, AVAILABLE=true, IPV4=true, IPV6=true, OTHER=true,
+		INVALID=true, UNBOUND=true, FIN=true, BUCKET_B0=true, BUCKET_B1=true,
+		BUCKET_B2=true, BUCKET_B3=true, BUCKET_B4=true }
 	local rows, declared, version, inferred = {}, nil, nil, 0
-	local fields = { BIND=true, ALL=true, AVAILABLE=true, IPV4=true, IPV6=true, OTHER=true }
-	for line in fd:lines() do
+	for line in raw:gmatch("[^\n]+") do
 		local key, value = line:match("^%s*([%w_]+)%s*=%s*(%d+)%s*$")
+		if key and (#value > 10 or tonumber(value) > 4294967295) then
+			return { COVERAGE="invalid" }
+		end
 		if key == "PPE_NUM" then
+			if declared then return { COVERAGE="invalid" } end
 			declared = tonumber(value)
 		elseif key == "STATS_VERSION" then
+			if version then return { COVERAGE="invalid" } end
 			version = tonumber(value)
 		else
-			local field, id = (key or ""):match("^(%w+)_PPE(%d+)$")
+			local field, id = (key or ""):match("^([%w_]+)_PPE(%d+)$")
 			local index = tonumber(id)
-			if index and index < 16 and fields[field] then
-				rows[index] = rows[index] or {}
-				rows[index][field] = value
+			if index and fields[field] then
+				if index >= 16 then return { COVERAGE="invalid" } end
+				local row = rows[index] or {}
+				if row[field] then return { COVERAGE="invalid" } end
+				rows[index], row[field] = row, tonumber(value)
 				inferred = math.max(inferred, index + 1)
+			elseif not key and line:match("^%s*[%w_]+%s*=") then
+				return { COVERAGE="invalid" }
 			end
 		end
 	end
-	-- Legacy MediaTek hnat_stats labels the currently selected debug state BIND.
-	-- Only the versioned passive snapshot identifies actual hardware bindings.
+	-- Older debug-state counters cannot prove the number of bindings.
 	local count = declared or (not version and inferred or 0)
-	if count > 16 then count = 0 end
-	local result = { PPE_NUM=tostring(count), STATS_VERSION=version and tostring(version) }
+	if count < 1 or count > 16 or inferred > count then return { COVERAGE="invalid" } end
+	local result = { PPE_NUM=tostring(count), STATS_VERSION=version and tostring(version),
+		COVERAGE=version == 2 and "complete" or "unsupported" }
 	for i = 0, count - 1 do
 		local row = rows[i] or {}
-		if version == 2 and row.AVAILABLE == "1" then
-			for field, value in pairs(row) do result[field .. "_PPE" .. i] = value end
+		local valid = version == 2 and row.AVAILABLE == 1 and row.ALL and row.ALL > 0
+			and row.BIND and row.BIND <= row.ALL
+		if valid and (row.IPV4 or row.IPV6 or row.OTHER) then
+			valid = row.IPV4 and row.IPV6 and row.OTHER and row.IPV4 + row.IPV6 + row.OTHER == row.BIND
+		end
+		if valid and (row.INVALID or row.UNBOUND or row.FIN) then
+			valid = row.INVALID and row.UNBOUND and row.FIN
+				and row.INVALID + row.UNBOUND + row.FIN + row.BIND == row.ALL
+		end
+		local bins, buckets, bindings = 0, 0, 0
+		for n = 0, 4 do
+			local v = row["BUCKET_B" .. n]
+			if v then bins, buckets, bindings = bins + 1, buckets + v, bindings + n * v end
+		end
+		if valid and bins > 0 then
+			valid = bins == 5 and buckets * 4 == row.ALL and bindings == row.BIND
+			if valid then
+				row.BUCKETS, row.FULL4, row.GE3 = buckets, row.BUCKET_B4, row.BUCKET_B3 + row.BUCKET_B4
+			end
+		end
+		if valid then
+			for field, value in pairs(row) do result[field .. "_PPE" .. i] = tostring(value) end
 		else
 			result["AVAILABLE_PPE" .. i] = "0"
+			if version == 2 then result.COVERAGE = "incomplete" end
 		end
 	end
 	return result
@@ -180,7 +218,7 @@ local methods = {
 	getMTKPPEStat = {
 		call = function()
 			local enabled, root = hnat_hook_enabled()
-			local result = { PPE_NUM="0" }
+			local result = enabled == false and { PPE_NUM="0", COVERAGE="disabled" } or { COVERAGE="unavailable" }
 			if enabled then
 				local fd = io.open(root .. "/hnat_stats", "r")
 				if fd then

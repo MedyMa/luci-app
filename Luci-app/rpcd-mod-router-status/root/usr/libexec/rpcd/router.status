@@ -170,7 +170,7 @@ get_wireless_history() {
 
 # Optional bounded NPU metadata. No traffic/LuCI dependency or device writes.
 get_npu_status() {
-	local status rc schema npu_type tunnels_type accounting_type
+	local status rc schema schema_type npu_type tunnels_type accounting_type
 	if [ ! -x /usr/bin/mtk-tops-status ]; then
 		printf '{"available":false,"coverage":"provider_missing"}\n'
 		return
@@ -188,11 +188,12 @@ get_npu_status() {
 	# json_load() alone may evaluate empty parser output and return success.
 	if jshn -r "$status" >/dev/null 2>&1 && json_load "$status" 2>/dev/null; then
 		json_get_var schema schema
+		json_get_type schema_type schema
 		json_get_type npu_type npu
 		json_get_type tunnels_type tunnels
 		json_get_type accounting_type accounting
-		case "$schema:$npu_type:$tunnels_type:$accounting_type" in
-			2:object:object:object|3:object:object:object|4:object:object:object)
+		case "$schema_type:$schema:$npu_type:$tunnels_type:$accounting_type" in
+			int:[234]:object:object:object)
 				printf '%s\n' "$status"
 				return ;;
 		esac

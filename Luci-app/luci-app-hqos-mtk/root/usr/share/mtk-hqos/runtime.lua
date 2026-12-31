@@ -68,7 +68,8 @@ local function qos_status()
 	for key, value in (read(HNAT .. "/qos_status") or ""):gmatch("([%w_]+)=([%w]+)") do out[key] = tonumber(value) or value end
 	return out
 end
-local function queue(id)
+local function queue(id, snapshot)
+	if snapshot then return snapshot.queues[id] end
 	local content = read(HNAT .. "/qdma_txq" .. id)
 	if not content then return nil end
 	local result = { id = id, scheduler = tonumber(content:match("scheduler:%s*(%d+)")), hw_resv = tonumber(content:match("hw resv:%s*(%d+)")), sw_resv = tonumber(content:match("sw resv:%s*(%d+)")) }
@@ -81,20 +82,29 @@ local function queue(id)
 	result.drops = tonumber(content:match("packet drop:%s*(%d+)"))
 	return result
 end
-local function scheduler(id)
+local function scheduler(id, snapshot)
+	if snapshot then return snapshot.schedulers[id] end
 	local content = read(HNAT .. "/qdma_sch" .. id)
 	if not content then return nil end
 	local enable, mode, rate = content:match("\n([01])%s+(%u+)%s+(%d+)")
 	if not enable or (mode ~= "SP" and mode ~= "WRR") then return nil end
 	return { id = id, enable = tonumber(enable), mode = mode:lower(), rate = tonumber(rate) }
 end
-local function caps()
+local function caps(snapshot)
 	local status = qos_status()
 	local result = { queues = {}, schedulers = {}, queue_mask = status.queue_mask or 0, queue_first = status.queue_first or 16, hnat_enabled = trim(read(HNAT .. "/hook_toggle")) == "enabled", control = status.control_abi == 1 and status.software_mark == 128 and status.packet_mark == 16384 and fs.access(HNAT .. "/qos_control"), mode = status.mode, dscp = status.dscp_mapping }
 	-- Broken symlinks are not queues. Do not infer a contiguous ID space.
 	for id = 0, 63 do local item = queue(id); if item then result.queues[#result.queues + 1] = item end end
 	for id = 0, 3 do local item = scheduler(id); if item then result.schedulers[#result.schedulers + 1] = item end end
 	result.usable = result.hnat_enabled and result.control and result.dscp == 0 and #result.queues > 1
+	-- Only status supplies a snapshot. A missing ID stays missing throughout
+	-- this request, even if the hardware changes after the initial scan.
+	if snapshot then
+		snapshot.status, snapshot.hnat_enabled = status, result.hnat_enabled
+		snapshot.queues, snapshot.schedulers = {}, {}
+		for _, item in ipairs(result.queues) do snapshot.queues[item.id] = item end
+		for _, item in ipairs(result.schedulers) do snapshot.schedulers[item.id] = item end
+	end
 	return result
 end
 local function configuration()
@@ -168,13 +178,15 @@ end
 local function same_queue(a, b)
 	return a and b and qargs(a) == qargs(b) and a.sw_resv == b.sw_resv
 end
-local function hardware_verify(state)
+local function hardware_verify(state, snapshot)
 	local expected_state = state.expected or {}
-	local status = qos_status()
+	local status = snapshot and snapshot.status or qos_status()
 	if state.plan.control and (status.mode ~= expected_state.mode or status.packet_owned ~= 1 or status.dscp_mapping ~= 0) then return nil, "HNAT QoS 模式已被其他服务修改" end
-	for _, target in ipairs(expected_state.queues or {}) do if not same_queue(queue(target.id), target) then return nil, "硬件队列配置发生变化：" .. target.id end end
+	for _, target in ipairs(expected_state.queues or {}) do
+		if not same_queue(queue(target.id, snapshot), target) then return nil, "硬件队列配置发生变化：" .. target.id end
+	end
 	for _, target in ipairs(expected_state.schedulers or {}) do
-		local current = scheduler(target.id)
+		local current = scheduler(target.id, snapshot)
 		if not current or sargs(current) ~= sargs(target) then return nil, "硬件调度器配置发生变化：" .. target.id end
 	end
 	return true
@@ -199,10 +211,15 @@ local function verify_leaves(plan, dev)
 	end
 	return true
 end
-local function verify(state)
-	local ok, message = hardware_verify(state)
+local function verify(state, snapshot)
+	local ok, message = hardware_verify(state, snapshot)
 	if not ok then return nil, message end
-	if state.plan.control and trim(read(HNAT .. "/hook_toggle")) ~= "enabled" then return nil, "HNAT 已关闭" end
+	if state.plan.control then
+		local enabled
+		if snapshot then enabled = snapshot.hnat_enabled
+		else enabled = trim(read(HNAT .. "/hook_toggle")) == "enabled" end
+		if not enabled then return nil, "HNAT 已关闭" end
+	end
 	if state.plan.software then
 		local owned = decode(STATE .. "/tc.json")
 		if not owned or not fs.stat("/sys/class/net/" .. IFB) then return nil, "软件整形接口不可用" end
@@ -429,9 +446,10 @@ end
 function M.status()
 	local config = configuration()
 	local state = decode(STATE .. "/state.json")
-	local hardware = caps()
+	local snapshot = state and {}
+	local hardware = caps(snapshot)
 	local valid, message
-	if state then valid, message = verify(state) end
+	if state then valid, message = verify(state, snapshot) end
 	local result = { schema = 1, enabled = core.enabled(config.global.enabled), applied = valid == true and fs.access(STATE .. "/active") or false, owned = fs.access(STATE .. "/baseline.json") or false, hnat = hardware.hnat_enabled, available = hardware.usable, total_queues = #hardware.queues, queue_mask = hardware.queue_mask, queues = {}, rules = {}, error = trim(read(STATE .. "/error", 1024)) }
 	if state then
 		result.applied_at = state.applied_at
@@ -440,7 +458,7 @@ function M.status()
 			result.rules[#result.rules + 1] = { id = rule.id, name = rule.name, path = rule.path, up_qid = rule.up_qid, down_qid = rule.down_qid, pending_address = rule.mac ~= nil and #rule.addresses == 0, upload = rule.upload, download = rule.download }
 		end
 		for _, target in ipairs(state.expected.queues) do
-			local item = queue(target.id)
+			local item = queue(target.id, snapshot)
 			if item then result.queues[#result.queues + 1] = { id = item.id, direction = target.direction, scheduler = item.scheduler, rate_kbps = item.max_enable == 1 and item.rate or 0, packets = item.packets, bytes = item.bytes, drops = item.drops, verified = same_queue(item, target) } end
 		end
 	end

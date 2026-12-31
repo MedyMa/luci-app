@@ -56,6 +56,63 @@ def label(value):
     return ""
 
 
+def writeback(data):
+    """Verify Traffic's optional CT source partition without adding any bytes."""
+    proof = data["ct_sources"]
+    coverage = proof["coverage"]
+    if count(proof["schema"]) != 1 or coverage not in ("observed", "partial"):
+        raise ValueError("unsupported CT source partition")
+
+    missing = 0
+    if "attribution" in data:
+        # The gateway window is a subset of the classified client traffic.
+        ledger = data["attribution"]
+        clients = count(ledger["client_bytes"])
+        missing = count(ledger["unknown_bytes"])
+        if (
+            clients + count(ledger["router_bytes"]) + missing
+            != count(ledger["observed_bytes"])
+            or missing != count(ledger["unknown_orig"]) + count(ledger["unknown_reply"])
+            or ledger["coverage"] != ("partial" if missing else "classified")
+            or data["up"] + data["down"] > clients
+        ):
+            raise ValueError("inconsistent CT attribution")
+
+    rows = data["rows"]
+    # Older windows only carry totals. If any row supplies a partition,
+    # require it on every row, including overflow and unconfirmed traffic.
+    detailed = "attribution" in data or any("ct_sources" in row for row in rows)
+    keys = ("software", "ppe_written", "unknown")
+    written = unknown = 0
+    for direction in ("up", "down"):
+        totals = {k: count(proof[direction][k]) for k in keys}
+        if sum(totals.values()) != data[direction]:
+            raise ValueError("CT source totals disagree")
+        if detailed:
+            sums = dict.fromkeys(keys, 0)
+            for row in rows:
+                parts = row["ct_sources"][direction]
+                values = {k: count(parts[k]) for k in keys}
+                if sum(values.values()) != row[direction]:
+                    raise ValueError("CT row totals disagree")
+                for key in keys:
+                    sums[key] += values[key]
+            if sums != totals:
+                raise ValueError("CT rows disagree with sources")
+        written += totals["ppe_written"]
+        unknown += totals["unknown"]
+
+    if unknown and coverage == "observed":
+        raise ValueError("inconsistent CT coverage")
+    if data["coverage"] == "limited" or missing:
+        coverage = "partial"
+    result = dict(writeback_coverage=coverage, writeback_unknown=unknown)
+    # Partial observations can prove a positive lower bound, never a zero.
+    if written or coverage == "observed":
+        result["writeback"] = written
+    return result
+
+
 def window(data, now, tick):
     """Use a single reconciled Traffic interval. Repeated polls never accrue bytes."""
     start, end, expires, ms, stamp, up, down = (
@@ -135,16 +192,7 @@ def window(data, now, tick):
     # CT writeback is already included in total. An absent or damaged partition
     # can never establish a hardware zero or invalidate application accounting.
     with contextlib.suppress(*ERRORS):
-        proof = data["ct_sources"]
-        if count(proof["schema"]) == 1 and proof["coverage"] in ("observed", "partial"):
-            parts = [
-                tuple(
-                    count(proof[d][k]) for k in ("software", "ppe_written", "unknown")
-                )
-                for d in ("up", "down")
-            ]
-            if list(map(sum, parts)) == sums:
-                stats["writeback"] = sum(p[1] for p in parts)
+        stats.update(writeback(data))
     return stats, owners
 
 
@@ -298,6 +346,7 @@ def hardware(report, split, before, after, lan):
         "ms": ms,
         "npu": npu,
         "cpu": cpu,
+        "total": total,
         "skipped": omitted,
         "missed": missed,
     }, clients
@@ -343,6 +392,12 @@ def snapshot(api):
     )
     out["devices"] = [dict(mac=hw, **data) for hw, data in rows[:64]]
     out["truncated"] = len(rows) > 64
+    if out["truncated"] and "hardware" in out:
+        # Reconcile the bounded response with its own PPE window, independently
+        # of the Traffic interval. An omitted device still consumed these bytes.
+        out["hardware"]["skipped"] += sum(
+            sum(data["ppe"]) for _, data in rows[64:] if "ppe" in data
+        )
     return out
 
 

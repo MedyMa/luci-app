@@ -46,6 +46,33 @@ PPE_FIELDS = set(PPE_ORDER)
 PPE_FLAGS = {'paused', 'quarantine'}
 
 
+def ppe_account_epoch(raw):
+    # Despite its name, this timestamp is set when the whole HNAT ledger
+    # is allocated. A driver reload can replace it without a new boot_id.
+    # Check singleton controls before either parser can accept a stale
+    # enabled line alongside a second, disabled one.
+    if (raw.count(b'experimental_enabled=') != 1 or raw.count(b'poll_enabled=') != 1
+            or raw.count(b'poll_active_owned_slots_total=') != 1):
+        raise ValueError('ambiguous PPE polling state')
+    if b'ipv6_account_' not in raw:
+        return None
+    fields = {}
+    for line in raw.splitlines():
+        if b'ipv6_account_' not in line:
+            continue
+        key, _, value = line.partition(b'=')
+        if (key not in (b'ipv6_account_epoch', b'ipv6_account_engines', b'ipv6_account_polling')
+                or key in fields or not value.isdigit() or len(value) > 20 or value.startswith(b'0')):
+            raise ValueError('invalid PPE ledger metadata')
+        fields[key] = int(value)
+    epoch = fields.get(b'ipv6_account_epoch', 0)
+    # Both parsers require all three engines and an active poller.
+    if (not 0 < epoch < 1 << 64 or fields.get(b'ipv6_account_engines') != 3
+            or fields.get(b'ipv6_account_polling') != 1):
+        raise ValueError('incomplete or inactive PPE ledger')
+    return epoch
+
+
 def ppe_sample():
     with open('/proc/sys/kernel/random/boot_id') as stream:
         boot = stream.read(64).strip()
@@ -55,11 +82,15 @@ def ppe_sample():
     end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
     if not boot or len(raw) > 32768 or end-start > 250:
         raise ValueError('inactive or incomplete ledger')
+    epoch = ppe_account_epoch(raw)
     import traffic_native
     rows = traffic_native.ppe(raw, PPE_ORDER)
     if rows is None:
         rows = reference_ppe(raw.decode('ascii').replace('\r\n', '\n').replace('\r', '\n'))
-    return dict(boot=boot, start=start, end=end, rows=rows)
+    sample = dict(boot=boot, start=start, end=end, rows=rows)
+    if epoch is not None:
+        sample['account_epoch'] = epoch
+    return sample
 
 
 def reference_ppe(raw):
@@ -99,6 +130,13 @@ def ppe_interval(previous, current, tick, last_tick):
         return dict(coverage='unaligned')
     if any(set(snapshot['rows']) != {'0','1','2'} for snapshot in (current, previous)):
         return dict(coverage='unavailable')
+    # Only use the legacy comparison if neither sample has an epoch.
+    if 'account_epoch' in previous or 'account_epoch' in current:
+        old, new = previous.get('account_epoch'), current.get('account_epoch')
+        if any(type(v) is not int or not 0 < v < 1 << 64 for v in (old, new)):
+            return dict(coverage='unavailable')
+        if old != new:
+            return dict(coverage='reset')
     import traffic_native
     computed = traffic_native.ppe_delta(previous['rows'], current['rows'], PPE_ORDER, PPE_DELTA_ORDER)
     if computed is None:
@@ -162,6 +200,35 @@ def sources(counts):
     up, down, su, sd, pu, pd = counts
     return dict(up=dict(software=su, ppe_written=pu, unknown=up-su-pu),
                 down=dict(software=sd, ppe_written=pd, unknown=down-sd-pd))
+
+
+def checked_attribution(ledger):
+    fields = ('observed_bytes', 'client_bytes', 'router_bytes', 'unknown_bytes', 'unknown_orig', 'unknown_reply')
+    if (not isinstance(ledger, dict) or
+            any(type(ledger.get(k)) is not int or not 0 <= ledger[k] < 2**53 for k in fields) or
+            ledger['observed_bytes'] != sum(ledger[k] for k in fields[1:4]) or
+            ledger['unknown_bytes'] != ledger['unknown_orig'] + ledger['unknown_reply']):
+        raise ValueError('invalid CT attribution')
+    if ledger.get('coverage') != ('partial' if ledger['unknown_bytes'] else 'classified'):
+        raise ValueError('inconsistent CT coverage')
+    return {k: ledger[k] for k in (*fields, 'coverage')}
+
+
+def check_source_totals(proof, ledger, sums):
+    # Both CT readers partition the same observed bytes. Original/reply
+    # directions can flip for inbound clients, so compare combined limits.
+    limits = {}
+    for key in ('software', 'ppe_written', 'unknown'):
+        pair = [proof[d][key] for d in ('orig', 'reply')]
+        if any(type(v) is not int or not 0 <= v < 1 << 53 for v in pair):
+            raise ValueError('invalid CT source count')
+        limits[key] = sum(pair)
+    total = sum(limits.values())
+    if (total >= 1 << 53 or (ledger is not None and total != ledger['observed_bytes'])
+            or (proof['coverage'] == 'observed' and (limits['unknown'] or proof.get('rejected')))
+            or sums[0] + sums[1] > total or sums[2] + sums[3] > limits['software']
+            or sums[4] + sums[5] > limits['ppe_written']):
+        raise ValueError('inconsistent CT source totals')
 
 
 def aggregate(current, old, enabled):
@@ -267,18 +334,10 @@ def publish(mode, interval, catalogue_cache=None):
                any(status.get(k) for k in ('invalid_rows', 'unknown_baselines', 'counter_resets')))
     ledger = status.get('attribution')
     if ledger is not None:
-        fields = ('observed_bytes', 'client_bytes', 'router_bytes', 'unknown_bytes', 'unknown_orig', 'unknown_reply')
-        if (not isinstance(ledger, dict) or
-                any(type(ledger.get(k)) is not int or not 0 <= ledger[k] < 2**53 for k in fields) or
-                ledger['observed_bytes'] != sum(ledger[k] for k in fields[1:4]) or
-                ledger['unknown_bytes'] != ledger['unknown_orig'] + ledger['unknown_reply']):
-            raise ValueError('invalid CT attribution')
-        if ledger.get('coverage') != ('partial' if ledger['unknown_bytes'] else 'classified'):
-            raise ValueError('inconsistent CT coverage')
-        ledger = {k: ledger[k] for k in (*fields, 'coverage')}
+        ledger = checked_attribution(ledger)
         partial |= ledger['unknown_bytes'] > 0
     proof = status.get('ct_sources', {})
-    enabled = (isinstance(proof, dict) and proof.get('schema') == 1 and
+    enabled = (isinstance(proof, dict) and type(proof.get('schema')) is int and proof['schema'] == 1 and
                proof.get('coverage') in ('observed', 'partial'))
     groups, omitted, expected = aggregate(current, old, enabled)
     del current, old
@@ -328,11 +387,7 @@ def publish(mode, interval, catalogue_cache=None):
         # A damaged companion cannot prove more bytes than the whole
         # CT cut for either source. Leave the principal ledger intact.
         try:
-            for index, key in ((2, 'software'), (4, 'ppe_written')):
-                limits = [proof[d][key] for d in ('orig', 'reply')]
-                if (any(type(v) is not int or v < 0 for v in limits) or
-                        sums[index]+sums[index+1] > sum(limits)):
-                    raise ValueError('invalid source subset')
+            check_source_totals(proof, ledger, sums)
         except (TypeError, KeyError, ValueError):
             for values in grouped + [sums]:
                 values[2:] = [0] * 4
@@ -425,6 +480,12 @@ def path_totals(data, now, mono):
         raise ValueError('no source proof')
     result = dict(schema=1, coverage=proof['coverage'], end=end, interval_ms=duration,
                   remaining_ms=remaining, up=up, down=down)
+    if 'attribution' in data:
+        ledger = checked_attribution(data['attribution'])
+        if up + down > ledger['client_bytes']:
+            raise ValueError('gateway exceeds CT clients')
+        if ledger['unknown_bytes']:
+            result['coverage'] = 'partial'
     if data['coverage'] == 'limited':
         result['coverage'] = 'partial'
     for direction in ('up', 'down'):
