@@ -4,7 +4,6 @@
 local json = require "luci.jsonc"
 local fs   = require "nixio.fs"
 local util = require "luci.util"
-local sys  = require "luci.sys"
 
 string.trim = util.trim
 
@@ -142,9 +141,47 @@ local function ppe_stats(fd)
 	return result
 end
 
-local function has_mediatek_wireless_dat()
-	return fs.stat("/etc/wireless/mediatek", "type") == "dir" and
-		sys.call("set -- /etc/wireless/mediatek/*.dat; [ -e \"$1\" ]") == 0
+local function whnat_enabled(path, remaining)
+	local marker = "WHNAT=1"
+	if remaining < #marker then return false end
+	local fd = io.open(path, "rb")
+	if not fd then return false end
+
+	-- Stop at the original size even if the profile grows during this RPC.
+	-- Preserve the literal substring match across consecutive reads.
+	local tail = ""
+	while remaining > 0 do
+		local chunk = fd:read(math.min(remaining, 4096))
+		if not chunk or #chunk == 0 then break end
+		remaining = remaining - #chunk
+		local window = tail .. chunk
+		if window:find(marker, 1, true) then
+			fd:close()
+			return true
+		end
+		tail = window:sub(1 - #marker)
+	end
+	fd:close()
+	return false
+end
+
+local function hnat_partial()
+	local root = "/etc/wireless/mediatek"
+	local entries = fs.dir(root)
+	if not entries then return false end
+	local present = false
+	for name in entries do
+		-- Match the shell's *.dat glob, excluding dotfiles and dangling links.
+		if name:sub(1, 1) ~= "." and name:sub(-4) == ".dat" then
+			local path = root .. "/" .. name
+			local info = fs.stat(path)
+			if info and info.type == "reg" then
+				present = true
+				if whnat_enabled(path, info.size) then return false end
+			end
+		end
+	end
+	return present
 end
 
 local methods = {
@@ -184,9 +221,7 @@ local methods = {
 			then
 				local hnat_note = ""
 
-				if has_mediatek_wireless_dat() and
-					sys.call("grep -q 'WHNAT=1' /etc/wireless/mediatek/*.dat") ~= 0
-				then
+				if hnat_partial() then
 					hnat_note = " / HNAT Partially Enabled"
 				end
 

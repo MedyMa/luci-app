@@ -82,11 +82,13 @@ def ppe_sample():
     end = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
     if not boot or len(raw) > 32768 or end-start > 250:
         raise ValueError('inactive or incomplete ledger')
-    epoch = ppe_account_epoch(raw)
     import traffic_native
-    rows = traffic_native.ppe(raw, PPE_ORDER)
-    if rows is None:
+    parsed = traffic_native.ppe(raw, PPE_ORDER, epoch_reader=ppe_account_epoch)
+    if parsed is None:
+        epoch = ppe_account_epoch(raw)
         rows = reference_ppe(raw.decode('ascii').replace('\r\n', '\n').replace('\r', '\n'))
+    else:
+        epoch, rows = parsed
     sample = dict(boot=boot, start=start, end=end, rows=rows)
     if epoch is not None:
         sample['account_epoch'] = epoch

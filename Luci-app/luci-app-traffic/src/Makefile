@@ -3,7 +3,7 @@
 
 compile: connections observer libtraffic.so npu-cache
 
-connections: connections.c
+connections: connections.c observe.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -o $@ $< $(LDFLAGS)
 
 observer: observer.c packets.c observe.h packets.h dns.h

@@ -20,9 +20,11 @@ if os.getenv('TRAFFIC_NATIVE') != '0':
             _lib.traffic_ppe_delta.argtypes = [ct.POINTER(ct.c_uint64), ct.c_size_t,
                                                ct.POINTER(ct.c_int64), ct.c_size_t]
             _lib.traffic_ppe_delta.restype = ct.c_int
-        if hasattr(_lib, 'traffic_ppe'):
-            _lib.traffic_ppe.argtypes = [ct.c_char_p, ct.c_size_t, ct.POINTER(ct.c_uint64), ct.c_size_t]
-            _lib.traffic_ppe.restype = ct.c_int
+        for _name in ('traffic_ppe', 'traffic_ppe_snapshot'):
+            _parser = getattr(_lib, _name, None)
+            if _parser is not None:
+                _parser.argtypes = [ct.c_char_p, ct.c_size_t, ct.POINTER(ct.c_uint64), ct.c_size_t]
+                _parser.restype = ct.c_int
         if hasattr(_lib, 'traffic_dnsmap'):
             _lib.traffic_dnsmap.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_uint, ct.c_char_p, ct.c_uint]
             _lib.traffic_dnsmap.restype = ct.c_int
@@ -69,15 +71,23 @@ def ppe_delta(previous, current, fields, delta_fields):
     return None
 
 
-def ppe(raw, fields):
-    if not hasattr(library, 'traffic_ppe') or len(raw) > 32768:
+def ppe(raw, fields, *, epoch_reader=None):
+    # During a partial package upgrade the previous ABI can still parse
+    # counters. In that case the caller's metadata reader remains mandatory.
+    extended = epoch_reader is not None and hasattr(library, 'traffic_ppe_snapshot')
+    parser = getattr(library, 'traffic_ppe_snapshot' if extended else 'traffic_ppe', None)
+    if parser is None or len(raw) > 32768:
         return None
     try:
         width = len(fields)
-        values = (ct.c_uint64 * (3 * width))()
+        values = (ct.c_uint64 * (3 * width + int(extended)))()
         data = ct.create_string_buffer(raw)
-        if library.traffic_ppe(data, len(raw), values, len(values)):
-            return {str(i): dict(zip(fields, values[i*width:(i+1)*width])) for i in range(3)}
+        if parser(data, len(raw), values, len(values)):
+            rows = {str(i): dict(zip(fields, values[i*width:(i+1)*width])) for i in range(3)}
+            if epoch_reader is None:
+                return rows
+            epoch = (values[-1] or None) if extended else epoch_reader(raw)
+            return epoch, rows
     except (MemoryError, OSError):
         pass
     return None

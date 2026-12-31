@@ -208,23 +208,37 @@ def command(*args):
 
 
 def addresses():
+    # Older be14-ucg installations still provide the original ip reader.
+    links = None
+    with contextlib.suppress(ImportError, AttributeError):
+        import native_collect
+        links = native_collect.addresses("br-lan")
+    if links is None:
+        links = command("addr", "show", "dev", "br-lan")
     return [
         ip.ip_interface((r["local"], r["prefixlen"]))
-        for link in command("addr", "show", "dev", "br-lan")
+        for link in links
         for r in link["addr_info"]
         if r.get("scope") == "global" and r["prefixlen"] > 0
     ]
 
 
 def bindings():
-    return routes(
-        command("neigh", "show", "dev", "br-lan"),
-        command("-6", "route", "show", "dev", "br-lan"),
-    )
+    # Each side of the observation window must read its own table, even
+    # when the DPDK monitor already supplied the byte counters.
+    direct = None
+    with contextlib.suppress(ImportError, AttributeError):
+        import native_collect
+        direct = native_collect.lan_neighbors("br-lan")
+    neighbours = command("neigh", "show", "dev", "br-lan") if direct is None else ()
+    entries = command("-6", "route", "show", "dev", "br-lan")
+    return routes(neighbours, entries, direct)
 
 
-def routes(neighbours, entries):
-    direct, delegated = {}, {}
+def routes(neighbours, entries, direct=None):
+    if direct is None:
+        direct = {}
+    delegated = {}
     for row in neighbours:
         hw = mac(row.get("lladdr"))
         if hw and set(row.get("state", [])) & {
@@ -281,7 +295,10 @@ def sample(api, mode, pid, lan):
         raise ValueError("no local observation")
     load_at = time.monotonic()
     load = api["live_load"]()
-    with open(api["PPE_WINDOW"], encoding="ascii") as stream:
+    # Old DPDK scripts expect text. Newer ones accept the immutable kernel
+    # dump directly and decode the same sample only on parser fallback.
+    binary = api.get("PPE_BINARY_WINDOW") is True
+    with open(api["PPE_WINDOW"], "rb" if binary else "r", encoding=None if binary else "ascii") as stream:
         fcntl.ioctl(stream, 0x5277)
         time.sleep(1)
         raw = stream.read(196609)
@@ -324,16 +341,24 @@ def hardware(report, split, before, after, lan):
     clients = {}
     rest = total - skipped - unknown
     omitted = skipped + unknown
+    # Index each LAN prefix length once. Multiple local addresses can
+    # share a subnet, but none may be attributed to a client.
+    local = {iface.ip for iface in lan}
+    prefixes = {4: {}, 6: {}}
+    for iface in lan:
+        net = iface.network
+        prefixes[net.version].setdefault(int(net.netmask), set()).add(int(net.network_address))
     for raw, pair in split.items():
         addr = ip.ip_address(raw)
+        value = int(addr)
         up, down = map(count, pair)
         rest -= up + down
         owner = owner_for(addr, before)
         if (
             not owner
             or owner != owner_for(addr, after)
-            or not any(addr in iface.network for iface in lan)
-            or any(addr == iface.ip for iface in lan)
+            or addr in local
+            or not any((value & mask) in bases for mask, bases in prefixes[addr.version].items())
         ):
             omitted += up + down
             continue
@@ -384,20 +409,22 @@ def snapshot(api):
             out["traffic"], traffic = window(
                 json.loads(raw), int(time.time()), boottime()
             )
+    # Traffic has at most 49 owners. Hardware-only rows have zero sort
+    # weight and follow them in insertion order, so they can be capped
+    # before sorting without changing the reported set or its ties.
+    truncated = False
     for owner, pair in counters.items():
+        if owner not in traffic and len(traffic) >= 64:
+            truncated = True
+            out["hardware"]["skipped"] += sum(pair)
+            continue
         traffic.setdefault(owner, {})["ppe"] = pair
     rows = sorted(
         traffic.items(),
         key=lambda pair: -(pair[1].get("up", 0) + pair[1].get("down", 0)),
     )
-    out["devices"] = [dict(mac=hw, **data) for hw, data in rows[:64]]
-    out["truncated"] = len(rows) > 64
-    if out["truncated"] and "hardware" in out:
-        # Reconcile the bounded response with its own PPE window, independently
-        # of the Traffic interval. An omitted device still consumed these bytes.
-        out["hardware"]["skipped"] += sum(
-            sum(data["ppe"]) for _, data in rows[64:] if "ppe" in data
-        )
+    out["devices"] = [dict(mac=hw, **data) for hw, data in rows]
+    out["truncated"] = truncated
     return out
 
 

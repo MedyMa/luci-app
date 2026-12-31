@@ -131,6 +131,16 @@ local function resolve(config)
 	for _, name in ipairs(list(config.global.wan, "wan wan6")) do network(name, wans) end
 	for dev in pairs(lans) do result.lan[#result.lan + 1] = dev end
 	for dev in pairs(wans) do if not lans[dev] then result.wan[#result.wan + 1] = dev end end
+	-- Only MAC selectors consume resolved.hosts. Keep both interface
+	-- snapshots, but avoid the lease scan and neighbour dumps otherwise.
+	local need_hosts = false
+	for _, rule in ipairs(config.rules) do
+		if rule.enabled ~= "0" and rule.selector == "mac" then
+			need_hosts = true
+			break
+		end
+	end
+	if not need_hosts then return result end
 	local seen = {}
 	local function host(mac, address)
 		local ok, normalized = pcall(core.mac, mac)
@@ -444,13 +454,13 @@ function M.apply(refresh)
 	fail(result)
 end
 function M.status()
-	local config = configuration()
+	local enabled = uci:get("mtk-hqos", "global", "enabled")
 	local state = decode(STATE .. "/state.json")
 	local snapshot = state and {}
 	local hardware = caps(snapshot)
 	local valid, message
 	if state then valid, message = verify(state, snapshot) end
-	local result = { schema = 1, enabled = core.enabled(config.global.enabled), applied = valid == true and fs.access(STATE .. "/active") or false, owned = fs.access(STATE .. "/baseline.json") or false, hnat = hardware.hnat_enabled, available = hardware.usable, total_queues = #hardware.queues, queue_mask = hardware.queue_mask, queues = {}, rules = {}, error = trim(read(STATE .. "/error", 1024)) }
+	local result = { schema = 1, enabled = core.enabled(enabled), applied = valid == true and fs.access(STATE .. "/active") or false, owned = fs.access(STATE .. "/baseline.json") or false, hnat = hardware.hnat_enabled, available = hardware.usable, total_queues = #hardware.queues, queue_mask = hardware.queue_mask, queues = {}, rules = {}, error = trim(read(STATE .. "/error", 1024)) }
 	if state then
 		result.applied_at = state.applied_at
 		if not valid and result.error == "" then result.error = message or "状态校验失败" end

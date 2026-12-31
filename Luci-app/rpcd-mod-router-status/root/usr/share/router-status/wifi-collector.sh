@@ -13,6 +13,7 @@ SYS_NET=${WIFI_SYS_NET:-/sys/class/net}
 STAT_AWK=${WIFI_STAT_AWK:-/usr/share/router-status/wifi-stat.awk}
 DELTA_AWK=${WIFI_DELTA_AWK:-/usr/share/router-status/wifi-delta.awk}
 HISTORY_AWK=${WIFI_HISTORY_AWK:-/usr/share/router-status/wifi-history.awk}
+NATIVE=${WIFI_NATIVE:-/usr/libexec/router-status-native}
 
 get_radio_stats() {
     local raw
@@ -30,24 +31,8 @@ get_radio_stats() {
     fi
 }
 
-sample_once() {
-    local now raw indexes index name ifname up rx tx stats
-    local current result next history temperatures
-    now=${WIFI_NOW:-$(date +%s)}
-    case "$now" in ''|*[!0-9]*) return 0 ;; esac
-    [ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" || return 0
-    raw=$("$RPCD" call getWirelessStatus 2>/dev/null) || return 0
-    json_load "$raw" 2>/dev/null || return 0
-    json_select radios 2>/dev/null || return 0
-    json_get_keys indexes
-
-    current="$STATE_DIR/wifi-current.$$"
-    result="$STATE_DIR/wifi-result.$$"
-    next="$STATE_DIR/wifi-next.$$"
-    history="$STATE_DIR/wifi-history.$$"
-    temperatures="$STATE_DIR/wifi-temperatures.$$"
-    : > "$current" || return 0
-    : > "$temperatures" || return 0
+radio_samples() {
+    local index name ifname up rx tx stats mode="$1"
     for index in $indexes; do
         json_select "$index" 2>/dev/null || continue
         json_get_var name name
@@ -62,6 +47,13 @@ sample_once() {
         read -r rx < "$SYS_NET/$ifname/statistics/rx_bytes" || continue
         read -r tx < "$SYS_NET/$ifname/statistics/tx_bytes" || continue
         case "$rx:$tx" in *[!0-9:]*|:*|*:) continue ;; esac
+        if [ "$mode" = native ]; then
+            # Fields are NUL separated. An empty name commits the complete batch.
+            printf '%s\000%s\000%s\000' "$name" "$rx" "$tx" || return 1
+            get_radio_stats "$ifname"
+            printf '\000' || return 1
+            continue
+        fi
         stats=$(get_radio_stats "$ifname" | awk -f "$STAT_AWK")
         set -- $stats
         [ "$#" -eq 5 ] || set -- -1 -1 -1 -1 -1
@@ -73,6 +65,31 @@ sample_once() {
         printf 'C\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "$name" "$now" "$1" "$2" "$3" "$4" "$rx" "$tx" >> "$current"
     done
+    if [ "$mode" = native ]; then printf '\000'; fi
+}
+
+sample_once() {
+    local now raw indexes current result next history temperatures
+    now=${WIFI_NOW:-$(date +%s)}
+    case "$now" in ''|*[!0-9]*) return 0 ;; esac
+    [ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" || return 0
+    raw=$("$RPCD" call getWirelessStatus 2>/dev/null) || return 0
+    json_load "$raw" 2>/dev/null || return 0
+    json_select radios 2>/dev/null || return 0
+    json_get_keys indexes
+    if [ -x "$NATIVE" ]; then
+        radio_samples native | "$NATIVE" sample "$STATE_DIR" "$now"
+        return
+    fi
+
+    current="$STATE_DIR/wifi-current.$$"
+    result="$STATE_DIR/wifi-result.$$"
+    next="$STATE_DIR/wifi-next.$$"
+    history="$STATE_DIR/wifi-history.$$"
+    temperatures="$STATE_DIR/wifi-temperatures.$$"
+    : > "$current" || return 0
+    : > "$temperatures" || return 0
+    radio_samples legacy
     mv "$temperatures" "$STATE_DIR/wifi-temperatures.tsv"
 
     if [ -r "$STATE_DIR/wifi-prev.tsv" ]; then

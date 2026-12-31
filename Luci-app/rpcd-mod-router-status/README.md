@@ -1,5 +1,21 @@
 # rpcd-mod-router-status
 
+Version 0.1.4-r5 includes target-specific native helpers for system metrics,
+wireless sampling and history, and the acceleration cache. Install the build
+matching the router architecture. The wireless collector feeds all active
+radios to one reducer per cycle. It subtracts unsigned 64-bit counters before
+rounding rates, keeps the existing TSV formats, and publishes each file by
+rename. The history RPC streams completed segments while retaining the last
+point per radio. Wireless batches and RPC helpers exit after each request.
+
+The default acceleration service uses one resident native process. While
+idle it checks the watch marker every two seconds without launching commands.
+For an active viewer it isolates the passive PPE read and optional NPU usage
+probe with separate two- and three-second deadlines. It publishes PPE first,
+then adds validated NPU utilization to the same snapshot. Each cycle ends with
+a five-second pause. Single-shot collection, custom source paths and systems
+without the native helper retain the shell collector.
+
 Version 0.1.4-r3 publishes the PPE snapshot atomically before the optional NPU
 query. A successful second publication fills in NPU usage without changing the
 PPE counters or their timestamps. NPU availability is independent of PPE.
@@ -55,7 +71,7 @@ resolution. Since 0.1.1, RAM storage also retains only the latest minute sample
 in each five-minute bucket; legacy files compact automatically on the next sample.
 For an aligned full day with three radios, 4,320 rows become 864, while the public
 history points and their rate/failure semantics stay the same. Sysfs counters use
-shell built-ins and history merging uses one awk pass to reduce process launches.
+shell built-ins and history merging runs in the native reducer.
 This reduces stored records and repeated file reads; it is not a measured claim
 about total process RSS or CPU usage. There is no history before the first pair of samples. A reboot
 clears history; a normal service restart or package upgrade preserves it.

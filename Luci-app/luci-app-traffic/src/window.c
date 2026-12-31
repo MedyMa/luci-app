@@ -3,7 +3,6 @@
 // The caller owns the snapshots, clock checks, source proofs and publication.
 #define _GNU_SOURCE
 #include "observe.h"
-#include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 
@@ -47,9 +46,29 @@ static bool ppe_consistent(const uint64_t *row)
     return true;
 }
 
+static bool ppe_counter(const char *value, uint64_t *result)
+{
+    if (!value || !*value) return false;
+    uint64_t n = 0;
+    for (unsigned i = 0; value[i]; i++) {
+        unsigned digit = (unsigned char)value[i] - '0';
+        if (i >= 20 || digit > 9 || n > UINT64_MAX / 10 ||
+            (n == UINT64_MAX / 10 && digit > UINT64_MAX % 10)) return false;
+        n = n * 10 + digit;
+    }
+    *result = n;
+    return true;
+}
+
+static bool singleton(const char *raw, const char *key)
+{
+    const char *p = strstr(raw, key);
+    return p && !strstr(p + strlen(key), key);
+}
+
 // Parse the same single read on both paths. A format we do not understand
 // goes back to the reference parser, never a second debugfs sample.
-TRAFFIC_API int traffic_ppe(char *raw, size_t len, uint64_t *out, size_t count)
+static int parse_ppe(char *raw, size_t len, uint64_t *out, size_t count, uint64_t *epoch)
 {
     static const char prefix[] = "experimental_enabled=1\n";
     static const char poll[] = "poll_active_owned_slots_total=";
@@ -61,10 +80,29 @@ TRAFFIC_API int traffic_ppe(char *raw, size_t len, uint64_t *out, size_t count)
         if (c > 126 || (c < 32 && c != '\n' && c != '\t')) return 0;
     }
     raw[len-1] = 0;
+    if (epoch && (!singleton(raw, "experimental_enabled=") ||
+                  !singleton(raw, "poll_enabled=") || !singleton(raw, poll))) return 0;
     bool active = false;
+    unsigned metadata = 0;
     unsigned seen[PPE_COUNT] = {0};
     while (raw) {
         char *line = strsep(&raw, "\n");
+        // Mirror window.ppe_account_epoch. Only a fully absent trio means
+        // a legacy ledger. Never turn malformed metadata into epoch zero.
+        if (epoch && strstr(line, "ipv6_account_")) {
+            static const char stamp[] = "ipv6_account_epoch=";
+            unsigned bit;
+            if (!strncmp(line, stamp, sizeof(stamp)-1)) {
+                const char *value = line + sizeof(stamp)-1;
+                if (*value == '0' || !ppe_counter(value, epoch)) return 0;
+                bit = 1;
+            } else if (EQ(line, "ipv6_account_engines=3")) bit = 2;
+            else if (EQ(line, "ipv6_account_polling=1")) bit = 4;
+            else return 0;
+            if (metadata & bit) return 0;
+            metadata |= bit;
+            continue;
+        }
         if (!strncmp(line, poll, sizeof(poll)-1) && strlen(line) >= sizeof(enabled)-1 &&
             EQ(line + strlen(line) - (sizeof(enabled)-1), enabled)) active = true;
         if (strncmp(line, "ppe=", 4)) continue;
@@ -74,13 +112,9 @@ TRAFFIC_API int traffic_ppe(char *raw, size_t len, uint64_t *out, size_t count)
         while (fields) {
             char *value = strsep(&fields, " \t"), *key = strsep(&value, "=");
             for (unsigned j = 0; j < PPE_FIELDS; j++) {
-                if (!EQ(key, ppe_fields[j])) continue;
-                if ((seen[engine] & (1u << j)) || !value || *value < '0' || *value > '9' ||
-                    strlen(value) > 20) return 0;
-                char *end;
-                errno = 0;
-                uint64_t n = strtoull(value, &end, 10);
-                if (errno || *end) return 0;
+                if (*key != *ppe_fields[j] || !EQ(key, ppe_fields[j])) continue;
+                uint64_t n;
+                if ((seen[engine] & (1u << j)) || !ppe_counter(value, &n)) return 0;
                 if (j < PPE_VALUES) out[engine * PPE_VALUES + j] = n;
                 else if (n) return 0;
                 seen[engine] |= 1u << j;
@@ -90,7 +124,20 @@ TRAFFIC_API int traffic_ppe(char *raw, size_t len, uint64_t *out, size_t count)
     }
     for (unsigned i = 0; i < PPE_COUNT; i++)
         if (seen[i] != (1u << PPE_FIELDS) - 1 || !ppe_consistent(out + i * PPE_VALUES)) return 0;
-    return active;
+    return active && (!metadata || metadata == 7);
+}
+
+TRAFFIC_API int traffic_ppe(char *raw, size_t len, uint64_t *out, size_t count)
+{
+    return parse_ppe(raw, len, out, count, NULL);
+}
+
+// Extended ABI appends one u64 without changing the original row stride.
+TRAFFIC_API int traffic_ppe_snapshot(char *raw, size_t len, uint64_t *out, size_t count)
+{
+    if (!raw || !out || count != PPE_COUNT * PPE_VALUES + 1) return 0;
+    out[count-1] = 0;
+    return parse_ppe(raw, len, out, count-1, out + count-1);
 }
 
 // Rows are in the caller's engine order, old snapshot followed by new.

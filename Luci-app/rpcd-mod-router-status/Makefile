@@ -2,9 +2,8 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rpcd-mod-router-status
 PKG_VERSION:=0.1.4
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_LICENSE:=Apache-2.0
-PKGARCH:=all
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -12,7 +11,7 @@ define Package/$(PKG_NAME)
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=Read-only router system and wireless status
-  DEPENDS:=+rpcd +ubus +jshn +coreutils-timeout
+  DEPENDS:=+rpcd +ubus +jshn +libjson-c +coreutils-timeout
 endef
 
 define Package/$(PKG_NAME)/description
@@ -20,12 +19,25 @@ define Package/$(PKG_NAME)/description
   Does not require LuCI or a traffic statistics package.
 endef
 
+define Build/Prepare
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(CP) ./src/*.c ./src/*.h $(PKG_BUILD_DIR)/
+endef
+
 define Build/Compile
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -std=gnu99 -Wall -Wextra \
+		-o $(PKG_BUILD_DIR)/router-status-native $(PKG_BUILD_DIR)/wifi.c \
+		$(PKG_BUILD_DIR)/metrics.c $(TARGET_LDFLAGS)
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -std=gnu99 -Wall -Wextra \
+		-o $(PKG_BUILD_DIR)/router-status-acceleration $(PKG_BUILD_DIR)/acceleration.c \
+		$(PKG_BUILD_DIR)/collector.c $(TARGET_LDFLAGS) -ljson-c
 endef
 
 define Package/$(PKG_NAME)/install
 	$(INSTALL_DIR) $(1)/usr/libexec/rpcd $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/usr/share/router-status
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/router-status-native $(1)/usr/libexec/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/router-status-acceleration $(1)/usr/libexec/
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/router.status $(1)/usr/libexec/rpcd/router.status
 	$(INSTALL_BIN) ./root/etc/init.d/router-status $(1)/etc/init.d/router-status
 	$(INSTALL_BIN) ./root/usr/share/router-status/wifi-collector.sh $(1)/usr/share/router-status/

@@ -1,6 +1,11 @@
 #!/bin/sh
 # Five-second software telemetry snapshots. Never read PPE MIBs or dump flows.
 umask 077
+if [ "$#" -eq 0 ] && [ -x /usr/libexec/router-status-acceleration ] &&
+   [ -z "${ACCEL_JSHN+x}${ACCEL_STATE_DIR+x}${ACCEL_HNAT_STATS+x}${ACCEL_STATS_AWK+x}" ] &&
+   [ -z "${ACCEL_SYS_MODULE+x}${ACCEL_RPCD+x}${ACCEL_UPTIME+x}${PROC_UPTIME_PATH+x}${STATE_DIR+x}" ]; then
+    exec /usr/libexec/router-status-acceleration collect
+fi
 . "${ACCEL_JSHN:-/usr/share/libubox/jshn.sh}"
 STATE_DIR=${ACCEL_STATE_DIR:-/tmp/router-status}
 STATS=${ACCEL_HNAT_STATS:-/sys/kernel/debug/hnat/hnat_stats}
@@ -96,7 +101,7 @@ publish_snapshot() {
 
 is_watched() {
     local seen now rest
-    [ -r "$STATE_DIR/acceleration.watch" ] || return 1
+    [ -f "$STATE_DIR/acceleration.watch" ] && [ ! -L "$STATE_DIR/acceleration.watch" ] || return 1
     read -r seen < "$STATE_DIR/acceleration.watch" || return 1
     read -r now rest < "${ACCEL_UPTIME:-/proc/uptime}" || return 1
     now=${now%%.*}
