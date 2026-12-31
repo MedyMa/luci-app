@@ -15,6 +15,8 @@
 #define DIR_PATH "/tmp/router-status/"
 #define STATS "/sys/kernel/debug/hnat/hnat_stats"
 #define USAGE "/usr/bin/mtk-npu-usage"
+#define DISPLAY "/usr/bin/mtk-tops-display"
+#define PPE_DISPLAY "/usr/bin/mtk-ppe-summary"
 #define LEN(a) (sizeof(a) / sizeof((a)[0]))
 
 enum source { PPE, NPU };
@@ -74,11 +76,16 @@ static void probe(enum source id, int out, pid_t parent)
 	if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0L, 0L, 0L) || getppid() != parent ||
 	    sigprocmask(SIG_UNBLOCK, &events, NULL))
 		_exit(1);
-	if (id == NPU) {
+	if (id == NPU || !access(PPE_DISPLAY, X_OK)) {
 		if (dup2(out, STDOUT_FILENO) < 0 ||
 		    (out == STDOUT_FILENO && fcntl(out, F_SETFD, 0) < 0))
 			_exit(1);
-		execl(USAGE, USAGE, (char *)NULL);
+		if (id == PPE)
+			execl(PPE_DISPLAY, PPE_DISPLAY, (char *)NULL);
+		else if (!access(DISPLAY, X_OK))
+			execl(USAGE, USAGE, "--display", (char *)NULL);
+		else
+			execl(USAGE, USAGE, (char *)NULL);
 		_exit(1);
 	}
 	char raw[2049];

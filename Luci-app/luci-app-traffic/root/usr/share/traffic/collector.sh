@@ -1242,13 +1242,15 @@ collect_npu() {
     . "$SELF_DIR/live-watch.sh"
     live_watched || return 0
     [ -x /usr/bin/mtk-tops-status ] || return 0
+    local provider=/usr/bin/mtk-tops-status
+    [ ! -x /usr/bin/mtk-tops-display ] || provider=/usr/bin/mtk-tops-display
     if [ "${1:-}" = async ]; then
         # npu-cache takes a nonblocking lock and bounds the provider lifetime.
         # Never let a slow mailbox delay accounting or keep worker pipes open.
-        "$SELF_DIR/npu-cache" "$STATE_DIR" /usr/bin/mtk-tops-status watch \
+        "$SELF_DIR/npu-cache" "$STATE_DIR" "$provider" watch \
             </dev/null 7>&- 8>&- 9>&- >/dev/null 2>&1 &
     else
-        "$SELF_DIR/npu-cache" "$STATE_DIR" /usr/bin/mtk-tops-status collect 9>&- 2>/dev/null || :
+        "$SELF_DIR/npu-cache" "$STATE_DIR" "$provider" collect 9>&- 2>/dev/null || :
     fi
 }
 

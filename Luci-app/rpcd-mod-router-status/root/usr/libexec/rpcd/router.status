@@ -219,6 +219,8 @@ get_npu_status() {
 # Optional real utilization; does not fetch tunnel metadata or traffic totals.
 get_npu_usage() {
 	local usage rc schema schema_type available unit percent cores available_type percent_type cores_type coverage
+	local display=
+	[ ! -x /usr/bin/mtk-tops-display ] || display=--display
 	if [ ! -x /usr/bin/mtk-npu-usage ]; then
 		printf '{"available":false,"coverage":"provider_missing"}\n'
 		return
@@ -228,11 +230,11 @@ get_npu_usage() {
 		return
 	fi
 	if [ -x /usr/libexec/router-status-acceleration ]; then
-		{ timeout 3 /usr/bin/mtk-npu-usage 2>/dev/null; printf '\000%03d\n' "$?"; } |
+		{ timeout 3 /usr/bin/mtk-npu-usage $display 2>/dev/null; printf '\000%03d\n' "$?"; } |
 			/usr/libexec/router-status-acceleration usage
 		return
 	fi
-	usage=$(timeout 3 /usr/bin/mtk-npu-usage 2>/dev/null)
+	usage=$(timeout 3 /usr/bin/mtk-npu-usage $display 2>/dev/null)
 	rc=$?
 	if [ "$rc" -ne 0 ] || [ "${#usage}" -gt 1024 ]; then
 		printf '{"available":false,"coverage":"provider_failed"}\n'

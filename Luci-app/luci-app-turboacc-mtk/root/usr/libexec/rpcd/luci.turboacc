@@ -255,10 +255,17 @@ local methods = {
 			local enabled, root = hnat_hook_enabled()
 			local result = enabled == false and { PPE_NUM="0", COVERAGE="disabled" } or { COVERAGE="unavailable" }
 			if enabled then
-				local fd = io.open(root .. "/hnat_stats", "r")
+				local shared = root == "/sys/kernel/debug/hnat" and fs.access("/usr/bin/mtk-ppe-summary")
+				local fd
+				if shared then
+					fd = io.popen("/usr/bin/mtk-ppe-summary", "r")
+				else
+					fd = io.open(root .. "/hnat_stats", "r")
+				end
 				if fd then
 					result = ppe_stats(fd)
-					fd:close()
+					local ok = fd:close()
+					if shared and not ok then result = { COVERAGE="unavailable" } end
 				end
 			end
 			if enabled ~= nil then result.HNAT_ENABLED = enabled and "1" or "0" end

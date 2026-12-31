@@ -439,9 +439,11 @@ get_live() {
 # result directly instead of expanding the same tree into shell variables.
 get_npu_status() {
 	local helper="${SELF_DIR:-/usr/share/traffic}/npu-cache"
+	local provider=/usr/bin/mtk-tops-status
+	[ ! -x /usr/bin/mtk-tops-display ] || provider=/usr/bin/mtk-tops-display
 	if [ -x "$helper" ] && [ -d "$STATE_DIR" ] &&
 	   { [ -x /usr/bin/mtk-tops-status ] || [ -r "$STATE_DIR/npu.json" ]; }; then
-		"$helper" "$STATE_DIR" /usr/bin/mtk-tops-status rpc 2>/dev/null && return
+		"$helper" "$STATE_DIR" "$provider" rpc 2>/dev/null && return
 	fi
 	printf '{"available":false,"coverage":"collector_pending"}\n'
 }
